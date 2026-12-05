@@ -8,6 +8,9 @@ import {
 import { ControlPlaneModule } from './control-plane/control-plane.module.js';
 import { applicationConfig } from './config/application.config.js';
 import { TopologyModule } from './topology/topology.module.js';
+import { MapModule } from './map/map.module.js';
+import { ForecastModule } from './forecast/forecast.module.js';
+import { TomtomModule } from './tomtom/tomtom.module.js';
 
 @Injectable()
 class MongoStorageConfig implements MongooseOptionsFactory {
@@ -34,6 +37,9 @@ class MongoStorageConfig implements MongooseOptionsFactory {
     MongooseModule.forRootAsync({ useClass: MongoStorageConfig }),
     ControlPlaneModule,
     TopologyModule,
+    MapModule,
+    ForecastModule,
+    TomtomModule,
   ],
 })
 export class AppModule {}

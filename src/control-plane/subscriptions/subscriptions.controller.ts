@@ -14,6 +14,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { AfterCursorDto } from '../../common/after-cursor.dto.js';
 import { validateDto } from '../../common/validate-dto.pipe.js';
 import { UserRole } from '../identity/entities/user.entity.js';
 import {
@@ -24,7 +25,6 @@ import {
 import {
   SubscriptionHistoryQueryDto,
   SubscriptionRequestDto,
-  SubscriptionRequestsQueryDto,
 } from './dto/subscriptions.dto.js';
 import { SubscriptionPlan } from './entities/subscription.entity.js';
 import { SubscriptionsService } from './subscriptions.service.js';
@@ -73,6 +73,12 @@ export class SubscriptionsController {
     return this.subscriptions.request(request.user, plan);
   }
 
+  @Get('me/subscriptions/current')
+  @Header('Cache-Control', 'no-store')
+  current(@Req() request: HumanRequest) {
+    return this.subscriptions.current(request.user);
+  }
+
   @Get('me/subscriptions')
   history(
     @Query(validateDto(SubscriptionHistoryQueryDto))
@@ -94,8 +100,8 @@ export class SubscriptionsController {
   @Get('subscription-requests')
   @Roles(UserRole.ADMIN)
   listPending(
-    @Query(validateDto(SubscriptionRequestsQueryDto))
-    { after }: SubscriptionRequestsQueryDto,
+    @Query(validateDto(AfterCursorDto))
+    { after }: AfterCursorDto,
   ) {
     return this.subscriptions.listPending(after);
   }
@@ -131,8 +137,8 @@ export class SubscriptionsController {
   @Get('free-tier-requests')
   @Roles(UserRole.ADMIN)
   async listFreeTier(
-    @Query(validateDto(SubscriptionRequestsQueryDto))
-    { after }: SubscriptionRequestsQueryDto,
+    @Query(validateDto(AfterCursorDto))
+    { after }: AfterCursorDto,
   ) {
     const { requests, nextCursor } = await this.subscriptions.listPending(
       after,

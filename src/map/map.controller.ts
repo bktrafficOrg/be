@@ -1,0 +1,51 @@
+import {
+  Controller,
+  Get,
+  Header,
+  Inject,
+  Query,
+  StandardSchemaValidationPipe,
+  UseGuards,
+  UsePipes,
+} from '@nestjs/common';
+import { ThrottlerGuard } from '@nestjs/throttler';
+import { z } from 'zod';
+import { TomtomService } from '../tomtom/tomtom.service.js';
+import { MapService } from './map.service.js';
+
+const timestampSchema = z
+  .union([
+    z
+      .string()
+      .regex(/^-?\d+$/)
+      .transform(Number)
+      .pipe(z.int()),
+    z.iso.datetime({ offset: true }).transform(Date.parse),
+  ])
+  .optional();
+
+@Controller('map')
+export class MapController {
+  constructor(
+    @Inject(MapService) private readonly mapService: MapService,
+    @Inject(TomtomService) private readonly tomtom: TomtomService,
+  ) {}
+
+  @Get('search')
+  @Header('Cache-Control', 'no-store')
+  @UseGuards(ThrottlerGuard)
+  @UsePipes(StandardSchemaValidationPipe)
+  search(
+    @Query('q', { schema: z.string().trim().min(1).max(200) }) query: string,
+  ) {
+    return this.tomtom.searchPlace(query);
+  }
+
+  @Get('forecast')
+  @UsePipes(StandardSchemaValidationPipe)
+  getForecast(
+    @Query('timestamp', { schema: timestampSchema }) timestamp?: number,
+  ) {
+    return this.mapService.getTrafficForecast(timestamp ?? Date.now());
+  }
+}

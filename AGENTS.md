@@ -10,7 +10,7 @@ BKTraffic quản lý graph vùng đường bộ mà các agent phụ trách tron
 | --- | --- |
 | [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản mới bắt đầu với hạn mức 0. |
 | [`AgentEntity`](src/control-plane/agents/entities/agent.entity.ts) | Collection `agents`. `_id` là UUID do server cấp. `managedNodes` chứa các UUID của node mà agent quản lý. Mongoose lưu thêm `createdAt` và `updatedAt`. Agent đã cấp có chủ sở hữu, SHA-256 của API key ngẫu nhiên 256 bit và trạng thái. |
-| [`NodeEntity`](src/topology/entities/node.entity.ts) | Collection `nodes`. Mỗi node lưu UUID trong `_id` và chuỗi ô H3 theo thứ tự đi qua tuyến trong `h3Cells`. Node mới lưu tọa độ tuyến trong `coordinates`. |
+| [`NodeEntity`](src/topology/entities/node.entity.ts) | Collection `nodes`. Mỗi node lưu UUID trong `_id`. `h3Cells` chứa chuỗi ô H3 của tuyến gốc, sau đó là các ô được bổ sung qua đăng ký. `coordinates` lưu tọa độ tuyến gốc nếu có. |
 | [`AuditLogEntity`](src/control-plane/audit/entities/audit-log.entity.ts) | Collection `audit_logs`. Ghi nối tiếp sự kiện cho các thay đổi thành công. |
 | Document khóa | Collection `topology_locks`. Document `_id: 'topology'` có trường `version` được tăng trong mỗi transaction ghi graph để các thao tác cạnh tranh cập nhật cùng một document. |
 
@@ -23,12 +23,12 @@ MongoDB lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm giớ
 | Thành phần | Trách nhiệm |
 | --- | --- |
 | [`main.ts`](src/main.ts) và [`AppModule`](src/app.module.ts) | Khởi động HTTP NestJS với Express, đọc cổng từ cấu hình và bật shutdown hooks. `AppModule` nạp cấu hình toàn cục và kết nối MongoDB qua `MongooseModule.forRootAsync()` với `MongoStorageConfig`. |
-| [`ControlPlaneModule`](src/control-plane/control-plane.module.ts) | Xác thực JWT và API key, cấp agent, thu hồi khi đình chỉ cộng tác viên, tiếp nhận dữ liệu và ghi audit. |
+| [`ControlPlaneModule`](src/control-plane/control-plane.module.ts) | Xác thực JWT và API key, cấp agent, thu hồi khi đình chỉ người dùng, tiếp nhận dữ liệu và ghi audit. |
 | [`TopologyModule`](src/topology/topology.module.ts) | Kết nối phần quản lý graph với bộ guard và kho lưu trữ. |
 | [`TopologyController`](src/topology/topology.controller.ts) | Xác thực payload bằng `StandardSchemaValidationPipe` và [Zod](src/topology/dto/register.dto.ts). Endpoint lấy thông tin và hủy đăng ký kiểm tra quyền chủ sở hữu hoặc admin và xác thực ID UUID v4. |
 | [`TopologyService`](src/topology/topology.service.ts) | Khớp từng đường với node có tỷ lệ trùng cao nhất, quyết định chấp nhận đăng ký và điều phối lấy thông tin hoặc hủy đăng ký. |
 | [`H3CoverageService`](src/topology/h3-coverage.service.ts) và [`RedisCoverageCache`](src/topology/storage/redis-coverage.cache.ts) | Chuyển các đường thành chuỗi ô H3, áp dụng giới hạn số điểm và số ô duyệt. Redis cache kết quả theo đường với TTL. Khi Redis gặp lỗi, service tính trực tiếp từ tọa độ. |
-| [`MongoRegistrationRepository`](src/topology/storage/mongo-registration.repository.ts) | Đọc ứng viên, cập nhật agent và ghi node mới trong transaction, lấy thông tin agent nhất quán và xóa node mồ côi. |
+| [`MongoRegistrationRepository`](src/topology/storage/mongo-registration.repository.ts) | Đọc ứng viên, cập nhật agent và ghi vùng phủ node trong transaction, lấy thông tin agent nhất quán và xóa node mồ côi. |
 
 ### Thư mục control plane
 
@@ -53,20 +53,24 @@ MongoDB lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm giớ
 
 | Endpoint | Kết quả |
 | --- | --- |
-| `POST /auth/login`, `GET /auth/google`, `GET /auth/google/callback`, `POST /auth/refresh`, `POST /auth/logout` | Đăng nhập bằng mật khẩu hoặc Google, làm mới hoặc kết thúc phiên. Lần đầu đăng nhập Google bằng email chưa có sẽ tạo tài khoản cộng tác viên. |
+| `GET /auth/providers` | Cho console biết Google OAuth đã được cấu hình hay chưa. |
+| `POST /auth/login`, `GET /auth/google`, `GET /auth/google/callback`, `POST /auth/refresh`, `POST /auth/logout` | Đăng nhập bằng mật khẩu hoặc Google, làm mới hoặc kết thúc phiên. Lần đầu đăng nhập Google bằng email chưa có sẽ tạo tài khoản người dùng. |
 | `POST /users/me/subscriptions`, `GET /users/me/subscriptions`, `DELETE /users/me/subscriptions/:subscriptionId` | Người dùng gửi yêu cầu Free hoặc Plus, xem lịch sử và hủy gói hoặc yêu cầu. |
 | `GET /users/subscription-requests`, `POST /users/subscription-requests/:subscriptionId/approve` | Admin xem và duyệt yêu cầu. |
 | `POST /users/me/enroll-free-tier` | Route tương thích để gửi yêu cầu Free Tier. |
 | `GET /users/free-tier-requests` | Admin xem danh sách yêu cầu chờ duyệt từ tài khoản đang hoạt động. |
 | `POST /users/:userId/approve-free-tier` | Admin duyệt yêu cầu, tăng hạn mức lên 1 và ghi audit trong cùng transaction. Email kích hoạt được gửi sau khi commit. |
-| `GET /users/me`, `PATCH /users/me`, `DELETE /users/me`, `DELETE /users/:userId` | Xem hồ sơ, đổi tên hiển thị hoặc xóa tài khoản cộng tác viên. Route theo ID dành cho admin. |
+| `GET /users`, `POST /users` | Admin liệt kê hoặc tạo tài khoản người dùng. |
+| `GET /users/me`, `PATCH /users/me`, `DELETE /users/me`, `DELETE /users/:userId` | Xem hồ sơ, đổi tên hiển thị hoặc xóa tài khoản người dùng. Route theo ID dành cho admin. |
 | `POST /auth/password/change`, `POST /auth/password/forgot`, `POST /auth/password/reset` | Đổi hoặc đặt lại mật khẩu cục bộ. Đổi thành công kết thúc mọi phiên đăng nhập người dùng. |
 | `GET /users/subscription-plans`, `POST /users/subscription-requests/:subscriptionId/reject` | Xem danh mục gói và từ chối yêu cầu đăng ký (admin). |
 | `POST /users/me/subscriptions/:subscriptionId/checkout`, `POST /users/me/subscriptions/:subscriptionId/payment/sync`, `POST /payments/payos/webhook` | Tạo và đối soát thanh toán Plus qua payOS. |
-| `POST /agents` | Cộng tác viên cấp agent trong hạn mức. Phản hồi gồm `agentId` và `apiKey`, khóa gốc được trả một lần. |
-| `PUT /users/:userId/status` | Admin cập nhật trạng thái cộng tác viên. Khi đình chỉ, thu hồi các agent của tài khoản trong cùng transaction. |
+| `GET /agents`, `GET /agents/:agentId`, `PUT /agents/:agentId/status` | Liệt kê agent, đọc trạng thái và bật hoặc tạm dừng. Người dùng chỉ thao tác agent của mình. Agent tạm dừng giữ khóa, node và hạn mức. |
+| `POST /agents` | Người dùng gửi tọa độ tuyến và cấp agent trong hạn mức. Sau khi topology commit, phản hồi gồm `agentId`, `managedNodes` và `apiKey` dùng để cấu hình thiết bị. Khóa gốc được trả một lần. |
+| `PUT /users/:userId/status` | Admin cập nhật trạng thái người dùng. Khi đình chỉ, thu hồi các agent của tài khoản trong cùng transaction. |
 | `POST /nodes/submissions` | Agent gửi batch JSON từ 1 đến 100 dự đoán vận tốc cho các node mình quản lý. Trả `201` với `submissionIds` hoặc `403` cho cả batch nếu có node ngoài quyền. Các route có `:nodeId` yêu cầu toàn bộ batch khớp ID trên URL. |
-| `POST /topology/register` | Agent gửi API key và nhận `200` với `agentId` và `managedNodes`. Payload sai hoặc vượt giới hạn số điểm trả `400`. Tuyến không ánh xạ được hoặc vượt ngân sách duyệt ô H3 trả `422`. Mọi tuyến đều khớp node có sẵn trả `409`. |
+| `POST /agents/:agentId/routes` | Chủ sở hữu thêm tuyến bằng JWT. Agent cũ chưa có tuyến nhận khóa mới sau khi đăng ký thành công. |
+| `POST /topology/register` | Agent gửi API key và nhận `200` với `agentId` và `managedNodes`. Payload sai hoặc vượt giới hạn số điểm trả `400`. Tuyến không ánh xạ được hoặc vượt ngân sách duyệt ô H3 trả `422`. Request không tạo node và không bổ sung ô H3 trả `409`. |
 | `POST /agents/:agentId/rotate-key` | Chủ sở hữu hoặc admin cấp khóa mới và vô hiệu khóa cũ ngay khi commit. |
 | `PUT /topology/agents/:agentId/nodes`, `PUT /topology/agents/:agentId/nodes/:nodeId`, `DELETE /topology/agents/:agentId/nodes/:nodeId`, `POST /topology/agents/:agentId/nodes/:nodeId/transfer` | Sửa quyền quản lý node bằng JWT. Admin có thể thêm node theo ID và chuyển node giữa các agent. Chủ sở hữu có thể gỡ các node của agent mình. |
 | `GET /topology/agents/:agentId` | `200` với `agentId`, danh sách UUID `managedNodes` và dữ liệu đầy đủ trong `nodes`. Repository đọc agent và populate node bằng cùng một snapshot transaction. |
@@ -79,14 +83,14 @@ Hai endpoint dùng `agentId` trả `400` nếu ID sai định dạng UUID v4 và
 1. DTO nhận `path` hoặc `paths` và chuẩn hóa tọa độ `{ lat, lng }` hoặc `[lat, lng]` thành object. Mỗi đường cần ít nhất hai điểm khác nhau. Schema strict từ chối trường dư, gồm ID do client tự gửi.
 2. Service tính chuỗi H3 trước khi mở transaction. Khóa cache `topology:coverage:v2:<digest>` dựa trên độ phân giải, giới hạn duyệt ô và các tuyến đã chuẩn hóa. Khi cache miss, `h3-js` nối các ô giữa từng cặp điểm liên tiếp. Chuỗi kết quả giữ thứ tự di chuyển và các lần quay lại một ô.
 3. Trong mỗi lượt transaction, repository truy vấn `nodes` một lần bằng `h3Cells: { $in: cells }`, lấy `_id` và `h3Cells` của các node ứng viên. Service lập chỉ mục ô → ID node trong bộ nhớ. Tỷ lệ trùng của từng tuyến bằng số ô duy nhất giao với node chia cho số ô duy nhất trên tuyến.
-4. Dùng lại node có tỷ lệ cao nhất nếu đạt ngưỡng. Khi bằng điểm, chọn ID nhỏ hơn theo thứ tự từ điển. Mỗi tuyến còn lại tạo một node mới. Chỉ cập nhật agent khi có ít nhất một node mới. Thêm các ID vào `managedNodes` của agent đã xác thực và ghi node mới trong cùng transaction. `managedNodes` lưu mỗi ID một lần.
+4. Dùng lại node có tỷ lệ cao nhất nếu đạt ngưỡng và nối thêm các ô H3 còn thiếu vào node đó, mỗi ô mới một lần. Khi bằng điểm, chọn ID nhỏ hơn theo thứ tự từ điển. Mỗi tuyến còn lại tạo một node mới. Chỉ cập nhật agent khi request tạo node hoặc mở rộng vùng phủ H3. Thêm các ID vào `managedNodes` và ghi vùng phủ trong cùng transaction. `managedNodes` lưu mỗi ID một lần. `coordinates` tiếp tục lưu tuyến gốc.
 5. Khi hủy đăng ký, repository xóa agent trong transaction rồi tìm các agent còn tham chiếu đến node của agent vừa xóa. Chỉ xóa các node còn lại sau khi loại khỏi tập ứng viên những node vẫn có agent quản lý.
 
 Khi khởi động, repository đợi model và index sẵn sàng rồi khởi tạo document khóa. Đăng ký và hủy đăng ký cùng cập nhật khóa trước khi đọc graph. Điều này tuần tự hóa các lượt ghi, kể cả khi hai request cùng lúc chưa tìm thấy ứng viên. Transaction ghi đọc từ primary với `readConcern: snapshot`, xác nhận ghi với `writeConcern: majority` và được driver thử lại khi có xung đột ghi tạm thời. Truy vấn GET dùng snapshot riêng để tránh lấy tham chiếu và node ở hai thời điểm khác nhau.
 
 ### Tiếp nhận kết quả dự đoán
 
-`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. MongoDB ghi kết quả và audit trong cùng transaction.
+`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. MongoDB ghi kết quả, audit và cập nhật heartbeat của từng node trong cùng transaction. Heartbeat dùng thời điểm server nhận batch và được tính theo `AGENT_TIMEOUT_MINUTES` (mặc định 5).
 
 ### Cấu hình, migration và kiểm thử
 
@@ -102,7 +106,7 @@ Khi khởi động, repository đợi model và index sẵn sàng rồi khởi t
 
 - Chạy `docker compose up -d --wait` để khởi tạo replica set một node `rs0` và Redis trên localhost. MongoDB cần triển khai hỗ trợ transaction. [Docker Compose](docker-compose.yml)
 - Đóng gói control plane bằng `docker build --tag bktraffic-be:latest .`. Image dùng Node.js 24, chạy dưới user `node` và nhận cấu hình khi chạy. Xem [kiến trúc và hướng dẫn chạy container](README.md#package-and-run-the-control-plane).
-- Nếu còn dữ liệu trong collection `client`, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:topology` trước khi mở lại API. Script giữ UUID agent và collection cũ, tách các tuyến thành document node và tính lại H3 cho bản ghi chỉ có `paths`. Agent cũ cần chạy `npm run --silent enroll:legacy-agent` để nhận API key và gắn với cộng tác viên theo hướng dẫn trong README. Dùng cùng độ phân giải H3 của dữ liệu cũ. Có thể chạy lại khi migration dừng giữa chừng, trong thời gian chuyển đổi. [Script migration](src/topology/storage/migrate-client-topology.ts)
+- Nếu còn dữ liệu trong collection `client`, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:topology` trước khi mở lại API. Script giữ UUID agent và collection cũ, tách các tuyến thành document node và tính lại H3 cho bản ghi chỉ có `paths`. Agent cũ cần chạy `npm run --silent enroll:legacy-agent` để nhận API key và gắn với người dùng theo hướng dẫn trong README. Dùng cùng độ phân giải H3 của dữ liệu cũ. Có thể chạy lại khi migration dừng giữa chừng, trong thời gian chuyển đổi. [Script migration](src/topology/storage/migrate-client-topology.ts)
 - Khi nâng cấp từ Free Tier cũ, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:subscriptions`.
 - Kiểm tra bằng `npm run build`, `npm run lint`, `npm test` và `npm run test:e2e`. E2e mặc định kiểm tra hợp đồng HTTP với provider giả. Đặt `BKTRAFFIC_TEST_MONGODB_URI` để chạy thêm ca rollback, ghi đồng thời và xóa node mồ côi trong database tạm trên replica set. [HTTP e2e](test/app.e2e-spec.ts) · [MongoDB e2e](test/topology.mongo.e2e-spec.ts)
 

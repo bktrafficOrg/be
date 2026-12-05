@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { EventEmitterModule } from '@nestjs/event-emitter';
+import { AdminStatisticsModule } from './admin/admin-statistics.module.js';
 import { AgentsModule } from './agents/agents.module.js';
 import { IdentityModule } from './identity/identity.module.js';
 import { NotificationsModule } from './notifications/notifications.module.js';
@@ -16,6 +17,7 @@ import { SubmissionsModule } from './submissions/submissions.module.js';
     AgentsModule,
     SubmissionsModule,
     SubscriptionsModule,
+    AdminStatisticsModule,
   ],
 })
 export class ControlPlaneModule {}

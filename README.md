@@ -1,6 +1,6 @@
 # BKTraffic Control Plane
 
-BKTraffic’s control plane manages collaborator accounts, edge agent credentials, and the shared H3 road graph.
+BKTraffic’s control plane manages user accounts, edge agent credentials, and the shared H3 road graph.
 
 ## Architecture
 
@@ -8,7 +8,7 @@ The API manages human accounts, agent access, subscriptions, road coverage and i
 
 ```mermaid
 flowchart LR
-  Human["Admin or collaborator"] -->|"Bearer JWT"| API["NestJS / Express"]
+  Human["Admin or user"] -->|"Bearer JWT"| API["NestJS / Express"]
   Agent["Edge agent"] -->|"API key"| API
   API --> Identity["Identity and subscriptions"]
   API --> Topology["Agent lifecycle, topology and submissions"]
@@ -38,7 +38,7 @@ These findings are based on the current source and describe behavior to account 
 
 | Priority | Finding | Follow-up |
 | --- | --- | --- |
-| High | Revocation leaves road nodes in the graph. If a replacement agent offers only paths that match those nodes, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology.service.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
+| High | Revocation leaves road nodes in the graph. If every path from a replacement agent is fully covered by a matching node, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology-planner.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
 | High | A provisioning request can commit before the response reaches the client. Retrying can spend another quota slot, and the original key is available only in the lost response. [Provisioning](src/control-plane/agents/agent.service.ts) | Add idempotency to provisioning and an authenticated key-rotation flow for recovery. |
 | Medium | Prediction retries currently append new rows, and the prediction schema has no retention index. An interrupted client can create duplicates and storage grows with ingestion. [Submission service](src/control-plane/submissions/submission.service.ts) · [Schema](src/control-plane/submissions/entities/node-submission.entity.ts) | Define batch idempotency and a retention window before sustained ingestion. |
 | Medium | The graph lock also covers quota and subscription mutations. Heavy overlap matching keeps that lock while unrelated users wait. [Graph repository](src/topology/storage/mongo-registration.repository.ts) · [Subscription service](src/control-plane/subscriptions/subscriptions.service.ts) | Measure transaction retries and time spent holding the lock before splitting it by resource. |
@@ -53,7 +53,7 @@ Use Node.js 24, npm and Docker Compose.
 ```bash
 npm ci
 cp -n .env.example .env
-docker compose up -d --wait
+docker compose up -d --wait mongodb redis
 npm run start:dev
 ```
 
@@ -70,7 +70,7 @@ The multi-stage Dockerfile builds with the npm lockfile and runs the compiled ap
 For a local container connected to the existing Compose stack from this checkout:
 
 ```bash
-docker compose up -d --wait
+docker compose up -d --wait mongodb redis
 export AUTH_JWT_SECRET="$(openssl rand -hex 32)"
 docker run --rm --name bktraffic-control-plane \
   --network bktraffic-service_bktraffic_net \
@@ -90,6 +90,7 @@ To run a migration or admin setup inside the image, supply the same runtime conn
 | Create an operator-managed user | `node dist/control-plane/commands/create-user.js` |
 | Import an older topology | `node dist/topology/storage/migrate-client-topology.js` |
 | Migrate legacy Free Tier subscriptions | `node dist/control-plane/commands/migrate-subscriptions.js` |
+| Backfill heartbeat from existing predictions | `node dist/control-plane/commands/backfill-agent-heartbeat.js` |
 | Enroll a legacy agent | `node dist/control-plane/commands/enroll-legacy-agent.js` |
 
 Supply operator credentials only to the one-off command that needs them. Run migrations against the intended database while writes are paused.
@@ -107,27 +108,37 @@ Set `BKTRAFFIC_TEST_MONGODB_URI` to a test replica-set URI to run transaction te
 
 ## Accounts and sessions
 
-Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `COLLABORATOR`), and either `BKTRAFFIC_USER_PASSWORD` (at least 12 characters) or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New accounts start with an agent quota of zero.
+Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New accounts start with an agent quota of zero.
+
+New passwords require 6–1,024 characters, including at least one letter and one digit from 0 to 9. Special characters are optional. This applies to signup, operator and admin account creation, password changes and password resets. Existing passwords continue to work.
 
 | Endpoint | Contract |
 | --- | --- |
+| `GET /auth/providers` | Reports whether Google OAuth is configured so the console can show the Google sign-in button. |
 | `POST /auth/login` | Accepts `{ "email": "...", "password": "..." }`. Returns a one-hour JWT as `access_token` and sets a seven-day HttpOnly `refresh_token` cookie. |
+| `POST /auth/register` | Public signup with `{"email":"…","password":"…"}`. Returns `201` with a `USER` profile and zero agent quota. Duplicate email returns `409`. Sign in through `POST /auth/login` after signup. |
 | `GET /auth/google` | Redirects to Google. Enable the route by configuring the three `GOOGLE_*` values and registering the exact callback URI. |
-| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active collaborator with quota zero on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
+| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active user with quota zero on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
 | `POST /auth/refresh` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Rotates the cookie within the original seven-day session and returns a new access token. |
 | `POST /auth/logout` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Revokes the current session, invalidates all access tokens issued for that session, and clears the cookie. Other sessions for the same account stay signed in. |
-| `GET /users/me` | Returns the signed-in user’s ID, email, display name, role, status and agent quota. |
+| `GET /users?after=<cursor>` | Admin only. Lists up to 50 user accounts and returns `nextCursor` when another page is available. |
+| `POST /users` | Admin only. Creates a user with quota 0 from `{"email":"…","password":"…"}`. |
+| `GET /users/me` | Returns the signed-in user’s ID, email, display name, role, status, agent quota and `hasLocalPassword`. |
 | `PATCH /users/me` | Updates the display name. Send `{"displayName":"Edge operator"}`. The email remains the sign-in identity. |
 | `POST /auth/password/change` | Send a bearer token and `{"currentPassword":"…","newPassword":"…"}`. Returns `204` and ends all human sessions for the account. |
-| `POST /auth/password/forgot` | Send `{"email":"…"}`. With SMTP configured, returns `202` for any valid email and sends a reset code to eligible accounts. |
-| `POST /auth/password/reset` | Send `{"code":"…","newPassword":"…"}`. Returns `204` and ends all human sessions. Codes expire after 15 minutes and can be used once. Password changes and resets apply to accounts with a local password. New passwords need at least 12 characters. |
-| `DELETE /users/me` | A collaborator deletes their own account. Returns `204`. |
-| `DELETE /users/:userId` | An admin deletes a collaborator account, including a suspended account. Returns `204`. |
-| `PUT /users/:userId/status` | Admin bearer token required. Updates a collaborator's status. Suspension invalidates their human tokens and revokes their agents in the same transaction. Reactivation allows a fresh sign-in. |
+| `POST /auth/password/forgot` | Send `{"email":"…"}`. With SMTP configured, returns `202` for any valid email and sends a six-digit reset code to eligible accounts. Resend is available after 60 seconds while attempts remain. |
+| `POST /auth/password/reset` | Send `{"email":"…","code":"012345","newPassword":"…"}`. Keep the code as a string to retain leading zeros. Returns `204` and ends all human sessions. The reset window lasts 15 minutes with five attempts per account. Resending replaces the code and preserves the original window and attempt limit. Password changes and resets apply to accounts with a local password. |
+| `DELETE /users/me` | A user deletes their own account. Returns `204`. |
+| `DELETE /users/:userId` | An admin deletes a user account, including a suspended account. Returns `204`. |
+| `PUT /users/:userId/status` | Admin bearer token required. Updates a user's status. Suspension invalidates their human tokens and revokes their agents in the same transaction. Reactivation allows a fresh sign-in. |
+
+The standard API role is `USER`. Existing databases can still be read during rollout. After replacing older backend instances, run `npm run migrate:user-roles` to update stored role values. Existing sessions and API keys remain usable.
+
+For browser Google sign-in, start at `GET /auth/google?console=1`. The callback sets the refresh cookie and redirects to the same-origin map at `/`. The homepage calls `POST /auth/refresh` to restore the session. The user opens Console from the homepage. Serve the frontend and proxy the API on the same origin.
 
 Use `Authorization: Bearer <access_token>` for human API requests. Access tokens issued before session-bound logout require a refresh to acquire a session ID.
 
-Account deletion removes the collaborator and their refresh sessions and agents in one transaction. Nodes referenced by another agent stay in the graph. Active plans and pending requests are marked `CANCELLED`. Historical subscription, audit and submission records are retained. A pending Plus checkout must be reconciled before the account can be deleted.
+Account deletion removes the user and their refresh sessions and agents in one transaction. Nodes referenced by another agent stay in the graph. Active plans and pending requests are marked `CANCELLED`. Historical subscription, audit and submission records are retained. A pending Plus checkout must be reconciled before the account can be deleted.
 
 ## Subscriptions
 
@@ -140,6 +151,7 @@ Account deletion removes the collaborator and their refresh sessions and agents 
 | --- | --- |
 | `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
 | `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, `PENDING`, and the account's current quota. One request can be pending at a time. |
+| `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
 | `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled and replaced records. Pass `nextCursor` as `before` for the next page. |
 | `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active plan. Cancelling a pending upgrade preserves the active plan. Cancelling an active plan sets the quota to zero. |
 | `GET /users/subscription-requests` | Admin only. Lists pending requests from active accounts. Pass `nextCursor` as `after` for the next page. |
@@ -161,15 +173,19 @@ See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentati
 
 The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. The quota takes effect after admin approval. Existing agents continue operating after cancellation or a quota decrease, and their original slots count toward any new quota. Cancellation of Plus sets the quota to zero until another request is approved.
 
-Request emails go to active admins and activation emails go to applicants. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
+Request emails go to active admins and activation emails go to applicants. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
 
 For an existing deployment, pause writes and run `npm run build` followed by `npm run migrate:subscriptions` before reopening the API. The command converts legacy pending requests and uses the approval audit log to identify existing Free Tier accounts with the old quota of five. Those accounts receive quota one. It preserves manually assigned quotas and can be safely rerun.
 
 ## Agent workflows
 
-1. A collaborator calls `POST /agents` with a bearer token. The response contains `agentId` and `apiKey`. Save the key when this response arrives. MongoDB stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
+The Console wizard at `/console/agents/create` can also send `name`, `description`, and directional `connections` in `POST /agents`. Each connection has zero-based `source` and `target` indexes into `paths`. The server stores the resolved node IDs on the agent, deduplicates connections, and omits links whose two paths resolve to the same node. `GET /topology/agents/:agentId` returns the connections when present. Existing clients can still send only `path` or `paths`.
+
+The public map and the topology builder share `GET /map/search?q=<place>`. This endpoint uses the backend `TOMTOM_API_KEY` and returns the first matched coordinates as `{ "position": { "lat": 21.0285, "lng": 105.8542 } }`, or `{ "position": null }` for an empty result.
+
+1. A user calls `POST /agents` with a bearer token and at least one road path, for example `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The server writes topology and agent credentials in one transaction. After commit, the `201` response contains `agentId`, `managedNodes` and the one-time `apiKey`. Save the key when this response arrives. An invalid registration or one that adds no coverage consumes no quota. MongoDB stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
 2. Configure the provisioned key on the device at runtime. If your edge agent reads the `API_KEY` environment variable, export it and pass it to your existing image with `docker run --env API_KEY <edge-agent-image>`.
-3. The agent sends `x-api-key` to `POST /topology/register` with a payload like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400`, requests beyond the H3 traversal budget return `422`, and requests whose paths all match existing nodes return `409`.
+3. To add routes, an owner calls `POST /agents/:agentId/routes` with a bearer token. An agent with a valid key can also add routes through `POST /topology/register`. The body uses the same route format, like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400`, requests beyond the H3 traversal budget return `422`, and requests that create no nodes and add no H3 cells return `409`.
 4. The agent sends predictions to `POST /nodes/submissions` with `x-api-key` and `Content-Type: application/json`.
 
    ```json
@@ -193,7 +209,9 @@ The control plane records predictions for downstream consumption. The old Base64
 
 The machine routes share a limit of 10 requests per minute per source IP across server instances. Authentication routes have a separate limit of 10 requests per minute per IP. Both use Redis and return `503` if the rate limiter is unavailable.
 
-`GET /topology/agents/:agentId` returns an agent’s node IDs and their stored coordinates and H3 cells. `DELETE /topology/agents/:agentId` removes the agent, then deletes any nodes that lost their last manager. These endpoints require the owning collaborator’s or an admin’s bearer token. Older nodes with unavailable coordinates return their H3 cells.
+When a path meets the overlap threshold, the server keeps the matching node ID and appends that path’s missing H3 cells once. All agents that share that node see the expanded coverage. A path below the threshold creates a node with its full coverage. Updates to coverage and agent assignments commit together.
+
+`GET /topology/agents/:agentId` returns the current H3 coverage of each managed node along with the coordinates of its original path, when available. `DELETE /topology/agents/:agentId` removes the agent, then deletes any nodes that lost their last manager. These endpoints require the owning user’s or an admin’s bearer token.
 
 ### Managing an existing agent
 
@@ -201,11 +219,28 @@ All routes below use the human bearer token. Agent machines continue to use `x-a
 
 | Endpoint | Who can call it | Effect |
 | --- | --- | --- |
+| `GET /agents?after=<cursor>` | User or admin | Returns up to 50 agent summaries and a `nextCursor`. Users see only their own agents. |
+| `GET /agents/stats` | User or admin | Returns total and enabled agents, quota usage and distinct managed node count over the caller’s scope. Users also receive their quota limit. |
+| `GET /admin/stats/users` | Admin | Returns the number of user accounts, including suspended users, and separate counts for active accounts with an active FREE or PLUS subscription. |
+| `GET /admin/stats/topology` | Admin | Returns system-wide total agents, enabled agents with routes, node documents and agent counts by heartbeat health. |
+| `GET /agents/health` | User | Counts owned agents by heartbeat status for the dashboard. |
+| `GET /agents/:agentId` | Owner or admin | Returns status, owner ID and node count for one agent. |
+| `PUT /agents/:agentId/status` | Owner or admin | Send `{"enabled":false}` to pause or `{"enabled":true}` to resume a paused agent. |
 | `POST /agents/:agentId/rotate-key` | Owner or admin | Returns `{agentId, apiKey}` once. The previous key stops working after commit. Set the new runtime `API_KEY` on the device. |
 | `PUT /topology/agents/:agentId/nodes/:nodeId` | Admin | Assigns an existing node to the agent. Repeating the assignment is safe. |
 | `DELETE /topology/agents/:agentId/nodes/:nodeId` | Owner or admin | Removes the node from the agent. MongoDB deletes the node if it has no remaining references. |
 | `PUT /topology/agents/:agentId/nodes` | Owner or admin | Replaces the set of node IDs with `{"nodeIds":[...]}` (up to 1,000 IDs). Owners can keep or remove existing assignments. Admins can also add existing nodes. |
 | `POST /topology/agents/:agentId/nodes/:nodeId/transfer` | Admin | Moves an assignment to another active agent in one transaction. Send `{"toAgentId":"<uuid>"}`. |
+
+A paused agent keeps its key, assigned nodes and quota slot. A revoked agent cannot be resumed. Operational health is reported separately from the lifecycle status.
+
+### Submission heartbeat
+
+A successful prediction batch advances server-side timestamps for its unique `(agentId, nodeId)` pairs in the same transaction as the prediction and audit writes. The client’s prediction timestamp has no effect on heartbeat. Agent summary responses include `health.status` and `health.lastSubmissionAt`. `GET /agents/:agentId` also includes `health.nodes` with a signal status and last receipt date for each assigned node.
+
+With `AGENT_TIMEOUT_MINUTES=5` (default), recent receipts from all nodes mean `HEALTHY`. Some recent nodes alongside stale nodes mean `DEGRADED`, and no recent receipts after the initial grace period means `DISCONNECTED`. A new or resumed agent has up to one interval to send its first batch (`WAITING`). Agents with no assigned routes are `UNCONFIGURED`. Paused and revoked agents are `INACTIVE`. The console polls the visible agent view every 30 seconds. These states measure data delivery. Check API and rate-limiter responses when investigating missing signals.
+
+For agents created before this release, stop topology changes and run `npm run migrate:agent-heartbeat` after building the backend. It loads the latest server-side `createdAt` from earlier submissions, ignores assignments that no longer exist and removes obsolete keys from agents without routes. The command can be rerun. Existing agents with routes keep their keys. Owners of older agents with no routes can submit a path to `POST /agents/:agentId/routes` to receive a replacement key after commit. Removing an agent's last node invalidates its key.
 
 Node mutations return the source agent’s updated `{agentId, managedNodes}`. A transfer retains the node ID and any third-party assignments. Submissions are authorized against the current assignments and key when the server writes the batch.
 
@@ -217,7 +252,7 @@ Successful API mutations append audit entries in the same MongoDB transaction as
 
 Pause topology writes and run `npm run build` followed by `npm run migrate:topology`. The migration imports any legacy `client` documents and marks older agents without machine credentials as revoked. It keeps their UUIDs and topology references. Use the existing H3 resolution and rerun an interrupted migration before reopening the API.
 
-To restore a legacy agent’s access, run `npm run --silent enroll:legacy-agent` from a trusted operator environment with `BKTRAFFIC_ADMIN_ID`, `BKTRAFFIC_OWNER_ID`, and `BKTRAFFIC_AGENT_ID`. The owner must be an active collaborator with available quota. This issues a one-time key and keeps the legacy agent’s node references. Treat the command’s JSON output as a credential.
+To restore a legacy agent’s access, run `npm run --silent enroll:legacy-agent` from a trusted operator environment with `BKTRAFFIC_ADMIN_ID`, `BKTRAFFIC_OWNER_ID`, and `BKTRAFFIC_AGENT_ID`. The owner must be an active user with available quota. This issues a one-time key and keeps the legacy agent’s node references. Treat the command’s JSON output as a credential.
 
 ### Environment variables
 
@@ -232,6 +267,7 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `SMTP_URL`, `SMTP_FROM` | SMTP connection URL and sender for subscription and password reset emails. Set both to enable delivery. |
 | `PAYOS_CLIENT_ID`, `PAYOS_API_KEY`, `PAYOS_CHECKSUM_KEY` | Credentials for the payOS payment channel. Set them only in the runtime environment. |
 | `PAYOS_RETURN_URL`, `PAYOS_CANCEL_URL` | HTTPS frontend URLs used by payOS to redirect after checkout. |
+| `AGENT_TIMEOUT_MINUTES` | Maximum age of an accepted node submission for heartbeat. Defaults to 5 minutes. |
 | `H3RESOLUTION` | H3 resolution from 0 to 15 |
 | `TOPOLOGY_OVERLAP_THRESHOLD` | Minimum overlap for node reuse, greater than 0 and at most 1 |
 | `TOPOLOGY_MAX_POINTS` | Maximum coordinate points per request |

@@ -1,12 +1,14 @@
 import { TopologyController } from './topology.controller.js';
 import type { TopologyService } from './topology.service.js';
+import type { TomtomService } from '../tomtom/tomtom.service.js';
 
 describe('TopologyController', () => {
   it('forwards the submitted paths to the registration service', async () => {
     const register = vi.fn();
-    const controller = new TopologyController({
-      register,
-    } as unknown as TopologyService);
+    const controller = new TopologyController(
+      { register } as unknown as TopologyService,
+      {} as TomtomService,
+    );
 
     const payload = {
       paths: [

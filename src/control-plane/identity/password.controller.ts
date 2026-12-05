@@ -18,8 +18,20 @@ import {
   type HumanRequest,
 } from './guards/human-auth.guard.js';
 import { PasswordService } from './password.service.js';
+import { emailAddress, newPasswordSchema } from './dto/identity.schemas.js';
 
-const newPassword = z.string().min(12).max(1024);
+const resetSchema = z.union([
+  z.strictObject({
+    email: emailAddress,
+    code: z.string().regex(/^[0-9]{6}$/),
+    newPassword: newPasswordSchema,
+  }),
+  // Previously issued high-entropy codes can still be used until they expire.
+  z.strictObject({
+    code: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+    newPassword: newPasswordSchema,
+  }),
+]);
 
 @Controller('auth/password')
 @UseGuards(ThrottlerGuard)
@@ -37,7 +49,7 @@ export class PasswordController {
     @Body({
       schema: z.strictObject({
         currentPassword: z.string().min(1).max(1024),
-        newPassword,
+        newPassword: newPasswordSchema,
       }),
     })
     body: { currentPassword: string; newPassword: string },
@@ -56,7 +68,7 @@ export class PasswordController {
   requestReset(
     @Body({
       schema: z.strictObject({
-        email: z.string().trim().toLowerCase().pipe(z.email().max(254)),
+        email: emailAddress,
       }),
     })
     body: {
@@ -70,17 +82,13 @@ export class PasswordController {
   @HttpCode(HttpStatus.NO_CONTENT)
   @Header('Cache-Control', 'no-store')
   reset(
-    @Body({
-      schema: z.strictObject({
-        code: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-        newPassword,
-      }),
-    })
-    body: {
-      code: string;
-      newPassword: string;
-    },
+    @Body({ schema: resetSchema })
+    body: z.infer<typeof resetSchema>,
   ) {
-    return this.passwords.reset(body.code, body.newPassword);
+    return this.passwords.reset(
+      body.code,
+      body.newPassword,
+      'email' in body ? body.email : undefined,
+    );
   }
 }

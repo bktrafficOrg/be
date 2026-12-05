@@ -1,8 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import type { ConfigType } from '@nestjs/config';
 import { OnEvent } from '@nestjs/event-emitter';
-import nodemailer, { type Transporter } from 'nodemailer';
-import { applicationConfig } from '../../config/application.config.js';
 import {
   SUBSCRIPTION_APPROVED,
   SUBSCRIPTION_REQUESTED,
@@ -10,30 +7,19 @@ import {
 } from '../subscriptions/subscription.events.js';
 import { SubscriptionPlan } from '../subscriptions/entities/subscription.entity.js';
 import { IdentityRepository } from '../identity/identity.repository.js';
+import {
+  subscriptionActivatedEmail,
+  subscriptionReviewEmail,
+} from './email-templates.js';
+import { MailService } from './mail.module.js';
 
 @Injectable()
 export class SubscriptionEmailListener {
   private readonly logger = new Logger(SubscriptionEmailListener.name);
-  private readonly transport?: Transporter;
-
   constructor(
-    @Inject(applicationConfig.KEY)
-    config: ConfigType<typeof applicationConfig>,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
-  ) {
-    if (config.smtp) {
-      this.transport = nodemailer.createTransport(
-        {
-          url: config.smtp.url,
-          requireTLS: true,
-          connectionTimeout: 5_000,
-          greetingTimeout: 5_000,
-          socketTimeout: 10_000,
-        },
-        { from: config.smtp.from },
-      );
-    }
-  }
+    @Inject(MailService) private readonly mail: MailService,
+  ) {}
 
   @OnEvent(SUBSCRIPTION_REQUESTED, { async: true })
   async notifyAdmins({
@@ -42,8 +28,7 @@ export class SubscriptionEmailListener {
     email,
     plan,
   }: SubscriptionNotification) {
-    const transport = this.transport;
-    if (!transport) {
+    if (!this.mail.enabled) {
       this.logger.warn(
         'Subscription request email skipped because SMTP is unconfigured.',
       );
@@ -59,18 +44,14 @@ export class SubscriptionEmailListener {
         );
         return;
       }
+      const message = subscriptionReviewEmail(
+        email,
+        userId,
+        subscriptionId,
+        planName,
+      );
       const outcome = await Promise.allSettled(
-        recipients.map((to) =>
-          transport.sendMail({
-            to,
-            subject: `BKTraffic Control Plane - ${planName} Approval Requested`,
-            text: [
-              `${email} requested ${planName} access.`,
-              `User ID: ${userId}`,
-              `To approve, send POST /users/subscription-requests/${subscriptionId}/approve with an admin token.`,
-            ].join('\n'),
-          }),
-        ),
+        recipients.map((to) => this.mail.send(to, message)),
       );
       if (outcome.some(({ status }) => status === 'rejected')) {
         this.logger.error(
@@ -91,7 +72,7 @@ export class SubscriptionEmailListener {
     plan,
     maxAgentsAllowed,
   }: SubscriptionNotification) {
-    if (!this.transport) {
+    if (!this.mail.enabled) {
       this.logger.warn(
         'Subscription email skipped because SMTP is unconfigured.',
       );
@@ -99,11 +80,10 @@ export class SubscriptionEmailListener {
     }
     const planName = plan === SubscriptionPlan.FREE ? 'Free Tier' : 'Plus';
     try {
-      await this.transport.sendMail({
-        to: email,
-        subject: `Welcome to BKTraffic Control Plane - ${planName} Activated`,
-        text: `Welcome to BKTraffic! Your ${planName} is active. Your edge agent quota is ${maxAgentsAllowed}.`,
-      });
+      await this.mail.send(
+        email,
+        subscriptionActivatedEmail(planName, maxAgentsAllowed),
+      );
     } catch {
       this.logger.error(
         `Subscription activation email failed for user ${userId}.`,

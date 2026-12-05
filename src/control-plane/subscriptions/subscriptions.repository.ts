@@ -158,6 +158,8 @@ export class SubscriptionsRepository {
         email: string;
         plan: SubscriptionPlan;
         requestedAt: Date;
+        approvedAt?: Date;
+        openCheckout: boolean;
       }>([
         {
           $match: {
@@ -186,6 +188,13 @@ export class SubscriptionsRepository {
             userId: 1,
             plan: 1,
             requestedAt: 1,
+            approvedAt: 1,
+            openCheckout: {
+              $and: [
+                { $ne: [{ $ifNull: ['$paymentOrderCode', null] }, null] },
+                { $eq: [{ $ifNull: ['$paymentClosedAt', null] }, null] },
+              ],
+            },
             email: '$user.email',
           },
         },

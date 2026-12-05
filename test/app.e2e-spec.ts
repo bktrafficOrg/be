@@ -27,8 +27,12 @@ import {
 } from '../src/control-plane/identity/entities/user.entity.js';
 import { IdentityRepository } from '../src/control-plane/identity/identity.repository.js';
 import type { NodeEntity } from '../src/topology/entities/node.entity.js';
-import { MongoRegistrationRepository } from '../src/topology/storage/mongo-registration.repository.js';
+import {
+  MongoRegistrationRepository,
+  type TopologyRegistrationPlan,
+} from '../src/topology/storage/mongo-registration.repository.js';
 import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
+import { TomtomService } from '../src/tomtom/tomtom.service.js';
 
 describe('Topology HTTP API', () => {
   let app: INestApplication<App>;
@@ -80,7 +84,10 @@ describe('Topology HTTP API', () => {
       .overrideProvider(MongoRegistrationRepository)
       .useValue({
         mutateGraph: async (operation: () => Promise<unknown>) => operation(),
-        findActiveAgent: async (agentId: string) => agents.has(agentId),
+        findActiveAgent: async (agentId: string) => {
+          const managedNodes = agents.get(agentId);
+          return managedNodes && { managedNodes };
+        },
         findCandidates: async (cells: string[]) => {
           const requested = new Set(cells);
           return [...nodes.values()].filter((node) =>
@@ -89,14 +96,15 @@ describe('Topology HTTP API', () => {
         },
         saveRegistration: async (
           agentId: string,
-          newIds: string[],
-          newNodes: NodeEntity[],
+          { nodeIds, newNodes, extendedNodes }: TopologyRegistrationPlan,
         ) => {
           const managedNodes = [
-            ...new Set([...(agents.get(agentId) ?? []), ...newIds]),
+            ...new Set([...(agents.get(agentId) ?? []), ...nodeIds]),
           ];
           agents.set(agentId, managedNodes);
           for (const node of newNodes) nodes.set(node._id, node);
+          for (const [nodeId, cells] of extendedNodes)
+            nodes.get(nodeId)?.h3Cells.push(...cells);
           return managedNodes;
         },
         findAgent: async (agentId: string) => {
@@ -128,6 +136,28 @@ describe('Topology HTTP API', () => {
     const fixture = await builder.compile();
     app = fixture.createNestApplication();
     await app.init();
+  });
+
+  it('searches for a place without a login and validates the query', async () => {
+    const http = request(app.getHttpServer());
+    const search = vi
+      .spyOn(app.get(TomtomService), 'searchPlace')
+      .mockResolvedValue({ position: { lat: 21.0285, lng: 105.8542 } });
+    try {
+      await http.get('/map/search').expect(400);
+      await http.get('/map/search').query({ q: '   ' }).expect(400);
+      await http
+        .get('/map/search')
+        .query({ q: 'x'.repeat(201) })
+        .expect(400);
+      await http
+        .get('/map/search')
+        .query({ q: ' Hà Nội ' })
+        .expect(200, { position: { lat: 21.0285, lng: 105.8542 } });
+      expect(search).toHaveBeenCalledExactlyOnceWith('Hà Nội');
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it('updates the authenticated agent and reuses nodes for a partially new registration', async () => {

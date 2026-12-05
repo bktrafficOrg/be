@@ -6,6 +6,7 @@ import type { Model } from 'mongoose';
 import { applicationConfig } from '../../config/application.config.js';
 import { TopologyStorageModule } from '../../topology/storage/topology-storage.module.js';
 import { AuditModule } from '../audit/audit.module.js';
+import { MailModule } from '../notifications/mail.module.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import {
@@ -25,6 +26,7 @@ import { UsersService } from './users.service.js';
   imports: [
     TopologyStorageModule,
     AuditModule,
+    MailModule,
     JwtModule.registerAsync({
       inject: [applicationConfig.KEY],
       useFactory: (config: ConfigType<typeof applicationConfig>) => ({

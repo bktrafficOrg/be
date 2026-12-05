@@ -23,10 +23,12 @@ export class SubmissionService {
     { submissions }: SubmissionDto,
     apiKeyHash?: string,
   ) {
+    const receivedAt = new Date();
     const records = submissions.map((submission) => ({
       ...submission,
       _id: randomUUID(),
       agentId,
+      createdAt: receivedAt,
     }));
     const nodeIds = [...new Set(records.map(({ nodeId }) => nodeId))];
     const submissionIds = records.map(({ _id }) => _id);
@@ -37,6 +39,7 @@ export class SubmissionService {
           nodeIds,
           session,
           apiKeyHash,
+          receivedAt,
         ))
       ) {
         throw new ForbiddenException(

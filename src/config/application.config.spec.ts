@@ -59,6 +59,8 @@ describe('application configuration', () => {
     ['REDIS_URL', 'http://localhost'],
     ['REDIS_URL', 'redis:///0'],
     ['SMTP_URL', 'http://smtp.example.com'],
+    ['FORECAST_TIME_BUCKET_MS', '0'],
+    ['FORECAST_TIME_BUCKET_MS', '300000ms'],
   ])('rejects invalid %s=%s', (key, value) => {
     expect(() => parseApplicationConfig({ [key]: value })).toThrow(key);
   });

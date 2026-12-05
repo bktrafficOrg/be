@@ -18,8 +18,8 @@ import { UserRole } from '../identity/entities/user.entity.js';
 import type { HumanPrincipal } from '../identity/guards/human-auth.guard.js';
 import { IdentityRepository } from '../identity/identity.repository.js';
 import {
-  COLLABORATOR_DELETED,
-  type CollaboratorDeleted,
+  USER_DELETED,
+  type UserDeleted,
   UsersService,
 } from '../identity/users.service.js';
 import {
@@ -627,11 +627,8 @@ export class SubscriptionsService {
     });
   }
 
-  @OnEvent(COLLABORATOR_DELETED, { suppressErrors: false })
-  async cancelDeletedAccountSubscriptions({
-    userId,
-    session,
-  }: CollaboratorDeleted) {
+  @OnEvent(USER_DELETED, { suppressErrors: false })
+  async cancelDeletedAccountSubscriptions({ userId, session }: UserDeleted) {
     const pending = await this.subscriptions.findForUser(
       userId,
       SubscriptionStatus.PENDING,
@@ -657,6 +654,33 @@ export class SubscriptionsService {
     };
   }
 
+  current(actor: HumanPrincipal) {
+    return this.graph.transact(async (session) => {
+      const user = await this.identities.findActiveUser(actor.userId, session);
+      if (!user || user.authVersion !== actor.authVersion)
+        throw new UnauthorizedException();
+      const active = await this.subscriptions.findForUser(
+        actor.userId,
+        SubscriptionStatus.ACTIVE,
+        session,
+      );
+      const pending = await this.subscriptions.findForUser(
+        actor.userId,
+        SubscriptionStatus.PENDING,
+        session,
+      );
+      return {
+        maxAgentsAllowed: user.maxAgentsAllowed,
+        active: active && this.toResponse(active),
+        pending: pending && this.toResponse(pending),
+      };
+    });
+  }
+
+  private toResponse({ _id, userId: _userId, ...record }: SubscriptionEntity) {
+    return { subscriptionId: _id, ...record };
+  }
+
   async history(actor: HumanPrincipal, before?: string) {
     const rows = await this.subscriptions.history(
       actor.userId,
@@ -665,10 +689,7 @@ export class SubscriptionsService {
     );
     const subscriptions = rows
       .slice(0, PAGE_SIZE)
-      .map(({ _id, userId: _userId, ...row }) => ({
-        subscriptionId: _id,
-        ...row,
-      }));
+      .map((row) => this.toResponse(row));
     return {
       subscriptions,
       nextCursor:

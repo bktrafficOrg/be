@@ -2,15 +2,22 @@ import { Module } from '@nestjs/common';
 import { AgentsModule } from '../control-plane/agents/agents.module.js';
 import { AuditModule } from '../control-plane/audit/audit.module.js';
 import { IdentityModule } from '../control-plane/identity/identity.module.js';
-import { H3CoverageService } from './h3-coverage.service.js';
+import { TomtomModule } from '../tomtom/tomtom.module.js';
 import { TopologyStorageModule } from './storage/topology-storage.module.js';
-import { RedisCoverageCache } from './storage/redis-coverage.cache.js';
+import { TopologyPlanningModule } from './topology-planning.module.js';
 import { TopologyController } from './topology.controller.js';
 import { TopologyService } from './topology.service.js';
 
 @Module({
-  imports: [AgentsModule, AuditModule, IdentityModule, TopologyStorageModule],
+  imports: [
+    AgentsModule,
+    AuditModule,
+    IdentityModule,
+    TopologyStorageModule,
+    TopologyPlanningModule,
+    TomtomModule,
+  ],
   controllers: [TopologyController],
-  providers: [TopologyService, H3CoverageService, RedisCoverageCache],
+  providers: [TopologyService],
 })
 export class TopologyModule {}

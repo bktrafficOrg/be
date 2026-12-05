@@ -2,7 +2,15 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 
 export enum UserRole {
   ADMIN = 'ADMIN',
-  COLLABORATOR = 'COLLABORATOR',
+  USER = 'USER',
+}
+
+// Read old documents during rolling upgrades. All new writes use USER.
+export const LEGACY_USER_ROLE = 'COLLABORATOR';
+export const storedUserRoles = [UserRole.USER, LEGACY_USER_ROLE] as const;
+
+export function normalizeUserRole(role: UserRole | typeof LEGACY_USER_ROLE) {
+  return role === LEGACY_USER_ROLE ? UserRole.USER : role;
 }
 
 export enum UserStatus {
@@ -33,6 +41,12 @@ export class UserEntity {
   @Prop({ type: Date, select: false })
   passwordResetExpiresAt?: Date;
 
+  @Prop({ type: Number, select: false })
+  passwordResetAttempts?: number;
+
+  @Prop({ type: Date, select: false })
+  passwordResetRetryAt?: Date;
+
   @Prop({ type: String, select: false })
   passwordHash?: string;
 
@@ -40,7 +54,7 @@ export class UserEntity {
   googleSubject?: string;
 
   @Prop({ type: String, enum: UserRole, required: true })
-  role: UserRole;
+  role: UserRole | typeof LEGACY_USER_ROLE;
 
   @Prop({
     type: Number,

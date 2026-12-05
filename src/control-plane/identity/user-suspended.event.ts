@@ -1,7 +1,7 @@
 import type { ClientSession } from 'mongoose';
 
-export const COLLABORATOR_SUSPENDED = 'collaborator.suspended';
-export type CollaboratorSuspended = {
+export const USER_SUSPENDED = 'user.suspended';
+export type UserSuspended = {
   ownerId: string;
   actorId: string;
   session: ClientSession;

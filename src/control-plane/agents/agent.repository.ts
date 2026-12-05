@@ -5,6 +5,7 @@ import {
   AgentEntity,
   AgentStatus,
   activeAgentStatuses,
+  quotaAgentStatuses,
 } from './entities/agent.entity.js';
 
 @Injectable()
@@ -13,9 +14,156 @@ export class AgentRepository {
     @InjectModel(AgentEntity.name) private readonly agents: Model<AgentEntity>,
   ) {}
 
+  async statistics(session: ClientSession, ownerId?: string) {
+    const [result] = await this.agents
+      .aggregate<{
+        agents: { total: number; enabled: number; quotaUsed: number }[];
+        nodes: { total: number }[];
+      }>([
+        ...(ownerId ? [{ $match: { ownerId } }] : []),
+        {
+          $facet: {
+            agents: [
+              {
+                $group: {
+                  _id: null,
+                  total: { $sum: 1 },
+                  enabled: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $in: ['$status', activeAgentStatuses] },
+                            {
+                              $gt: [
+                                { $size: { $ifNull: ['$managedNodes', []] } },
+                                0,
+                              ],
+                            },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  quotaUsed: {
+                    $sum: {
+                      $cond: [{ $in: ['$status', quotaAgentStatuses] }, 1, 0],
+                    },
+                  },
+                },
+              },
+            ],
+            nodes: [
+              { $unwind: '$managedNodes' },
+              { $group: { _id: '$managedNodes' } },
+              { $count: 'total' },
+            ],
+          },
+        },
+      ])
+      .read('primary')
+      .session(session)
+      .exec();
+    return {
+      totalAgents: result?.agents[0]?.total ?? 0,
+      enabledAgents: result?.agents[0]?.enabled ?? 0,
+      quotaUsed: result?.agents[0]?.quotaUsed ?? 0,
+      managedNodes: result?.nodes[0]?.total ?? 0,
+    };
+  }
+
+  healthRecords(ownerId?: string, session?: ClientSession) {
+    return this.agents
+      .find(ownerId === undefined ? {} : { ownerId })
+      .select({
+        status: 1,
+        managedNodes: 1,
+        monitoringSince: 1,
+        nodeMonitoringSince: 1,
+        lastSubmissions: 1,
+        createdAt: 1,
+      })
+      .read('primary')
+      .session(session ?? null)
+      .lean()
+      .cursor();
+  }
+
+  findSummary(agentId: string, ownerId?: string) {
+    return this.agents
+      .findOne({ _id: agentId, ...(ownerId && { ownerId }) })
+      .select({
+        _id: 1,
+        ownerId: 1,
+        name: 1,
+        description: 1,
+        status: 1,
+        managedNodes: 1,
+        monitoringSince: 1,
+        lastSubmissions: 1,
+        nodeMonitoringSince: 1,
+        createdAt: 1,
+      })
+      .read('primary')
+      .lean()
+      .exec();
+  }
+
+  list(ownerId?: string, after?: string) {
+    return this.agents
+      .find(
+        {
+          ...(ownerId && { ownerId }),
+          ...(after && { _id: { $gt: after } }),
+        },
+        {
+          _id: 1,
+          ownerId: 1,
+          name: 1,
+          description: 1,
+          status: 1,
+          managedNodes: 1,
+          createdAt: 1,
+          monitoringSince: 1,
+          lastSubmissions: 1,
+          nodeMonitoringSince: 1,
+        },
+      )
+      .read('primary')
+      .sort({ _id: 1 })
+      .limit(51)
+      .lean()
+      .exec();
+  }
+
+  async setStatus(
+    agentId: string,
+    status: AgentStatus,
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId },
+      {
+        $set: {
+          status,
+          ...(status === AgentStatus.OFFLINE && {
+            monitoringSince: new Date(),
+          }),
+        },
+      },
+      { session },
+    );
+  }
+
   findCredentials(agentId: string) {
     return this.agents
-      .findOne({ _id: agentId, status: { $in: activeAgentStatuses } })
+      .findOne({
+        _id: agentId,
+        status: { $in: activeAgentStatuses },
+        'managedNodes.0': { $exists: true },
+      })
       .select({ _id: 1, ownerId: 1, apiKeyHash: 1, managedNodes: 1 })
       .lean()
       .exec();
@@ -31,7 +179,8 @@ export class AgentRepository {
       {
         _id: agentId,
         ...(ownerId && { ownerId }),
-        status: { $in: activeAgentStatuses },
+        status: { $in: quotaAgentStatuses },
+        'managedNodes.0': { $exists: true },
       },
       { $set: { apiKeyHash } },
       { session },
@@ -56,19 +205,22 @@ export class AgentRepository {
 
   countActive(ownerId: string, session: ClientSession) {
     return this.agents
-      .countDocuments({ ownerId, status: { $in: activeAgentStatuses } })
+      .countDocuments({ ownerId, status: { $in: quotaAgentStatuses } })
       .session(session)
       .exec();
   }
 
   async createAgent(
-    agent: Required<Pick<AgentEntity, '_id' | 'ownerId' | 'apiKeyHash'>>,
+    agent: Required<
+      Pick<AgentEntity, '_id' | 'ownerId' | 'apiKeyHash' | 'managedNodes'>
+    > &
+      Pick<AgentEntity, 'name' | 'description' | 'connections'>,
     session: ClientSession,
   ) {
     await new this.agents({
       ...agent,
-      status: AgentStatus.OFFLINE,
-      managedNodes: [],
+      status: AgentStatus.ONLINE,
+      monitoringSince: new Date(),
     }).save({ session });
   }
 
@@ -83,9 +235,17 @@ export class AgentRepository {
         _id: agentId,
         ownerId: { $exists: false },
         apiKeyHash: { $exists: false },
+        'managedNodes.0': { $exists: true },
         $or: [{ status: AgentStatus.REVOKED }, { status: { $exists: false } }],
       },
-      { $set: { ownerId, apiKeyHash, status: AgentStatus.OFFLINE } },
+      {
+        $set: {
+          ownerId,
+          apiKeyHash,
+          status: AgentStatus.OFFLINE,
+          monitoringSince: new Date(),
+        },
+      },
       { session },
     );
     return result.matchedCount === 1;
@@ -93,7 +253,7 @@ export class AgentRepository {
 
   async revokeOwnedAgents(ownerId: string, session: ClientSession) {
     const result = await this.agents.updateMany(
-      { ownerId, status: { $in: activeAgentStatuses } },
+      { ownerId, status: { $in: quotaAgentStatuses } },
       { $set: { status: AgentStatus.REVOKED } },
       { session },
     );
@@ -105,6 +265,7 @@ export class AgentRepository {
     nodeIds: string[],
     session: ClientSession,
     apiKeyHash?: string,
+    receivedAt = new Date(),
   ) {
     // Write the same agent document as suspension and deletion to serialize access changes.
     const result = await this.agents.updateOne(
@@ -114,7 +275,12 @@ export class AgentRepository {
         managedNodes: { $all: nodeIds },
         ...(apiKeyHash && { apiKeyHash }),
       },
-      { $inc: { submissionVersion: 1 } },
+      {
+        $inc: { submissionVersion: 1 },
+        $max: Object.fromEntries(
+          nodeIds.map((nodeId) => [`lastSubmissions.${nodeId}`, receivedAt]),
+        ),
+      },
       { session, timestamps: false },
     );
     return result.matchedCount === 1;

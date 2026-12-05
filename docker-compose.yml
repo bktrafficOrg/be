@@ -47,7 +47,7 @@ services:
       - bktraffic_net
 
   bktraffic-backend:
-    image: phuongnguyen7035/bktraffic-be:v1.0.0
+    image: ${BKTRAFFIC_BACKEND_IMAGE:-bktraffic-be:latest}
     container_name: bktraffic-backend-app
     ports:
       - "3000:3000" 

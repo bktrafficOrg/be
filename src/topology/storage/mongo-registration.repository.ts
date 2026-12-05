@@ -12,7 +12,20 @@ import {
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../entities/node.entity.js';
 
+export interface TopologyRegistrationPlan {
+  nodeIds: string[];
+  pathNodeIds: string[];
+  newNodes: NodeEntity[];
+  extendedNodes: Map<string, Set<string>>;
+}
+
 const GRAPH_LOCK_ID = 'topology';
+
+function monitoringFields(nodeIds: string[], now: Date) {
+  return Object.fromEntries(
+    nodeIds.map((id) => [`nodeMonitoringSince.${id}`, now]),
+  );
+}
 
 @Injectable()
 export class MongoRegistrationRepository implements OnModuleInit {
@@ -78,6 +91,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
       .findOne({
         _id: agentId,
         status: { $in: activeAgentStatuses },
+        'managedNodes.0': { $exists: true },
         ...(apiKeyHash && { apiKeyHash }),
       })
       .session(session ?? null)
@@ -87,24 +101,61 @@ export class MongoRegistrationRepository implements OnModuleInit {
 
   async saveRegistration(
     agentId: string,
-    nodeIds: string[],
-    newNodes: NodeEntity[],
+    plan: TopologyRegistrationPlan,
     session: ClientSession,
+    options?: { activationHash?: string; previousNodes: string[] },
   ) {
+    const { nodeIds } = plan;
+    const now = new Date();
+    const previous = new Set(options?.previousNodes);
+    const activationHash = options?.activationHash;
+    const monitoring =
+      options && !activationHash
+        ? monitoringFields(
+            nodeIds.filter((id) => !previous.has(id)),
+            now,
+          )
+        : {};
     const agent = await this.agents
       .findOneAndUpdate(
         { _id: agentId, status: { $in: activeAgentStatuses } },
         {
           $addToSet: { managedNodes: { $each: nodeIds } },
-          $set: { status: AgentStatus.ONLINE },
+          $set: {
+            status: AgentStatus.ONLINE,
+            ...monitoring,
+            ...(activationHash && {
+              apiKeyHash: activationHash,
+              monitoringSince: now,
+            }),
+          },
         },
         { session, returnDocument: 'after' },
       )
       .lean()
       .exec();
     if (!agent) throw new UnauthorizedException('Agent is unavailable.');
-    await this.nodes.insertMany(newNodes, { session });
+    await this.saveNodeCoverage(plan, session);
     return agent.managedNodes;
+  }
+
+  async saveNodeCoverage(
+    { newNodes, extendedNodes }: TopologyRegistrationPlan,
+    session: ClientSession,
+  ) {
+    if (newNodes.length) await this.nodes.insertMany(newNodes, { session });
+    if (extendedNodes.size) {
+      // Matching under the graph lock already removed cells present in each node.
+      await this.nodes.bulkWrite(
+        Array.from(extendedNodes, ([_id, cells]) => ({
+          updateOne: {
+            filter: { _id },
+            update: { $push: { h3Cells: { $each: [...cells] } } },
+          },
+        })),
+        { session },
+      );
+    }
   }
 
   async importLegacyRegistration(
@@ -138,6 +189,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
           agentId: agent._id,
           managedNodes: agent.managedNodes.map((node) => node._id),
           nodes: agent.managedNodes,
+          ...(agent.connections?.length && { connections: agent.connections }),
         };
       },
       { readPreference: 'primary', readConcern: { level: 'snapshot' } },
@@ -171,10 +223,29 @@ export class MongoRegistrationRepository implements OnModuleInit {
     agentId: string,
     nodeIds: string[],
     session: ClientSession,
+    removed: string[] = [],
+    added: string[] = [],
   ) {
+    const unset = Object.fromEntries(
+      removed.flatMap((id) => [
+        [`lastSubmissions.${id}`, 1] as const,
+        [`nodeMonitoringSince.${id}`, 1] as const,
+      ]),
+    );
+    if (!nodeIds.length) unset.apiKeyHash = 1;
     await this.agents.updateOne(
       { _id: agentId },
-      { $set: { managedNodes: nodeIds } },
+      {
+        $set: { managedNodes: nodeIds, ...monitoringFields(added, new Date()) },
+        ...(Object.keys(unset).length > 0 && { $unset: unset }),
+        ...(removed.length > 0 && {
+          $pull: {
+            connections: {
+              $or: [{ source: { $in: removed } }, { target: { $in: removed } }],
+            },
+          },
+        }),
+      },
       { session },
     );
   }

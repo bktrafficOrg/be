@@ -15,13 +15,19 @@ import {
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
+import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
-import { SubscriptionEntity } from '../src/control-plane/subscriptions/entities/subscription.entity.js';
+import {
+  SubscriptionEntity,
+  SubscriptionPlan,
+  SubscriptionStatus,
+} from '../src/control-plane/subscriptions/entities/subscription.entity.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import {
   UserEntity,
   UserRole,
+  UserStatus,
 } from '../src/control-plane/identity/entities/user.entity.js';
 import { RedisRateLimitStorage } from '../src/control-plane/rate-limit/rate-limit.module.js';
 import {
@@ -29,6 +35,7 @@ import {
   AgentStatus,
 } from '../src/control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../src/topology/entities/node.entity.js';
+import { TomtomService } from '../src/tomtom/tomtom.service.js';
 import { MongoRegistrationRepository } from '../src/topology/storage/mongo-registration.repository.js';
 import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
 
@@ -55,7 +62,7 @@ const prediction = (nodeId: string) => ({
   timestamp,
 });
 
-type Provisioned = { agentId: string; apiKey: string };
+type Provisioned = { agentId: string; apiKey: string; managedNodes: string[] };
 type Registration = { agentId: string; managedNodes: string[] };
 
 function refreshCookie(headers: Record<string, unknown>) {
@@ -73,17 +80,29 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   let admin: string;
   let collaborator: string;
   let rateLimiter: ThrottlerStorageService;
+  let provisionedCount: number;
   let config: ReturnType<typeof parseApplicationConfig>;
   const http = () => request(app.getHttpServer());
 
-  async function login(email: string) {
-    return http().post('/auth/login').send({ email, password }).expect(200);
+  async function login(email: string, credential = password) {
+    return http()
+      .post('/auth/login')
+      .send({ email, password: credential })
+      .expect(200);
   }
 
-  async function provision(as = collaborator) {
+  async function provision(as = collaborator, paths?: number[][][]) {
+    const latitude = 11 + 0.01 * provisionedCount++;
+    const route = paths ?? [
+      [
+        [latitude, 106.65],
+        [latitude + 0.0001, 106.6501],
+      ],
+    ];
     const response = await http()
       .post('/agents')
       .auth(as, { type: 'bearer' })
+      .send({ paths: route })
       .expect(201);
     return response.body as Provisioned;
   }
@@ -96,6 +115,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   }
 
   beforeEach(async () => {
+    provisionedCount = 0;
     sendMail.mockReset();
     sendMail.mockResolvedValue(undefined);
     connection = await new Mongoose()
@@ -141,7 +161,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         _id: ownerId,
         email: 'owner@example.com',
         passwordHash,
-        role: UserRole.COLLABORATOR,
+        role: UserRole.USER,
         maxAgentsAllowed: 5,
       },
       {
@@ -162,13 +182,581 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await app.close();
   });
 
+  it('returns public forecasts at the exact rounded timestamp with node geometry', async () => {
+    config.forecastTimeBucketMs = 300_000;
+    const {
+      agentId,
+      managedNodes: [nodeId],
+    } = await provision(collaborator, [firstPath]);
+    const submissions = app.get<Model<NodeSubmissionEntity>>(
+      getModelToken(NodeSubmissionEntity.name),
+    );
+    const resolvedTimestamp = '2026-12-05T10:30:00.000Z';
+    await submissions.create([
+      {
+        ...prediction(nodeId),
+        _id: randomUUID(),
+        agentId,
+        timestamp: resolvedTimestamp,
+        predictedSpeed: 20,
+      },
+      {
+        ...prediction(nodeId),
+        _id: randomUUID(),
+        agentId,
+        timestamp: resolvedTimestamp,
+        predictedSpeed: 40,
+      },
+      {
+        ...prediction(nodeId),
+        _id: randomUUID(),
+        agentId,
+        timestamp: '2026-12-05T10:31:00Z',
+      },
+      {
+        ...prediction(randomUUID()),
+        _id: randomUUID(),
+        agentId,
+        timestamp: resolvedTimestamp,
+      },
+    ]);
+    const forecast = (timestamp: string | number) =>
+      http().get('/map/forecast').query({ timestamp });
+    const expected = {
+      resolvedTimestamp,
+      data: [{ nodeId, averageSpeed: 30, polyline: firstPath }],
+    };
+    await forecast('2026-12-05T17:31:59+07:00').expect(200, expected);
+    await forecast(Date.parse(resolvedTimestamp)).expect(200, expected);
+    await forecast('2026-12-05T10:35:00Z').expect(200, {
+      resolvedTimestamp: '2026-12-05T10:35:00.000Z',
+      data: [],
+    });
+    await forecast('invalid').expect(400);
+  });
+
+  it('provisions named agents with directional connections between resolved nodes', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const existing = await provision(collaborator, [firstPath]);
+    const request = {
+      name: ' Roadside unit ',
+      description: 'North entrance',
+      paths: [firstPath, secondPath, firstPath],
+      connections: [
+        { source: 0, target: 1 },
+        { source: 2, target: 1 },
+        { source: 0, target: 2 },
+      ],
+    };
+    await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send({ ...request, connections: [{ source: 0, target: 3 }] })
+      .expect(400);
+    const { body } = await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send(request)
+      .expect(201);
+    const { agentId, managedNodes } = body as Provisioned;
+    const [source, target] = managedNodes;
+    expect(source).toBe(existing.managedNodes[0]);
+    expect(managedNodes).toHaveLength(2);
+    const topology = () =>
+      http().get(`/topology/agents/${agentId}`).auth(collaborator, bearer);
+    expect((await topology().expect(200)).body.connections).toEqual([
+      { source, target },
+    ]);
+    expect(
+      (
+        await http()
+          .get(`/agents/${agentId}`)
+          .auth(collaborator, bearer)
+          .expect(200)
+      ).body,
+    ).toMatchObject({ name: 'Roadside unit', description: 'North entrance' });
+    await http()
+      .delete(`/topology/agents/${agentId}/nodes/${target}`)
+      .auth(collaborator, bearer)
+      .expect(200);
+    expect((await topology().expect(200)).body.connections).toBeUndefined();
+  });
+
+  it('allows signed-in users and admins to look up a road with valid coordinates', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const lookup = (lat: number | string, lng: number) =>
+      http().get('/topology/snap-to-road').query({ lat, lng });
+    const snap = vi
+      .spyOn(app.get(TomtomService), 'snapToNearestRoad')
+      .mockResolvedValue([
+        [10.1, 106.1],
+        [10.2, 106.2],
+      ]);
+    await lookup(10.1, 106.1).expect(401);
+    await lookup(91, 106.1).auth(collaborator, bearer).expect(400);
+    await lookup('', 106.1).auth(admin, bearer).expect(400);
+    expect(snap).not.toHaveBeenCalled();
+    await lookup(10.1, 106.1)
+      .auth(collaborator, bearer)
+      .expect(200, [
+        [10.1, 106.1],
+        [10.2, 106.2],
+      ]);
+    await lookup(10.1, 106.1)
+      .auth(admin, bearer)
+      .expect(200, [
+        [10.1, 106.1],
+        [10.2, 106.2],
+      ]);
+    expect(snap).toHaveBeenCalledTimes(2);
+    expect(snap).toHaveBeenCalledWith(10.1, 106.1);
+  });
+
+  it('reports user and active subscription counts only to admins', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const addUser = async (status: UserStatus) => {
+      const userId = randomUUID();
+      await users.create({
+        _id: userId,
+        email: `${userId}@example.com`,
+        role: UserRole.USER,
+        status,
+      });
+      return userId;
+    };
+    const subscriptions = app.get<Model<SubscriptionEntity>>(
+      getModelToken(SubscriptionEntity.name),
+    );
+    const addPlan = (
+      userId: string,
+      plan: SubscriptionPlan,
+      status: SubscriptionStatus,
+      expiresAt: Date | null = null,
+    ) =>
+      subscriptions.create({
+        _id: randomUUID(),
+        userId,
+        plan,
+        status,
+        expiresAt,
+        maxAgentsAllowed: plan === SubscriptionPlan.FREE ? 1 : 10,
+      });
+
+    await users.collection.updateOne(
+      { _id: ownerId },
+      { $set: { role: 'COLLABORATOR' } },
+    );
+    await addPlan(ownerId, SubscriptionPlan.FREE, SubscriptionStatus.ACTIVE);
+    await addPlan(ownerId, SubscriptionPlan.PLUS, SubscriptionStatus.PENDING);
+    await addPlan(
+      await addUser(UserStatus.ACTIVE),
+      SubscriptionPlan.PLUS,
+      SubscriptionStatus.ACTIVE,
+    );
+    await addPlan(
+      await addUser(UserStatus.SUSPENDED),
+      SubscriptionPlan.PLUS,
+      SubscriptionStatus.ACTIVE,
+    );
+    await addPlan(
+      await addUser(UserStatus.ACTIVE),
+      SubscriptionPlan.FREE,
+      SubscriptionStatus.ACTIVE,
+      new Date(0),
+    );
+    const stats = () => http().get('/admin/stats/users');
+    await stats().expect(401);
+    await stats().auth(collaborator, bearer).expect(403);
+    await stats()
+      .auth(admin, bearer)
+      .expect(200, { totalUsers: 4, freeUsers: 1, plusUsers: 1 });
+  });
+
+  it('reports system-wide health and counts nodes once through an admin-only GET', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const healthy = await provision(collaborator, [firstPath]);
+    const disconnected = await provision(collaborator, [firstPath, secondPath]);
+    const paused = await provision();
+    const stale = new Date(
+      Date.now() - (config.agentTimeoutMinutes + 1) * 60_000,
+    );
+    await agents.updateOne(
+      { _id: disconnected.agentId },
+      { $set: { monitoringSince: stale } },
+    );
+    await agents.updateOne(
+      { _id: paused.agentId },
+      { $set: { status: AgentStatus.PAUSED } },
+    );
+    await http()
+      .post('/nodes/submissions')
+      .set('x-api-key', healthy.apiKey)
+      .send({ submissions: [prediction(healthy.managedNodes[0])] })
+      .expect(201);
+    const stats = () => http().get('/admin/stats/topology');
+    await stats().expect(401);
+    await stats().auth(collaborator, bearer).expect(403);
+    await stats()
+      .auth(admin, bearer)
+      .expect(200, {
+        totalAgents: 3,
+        enabledAgents: 2,
+        totalNodes: 3,
+        health: {
+          HEALTHY: 1,
+          DEGRADED: 0,
+          DISCONNECTED: 1,
+          WAITING: 0,
+          INACTIVE: 1,
+          UNCONFIGURED: 0,
+        },
+      });
+    await http().post('/admin/stats/topology').auth(admin, bearer).expect(404);
+  });
+
+  it('normalizes legacy roles and reports password capability without sending credentials', async () => {
+    await users.collection.updateOne(
+      { _id: ownerId },
+      { $set: { role: 'COLLABORATOR' } },
+    );
+    const bearer = { type: 'bearer' } as const;
+    const local = await http()
+      .get('/users/me')
+      .auth(collaborator, bearer)
+      .expect(200);
+    expect(local.body).toMatchObject({ role: 'USER', hasLocalPassword: true });
+    expect(local.body.passwordHash).toBeUndefined();
+    const callback = await googleCallback('google-new-code').expect(200);
+    const google = await http()
+      .get('/users/me')
+      .auth(callback.body.access_token as string, bearer)
+      .expect(200);
+    expect(google.body).toMatchObject({
+      role: 'USER',
+      hasLocalPassword: false,
+    });
+    const list = await http().get('/users').auth(admin, bearer).expect(200);
+    expect(list.body.users).toContainEqual(
+      expect.objectContaining({ userId: ownerId, role: 'USER' }),
+    );
+    await provision();
+    await http().get('/agents/health').auth(collaborator, bearer).expect(200, {
+      HEALTHY: 0,
+      DEGRADED: 0,
+      DISCONNECTED: 0,
+      WAITING: 1,
+      INACTIVE: 0,
+      UNCONFIGURED: 0,
+    });
+    await http().get('/agents/health').auth(admin, bearer).expect(403);
+  });
+
+  it('issues a key only after topology commits, including recovery for an old empty agent', async () => {
+    const bearer = { type: 'bearer' } as const;
+    await http().post('/agents').auth(collaborator, bearer).expect(400);
+    expect(await agents.countDocuments()).toBe(0);
+    const audit = vi
+      .spyOn(app.get(AuditService), 'append')
+      .mockRejectedValueOnce(new Error('audit failed'));
+    try {
+      await http()
+        .post('/agents')
+        .auth(collaborator, bearer)
+        .send({ paths: [firstPath] })
+        .expect(500);
+    } finally {
+      audit.mockRestore();
+    }
+    expect(await agents.countDocuments()).toBe(0);
+    expect(await nodes.countDocuments()).toBe(0);
+    const entry = await provision(collaborator, [firstPath]);
+    await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send({ paths: [firstPath] })
+      .expect(409);
+    expect(await agents.countDocuments()).toBe(1);
+
+    const oldId = randomUUID();
+    const apiKey = `bktraffic_agent_${oldId}.${randomBytes(32).toString('base64url')}`;
+    await agents.create({
+      _id: oldId,
+      ownerId,
+      apiKeyHash: 'sha256:' + createHash('sha256').update(apiKey).digest('hex'),
+      managedNodes: [],
+    });
+    await register({ agentId: oldId, apiKey, managedNodes: [] }, [
+      secondPath,
+    ]).expect(401);
+    await http()
+      .post(`/agents/${oldId}/rotate-key`)
+      .auth(collaborator, bearer)
+      .expect(404);
+    const recovered = (
+      await http()
+        .post(`/agents/${oldId}/routes`)
+        .auth(collaborator, bearer)
+        .send({ paths: [secondPath] })
+        .expect(200)
+    ).body as Provisioned;
+    expect(recovered).toMatchObject({
+      agentId: oldId,
+      apiKey: expect.any(String),
+      managedNodes: [expect.any(String)],
+    });
+    expect(recovered.apiKey).not.toBe(apiKey);
+    expect(entry.managedNodes).toHaveLength(1);
+    const thirdPath = [
+      [10.781, 106.665],
+      [10.7811, 106.6651],
+    ];
+    const extended = await http()
+      .post(`/agents/${oldId}/routes`)
+      .auth(collaborator, bearer)
+      .send({ paths: [thirdPath] })
+      .expect(200);
+    expect(extended.body).toEqual({
+      agentId: oldId,
+      managedNodes: [recovered.managedNodes[0], expect.any(String)],
+    });
+  });
+
+  it('tracks accepted node submissions independently, expires them and rolls back heartbeat on a failed write', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const first = await provision(collaborator, [firstPath, secondPath]);
+    const thirdPath = [
+      [10.781, 106.665],
+      [10.7811, 106.6651],
+    ];
+    const other = await provision(collaborator, [firstPath, thirdPath]);
+    const [shared, sibling] = first.managedNodes;
+    const stale = new Date(
+      Date.now() - (config.agentTimeoutMinutes + 1) * 60_000,
+    );
+    await agents.updateMany({}, { $set: { monitoringSince: stale } });
+    const details = async (id: string) =>
+      (await http().get(`/agents/${id}`).auth(collaborator, bearer).expect(200))
+        .body;
+    const submit = (key: string, ...ids: string[]) =>
+      http()
+        .post('/nodes/submissions')
+        .set('x-api-key', key)
+        .send({
+          submissions: ids.map((id) => ({
+            ...prediction(id),
+            timestamp: '2000-01-01T00:00:00Z',
+          })),
+        });
+
+    expect(await details(first.agentId)).toMatchObject({
+      health: { status: 'DISCONNECTED', lastSubmissionAt: null },
+    });
+    await submit(first.apiKey, shared, randomUUID()).expect(403);
+    expect(await details(first.agentId)).toMatchObject({
+      health: { lastSubmissionAt: null },
+    });
+
+    const audit = vi
+      .spyOn(app.get(AuditService), 'append')
+      .mockRejectedValueOnce(new Error('audit failed'));
+    try {
+      await submit(first.apiKey, shared).expect(500);
+    } finally {
+      audit.mockRestore();
+    }
+    expect(await details(first.agentId)).toMatchObject({
+      health: { lastSubmissionAt: null },
+    });
+
+    await submit(first.apiKey, shared).expect(201);
+    expect(await details(other.agentId)).toMatchObject({
+      health: { status: 'DISCONNECTED' },
+    });
+    expect(await details(first.agentId)).toMatchObject({
+      health: {
+        status: 'DEGRADED',
+        nodes: [
+          {
+            nodeId: shared,
+            status: 'HEALTHY',
+            lastSubmissionAt: expect.any(String),
+          },
+          { nodeId: sibling, status: 'NO_SIGNAL', lastSubmissionAt: null },
+        ],
+      },
+    });
+    await submit(first.apiKey, sibling).expect(201);
+    expect(await details(first.agentId)).toMatchObject({
+      health: { status: 'HEALTHY' },
+    });
+    const page = await http()
+      .get('/agents')
+      .auth(collaborator, bearer)
+      .expect(200);
+    expect(page.body.agents).toContainEqual(
+      expect.objectContaining({
+        agentId: first.agentId,
+        health: { status: 'HEALTHY', lastSubmissionAt: expect.any(String) },
+      }),
+    );
+    await http()
+      .delete(`/topology/agents/${first.agentId}/nodes/${shared}`)
+      .auth(collaborator, bearer)
+      .expect(200);
+    expect(
+      (await agents.findById(first.agentId).lean())?.lastSubmissions?.[shared],
+    ).toBeUndefined();
+    await agents.updateOne(
+      { _id: first.agentId },
+      { $set: { [`lastSubmissions.${sibling}`]: stale } },
+    );
+    expect(await details(first.agentId)).toMatchObject({
+      health: { status: 'DISCONNECTED' },
+    });
+  });
+
+  it('lists agents by scope and pauses machine access without releasing quota', async () => {
+    const bearer = { type: 'bearer' } as const;
+    await users.updateOne({ _id: ownerId }, { maxAgentsAllowed: 1 });
+    const entry = await provision();
+    const [nodeId] = entry.managedNodes;
+
+    const { body: other } = await googleCallback('google-new-code').expect(200);
+    const otherToken = other.access_token as string;
+    await http()
+      .get('/agents')
+      .auth(otherToken, bearer)
+      .expect(200, { agents: [], nextCursor: null });
+    const detail = `/agents/${entry.agentId}`;
+    await http().get(detail).auth(otherToken, bearer).expect(404);
+    await http()
+      .put(detail + '/status')
+      .auth(otherToken, bearer)
+      .send({ enabled: false })
+      .expect(404);
+    const page = await http().get('/agents').auth(admin, bearer).expect(200);
+    expect(page.body).toEqual({
+      agents: [
+        {
+          agentId: entry.agentId,
+          ownerId,
+          status: 'ONLINE',
+          nodeCount: 1,
+          health: { status: 'WAITING', lastSubmissionAt: null },
+        },
+      ],
+      nextCursor: null,
+    });
+
+    await http()
+      .put(detail + '/status')
+      .auth(collaborator, bearer)
+      .send({ enabled: 'false' })
+      .expect(400);
+    await http()
+      .put(detail + '/status')
+      .auth(collaborator, bearer)
+      .send({ enabled: false })
+      .expect(200, { agentId: entry.agentId, status: 'PAUSED' });
+    await http().get('/agents/stats').auth(collaborator, bearer).expect(200, {
+      totalAgents: 1,
+      enabledAgents: 0,
+      quotaUsed: 1,
+      managedNodes: 1,
+      maxAgentsAllowed: 1,
+    });
+    await http().get('/agents/stats').auth(otherToken, bearer).expect(200, {
+      totalAgents: 0,
+      enabledAgents: 0,
+      quotaUsed: 0,
+      managedNodes: 0,
+      maxAgentsAllowed: 0,
+    });
+
+    await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
+    await register(entry).expect(401);
+    const submit = () =>
+      http()
+        .post('/nodes/submissions')
+        .set('x-api-key', entry.apiKey)
+        .send({ submissions: [prediction(nodeId)] });
+    await submit().expect(401);
+
+    await http()
+      .put(detail + '/status')
+      .auth(admin, bearer)
+      .send({ enabled: true })
+      .expect(200, { agentId: entry.agentId, status: 'OFFLINE' });
+    await submit().expect(201);
+    await http()
+      .put(detail + '/status')
+      .auth(admin, bearer)
+      .send({ enabled: false })
+      .expect(200);
+    await http()
+      .put(`/users/${ownerId}/status`)
+      .auth(admin, bearer)
+      .send({ status: 'SUSPENDED' })
+      .expect(200);
+    await http()
+      .put(detail + '/status')
+      .auth(admin, bearer)
+      .send({ enabled: true })
+      .expect(409);
+  });
+
+  it('lets admins create and list user accounts without exposing credentials', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const payload = { email: '  NEW@EXAMPLE.COM  ', password: 'abc123' };
+    await http()
+      .post('/users')
+      .auth(collaborator, bearer)
+      .send(payload)
+      .expect(403);
+    await http().get('/users').auth(collaborator, bearer).expect(403);
+    await http()
+      .post('/users')
+      .auth(admin, bearer)
+      .send({ ...payload, role: 'ADMIN' })
+      .expect(400);
+    const created = await http()
+      .post('/users')
+      .auth(admin, bearer)
+      .send(payload)
+      .expect(201);
+    const expected = {
+      userId: expect.any(String),
+      email: 'new@example.com',
+      role: 'USER',
+      status: 'ACTIVE',
+      displayName: null,
+      maxAgentsAllowed: 0,
+    };
+    expect(created.body).toEqual(expected);
+    await http().post('/users').auth(admin, bearer).send(payload).expect(409);
+    await login('new@example.com', payload.password);
+    const list = await http().get('/users').auth(admin, bearer).expect(200);
+    expect(list.body).toEqual({
+      users: expect.arrayContaining([
+        expected,
+        { ...expected, email: 'owner@example.com', maxAgentsAllowed: 5 },
+      ]),
+      nextCursor: null,
+    });
+    expect(list.body.users).toHaveLength(2);
+  });
+
   it('rotates the key, transfers a node and revokes submission access on removal', async () => {
     const original = await provision();
     const destination = await provision();
     const bearer = { type: 'bearer' } as const;
-    const registered = (await register(original).expect(200))
+    const originalNodes = (await register(original).expect(200))
       .body as Registration;
-    const [nodeId] = registered.managedNodes;
+    const nodeId = originalNodes.managedNodes.at(-1)!;
     const path = `/topology/agents/${original.agentId}/nodes/${nodeId}`;
     const { body: rotated } = await http()
       .post(`/agents/${original.agentId}/rotate-key`)
@@ -202,7 +790,60 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(await nodes.exists({ _id: nodeId })).toBeNull();
   });
 
-  it('consumes password reset codes once, revokes sessions and deletes a collaborator and their agents', async () => {
+  it('allows public registration with the default user role and quota', async () => {
+    const email = 'new-user@example.com';
+    const payload = { email: ' New-User@Example.com ', password: 'abc123' };
+    await http()
+      .post('/auth/register')
+      .send({ ...payload, role: 'ADMIN', maxAgentsAllowed: 10 })
+      .expect(400);
+    for (const invalid of ['ab123', 'abcdef', '123456']) {
+      await http()
+        .post('/auth/register')
+        .send({ ...payload, password: invalid })
+        .expect(400);
+    }
+    const { body } = await http()
+      .post('/auth/register')
+      .send(payload)
+      .expect(201);
+    expect(body).toEqual({
+      userId: expect.any(String),
+      email,
+      displayName: null,
+      role: UserRole.USER,
+      status: 'ACTIVE',
+      maxAgentsAllowed: 0,
+    });
+    await http().post('/auth/register').send(payload).expect(409);
+    const { body: tokens } = await login(email, payload.password);
+    const profile = await http()
+      .get('/users/me')
+      .auth(tokens.access_token as string, { type: 'bearer' })
+      .expect(200);
+    expect(profile.body).toEqual({ ...body, hasLocalPassword: true });
+  });
+
+  it('uses the same new password requirements for admin creation and authenticated changes', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const create = (password: string) =>
+      http()
+        .post('/users')
+        .auth(admin, bearer)
+        .send({ email: 'operator@example.com', password });
+    const change = (newPassword: string) =>
+      http()
+        .post('/auth/password/change')
+        .auth(collaborator, bearer)
+        .send({ currentPassword: password, newPassword });
+    await create('abcdef').expect(400);
+    await create('abc123').expect(201);
+    await change('123456').expect(400);
+    await change('đường1').expect(204);
+    await login('owner@example.com', 'đường1');
+  });
+
+  it('consumes password reset codes once, revokes sessions and deletes a user and their agents', async () => {
     const bearer = { type: 'bearer' } as const;
     const agent = await provision();
     await register(agent).expect(200);
@@ -215,10 +856,20 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .post('/auth/password/forgot')
       .send({ email: 'owner@example.com' })
       .expect(202);
-    const mail = sendMail.mock.calls[0][0] as { text: string };
-    const code = /[A-Za-z0-9_-]{43}/.exec(mail.text)?.[0];
+    const mail = sendMail.mock.calls[0][0] as { text: string; html: string };
+    const code = /Verification code: ([0-9]{6})/.exec(mail.text)?.[1];
     expect(code).toBeDefined();
-    const reset = { code, newPassword: 'a different secure password' };
+    expect(mail.html).toContain(code);
+    expect(mail.text).toContain('15 minutes');
+    const reset = {
+      email: ' Owner@Example.com ',
+      code,
+      newPassword: 'new456',
+    };
+    await http()
+      .post('/auth/password/reset')
+      .send({ ...reset, newPassword: 'onlyletters' })
+      .expect(400);
     await http().post('/auth/password/reset').send(reset).expect(204);
     await http().post('/auth/password/reset').send(reset).expect(401);
     await http().get('/users/me').auth(collaborator, bearer).expect(401);
@@ -233,6 +884,56 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(await users.exists({ _id: ownerId })).toBeNull();
     expect(await agents.exists({ _id: agent.agentId })).toBeNull();
     expect(await nodes.countDocuments()).toBe(0);
+  });
+
+  it('keeps the reset attempt budget and expiry across resends', async () => {
+    const email = 'owner@example.com';
+    const requestCode = () =>
+      http().post('/auth/password/forgot').send({ email }).expect(202);
+    const submitCode = (code: string) =>
+      http()
+        .post('/auth/password/reset')
+        .send({ email, code, newPassword: 'reset1' });
+    const readChallenge = () =>
+      users
+        .findById(ownerId)
+        .select('+passwordResetAttempts +passwordResetExpiresAt')
+        .orFail();
+    const allowResend = () =>
+      users.updateOne(
+        { _id: ownerId },
+        { $set: { passwordResetRetryAt: new Date(0) } },
+      );
+
+    await requestCode();
+    await requestCode();
+    expect(sendMail).toHaveBeenCalledTimes(1);
+    const firstMail = sendMail.mock.calls[0][0] as { text: string };
+    const original = await readChallenge();
+    await submitCode(
+      firstMail.text.includes('Verification code: 000000')
+        ? '000001'
+        : '000000',
+    ).expect(401);
+    await allowResend();
+    await requestCode();
+    expect(sendMail).toHaveBeenCalledTimes(2);
+    expect(await readChallenge()).toMatchObject({
+      passwordResetAttempts: 4,
+      passwordResetExpiresAt: original.passwordResetExpiresAt,
+    });
+    const mail = sendMail.mock.calls[1][0] as { text: string };
+    const code = /Verification code: ([0-9]{6})/.exec(mail.text)?.[1];
+    expect(code).toBeDefined();
+    const incorrectCode = code === '000000' ? '000001' : '000000';
+    await Promise.all(
+      Array.from({ length: 4 }, () => submitCode(incorrectCode).expect(401)),
+    );
+    expect((await readChallenge()).passwordResetAttempts).toBe(0);
+    await allowResend();
+    await requestCode();
+    expect(sendMail).toHaveBeenCalledTimes(2);
+    await submitCode(code!).expect(401);
   });
 
   it('requires verified payOS payment and settles a Plus request only once', async () => {
@@ -314,12 +1015,28 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       amount: 1000,
       checkoutUrl: `https://pay.payos.vn/web/${paymentLinkId}`,
     });
+    const current = await http()
+      .get('/users/me/subscriptions/current')
+      .auth(token, bearer)
+      .expect(200);
+    expect(current.body).toMatchObject({
+      active: null,
+      pending: {
+        subscriptionId,
+        status: 'PENDING',
+        paymentOrderCode: orderCode,
+      },
+    });
     await checkout();
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
     ).toHaveLength(1);
     await http().delete(path).auth(token, bearer).expect(409);
-    await http().post('/agents').auth(token, bearer).expect(403);
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
 
     const data = {
       amount: 1000,
@@ -393,8 +1110,14 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   it('serializes quota checks and stores only a SHA-256 digest of each agent key', async () => {
     await users.updateOne({ _id: ownerId }, { maxAgentsAllowed: 1 });
     const responses = await Promise.all([
-      http().post('/agents').auth(collaborator, { type: 'bearer' }),
-      http().post('/agents').auth(collaborator, { type: 'bearer' }),
+      http()
+        .post('/agents')
+        .auth(collaborator, { type: 'bearer' })
+        .send({ paths: [firstPath] }),
+      http()
+        .post('/agents')
+        .auth(collaborator, { type: 'bearer' })
+        .send({ paths: [firstPath] }),
     ]);
     expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
       [201, 403],
@@ -405,6 +1128,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(credentials).toEqual({
       agentId: expect.any(String),
       apiKey: expect.any(String),
+      managedNodes: [expect.any(String)],
     });
     const stored = await agents
       .findById(agentId)
@@ -412,17 +1136,21 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .orFail();
     expect(stored).toMatchObject({
       ownerId,
-      status: AgentStatus.OFFLINE,
-      managedNodes: [],
+      status: AgentStatus.ONLINE,
+      managedNodes: credentials.managedNodes,
     });
     expect(stored.apiKeyHash).toBe(
       'sha256:' + createHash('sha256').update(apiKey).digest('hex'),
     );
-    await http().post('/agents').auth(admin, { type: 'bearer' }).expect(403);
+    await http()
+      .post('/agents')
+      .auth(admin, { type: 'bearer' })
+      .send({ paths: [firstPath] })
+      .expect(403);
     await http().post('/agents').expect(401);
   });
 
-  it('rotates refresh tokens once and invalidates tokens and agents when a collaborator is suspended', async () => {
+  it('rotates refresh tokens once and invalidates tokens and agents when a user is suspended', async () => {
     const agent = await provision();
     const loginResponse = await login('owner@example.com');
     const initial = refreshCookie(loginResponse.headers);
@@ -545,7 +1273,23 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       });
   }
 
-  it('registers one zero-quota collaborator on concurrent Google callbacks', async () => {
+  it('returns browser Google logins to the same-origin map without a URL token', async () => {
+    const callback = await googleCallback('google-new-code')
+      .set('Cookie', 'google_oauth_flow=test-flow; google_oauth_flow_console=1')
+      .expect(303)
+      .expect('Location', '/');
+    const refresh = await http()
+      .post('/auth/refresh')
+      .set('Cookie', refreshCookie(callback.headers))
+      .set('x-bktraffic-csrf', '1')
+      .expect(200);
+    await http()
+      .get('/users/me')
+      .auth(refresh.body.access_token as string, { type: 'bearer' })
+      .expect(200);
+  });
+
+  it('registers one zero-quota user on concurrent Google callbacks', async () => {
     const [callback] = await Promise.all([
       googleCallback('google-new-code').expect(200),
       googleCallback('google-new-code').expect(200),
@@ -558,7 +1302,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .orFail();
     expect(user).toMatchObject({
       googleSubject: '555555555',
-      role: UserRole.COLLABORATOR,
+      role: UserRole.USER,
       status: 'ACTIVE',
       maxAgentsAllowed: 0,
     });
@@ -566,6 +1310,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await http()
       .post('/agents')
       .auth(callback.body.access_token as string, { type: 'bearer' })
+      .send({ paths: [firstPath] })
       .expect(403);
   });
 
@@ -607,9 +1352,14 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           to: 'admin@example.com',
           subject: 'BKTraffic Control Plane - Free Tier Approval Requested',
           text: expect.stringContaining('new-google@example.com'),
+          html: expect.stringContaining('A subscription request needs review'),
         }),
       );
-      await http().post('/agents').auth(token, { type: 'bearer' }).expect(403);
+      await http()
+        .post('/agents')
+        .auth(token, { type: 'bearer' })
+        .send({ paths: [firstPath] })
+        .expect(403);
 
       const user = await users
         .findOne({ email: 'new-google@example.com' })
@@ -651,7 +1401,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         expect(sendMail).toHaveBeenNthCalledWith(2, {
           to: user.email,
           subject: 'Welcome to BKTraffic Control Plane - Free Tier Activated',
-          text: expect.any(String),
+          text: expect.stringContaining('Edge agent quota: 1'),
+          html: expect.stringContaining('Your Free Tier plan is active'),
         }),
       );
       expect(sendMail).toHaveBeenCalledTimes(2);
@@ -680,7 +1431,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         }),
       ).toBe(1);
       await provision(token);
-      await http().post('/agents').auth(token, { type: 'bearer' }).expect(403);
+      await http()
+        .post('/agents')
+        .auth(token, { type: 'bearer' })
+        .send({ paths: [firstPath] })
+        .expect(403);
     } finally {
       finishDelivery();
     }
@@ -724,7 +1479,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       status: 'PENDING',
       maxAgentsAllowed: 1,
     });
-    await http().post('/agents').auth(token, bearer).expect(403);
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
     await approve(plusId)
       .expect(200)
       .expect(({ body }) => {
@@ -746,7 +1505,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       status: 'ACTIVE',
     });
     for (let active = 1; active < 10; active++) await provision(token);
-    await http().post('/agents').auth(token, bearer).expect(403);
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
 
     await cancel(plusId, collaborator).expect(404);
     await cancel(plusId)
@@ -758,7 +1521,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         });
       });
     await cancel(plusId).expect(200);
-    await http().post('/agents').auth(token, bearer).expect(403);
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
     await register(firstAgent).expect(200);
     const history = await http()
       .get('/users/me/subscriptions')
@@ -798,7 +1565,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const accountId = randomUUID();
     await users.create({
       _id: accountId,
-      role: UserRole.COLLABORATOR,
+      role: UserRole.USER,
       email: 'google@example.com',
       googleSubject: '123456789',
       maxAgentsAllowed: 5,
@@ -851,11 +1618,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
       [200, 409],
     );
-    expect(await nodes.countDocuments()).toBe(1);
+    expect(await nodes.countDocuments()).toBe(3);
     const winning = responses.find(({ status }) => status === 200)!
       .body as Registration;
     const existingNode = await nodes
-      .findById(winning.managedNodes[0])
+      .findById(winning.managedNodes.at(-1))
       .orFail()
       .lean();
     const losingAgent = winning.agentId === first.agentId ? second : first;
@@ -864,25 +1631,76 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       graph.mutateGraph((session) =>
         graph.saveRegistration(
           losingAgent.agentId,
-          [existingNode._id],
-          [existingNode],
+          {
+            nodeIds: [existingNode._id],
+            newNodes: [existingNode],
+            extendedNodes: new Map(),
+          },
           session,
         ),
       ),
     ).rejects.toMatchObject({ code: 11000 });
     expect(await agents.findById(losingAgent.agentId).lean()).toMatchObject({
-      managedNodes: [],
-      status: AgentStatus.OFFLINE,
+      managedNodes: losingAgent.managedNodes,
+      status: AgentStatus.ONLINE,
     });
   });
 
+  it('extends shared node coverage through all registration routes and rolls back a failed extension', async () => {
+    config.topology.resolution = 12;
+    config.topology.overlapThreshold = 0.5;
+    const first = await provision(collaborator, [firstPath]);
+    const [nodeId] = first.managedNodes;
+    const readNode = () => nodes.findById(nodeId).lean().orFail();
+    const original = await readNode();
+    const ownerExtension = [...firstPath, [10.7712, 106.6572]];
+    const provisionExtension = [...ownerExtension, [10.77135, 106.65735]];
+    const machineExtension = [...provisionExtension, [10.7715, 106.6575]];
+
+    await http()
+      .post(`/agents/${first.agentId}/routes`)
+      .auth(collaborator, { type: 'bearer' })
+      .send({ path: ownerExtension })
+      .expect(200, { agentId: first.agentId, managedNodes: [nodeId] });
+    expect((await readNode()).h3Cells).toHaveLength(
+      original.h3Cells.length + 1,
+    );
+
+    const other = await provision(collaborator, [provisionExtension]);
+    expect(other.managedNodes).toEqual([nodeId]);
+    const before = (await readNode()).h3Cells;
+    expect(before).toHaveLength(original.h3Cells.length + 2);
+
+    const audit = vi
+      .spyOn(app.get(AuditService), 'append')
+      .mockRejectedValueOnce(new Error('audit failed'));
+    try {
+      await register(first, [machineExtension]).expect(500);
+      expect((await readNode()).h3Cells).toEqual(before);
+    } finally {
+      audit.mockRestore();
+    }
+
+    const responses = await Promise.all([
+      register(first, [machineExtension]),
+      register(other, [machineExtension]),
+    ]);
+    expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
+      [200, 409],
+    );
+    const extended = await readNode();
+    expect(await nodes.countDocuments()).toBe(1);
+    expect(extended.h3Cells.slice(0, before.length)).toEqual(before);
+    expect(extended.h3Cells).toHaveLength(before.length + 1);
+    expect(new Set(extended.h3Cells).size).toBe(extended.h3Cells.length);
+    expect(extended.coordinates).toEqual(original.coordinates);
+  });
+
   it('retains previous coverage and keeps shared nodes until their last reference is removed', async () => {
-    const first = await provision();
-    const second = await provision();
-    const registration = (await register(first).expect(200))
-      .body as Registration;
-    const other = (await register(second, [firstPath, secondPath]).expect(200))
-      .body as Registration;
+    const registration = await provision(collaborator, [firstPath]);
+    const other = await provision(collaborator, [firstPath, secondPath]);
+    const first = registration;
+    const second = other;
     expect(other.managedNodes[0]).toBe(registration.managedNodes[0]);
 
     const thirdPath = [
@@ -906,12 +1724,9 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('validates JSON batches and rejects all rows when one node is outside the agent scope', async () => {
-    const agent = await provision();
+    const agent = await provision(collaborator, [firstPath, secondPath]);
     const other = await provision();
-    const {
-      managedNodes: [firstNode, secondNode],
-    } = (await register(agent, [firstPath, secondPath]).expect(200))
-      .body as Registration;
+    const [firstNode, secondNode] = agent.managedNodes;
     const submissions = app.get<Model<NodeSubmissionEntity>>(
       getModelToken(NodeSubmissionEntity.name),
     );
@@ -974,6 +1789,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       [prediction(firstNode)],
       `/nodes/${firstNode}/submissions`,
     ).expect(201);
+    await submit(agent.apiKey, [prediction(firstNode)]).expect(201);
     await register(agent).expect(429);
   });
 
@@ -1016,11 +1832,9 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(await submissions.countDocuments()).toBe(0);
   });
 
-  it('preserves legacy node reads and hides agent details from other collaborators', async () => {
-    const agent = await provision();
-    const {
-      managedNodes: [nodeId],
-    } = (await register(agent).expect(200)).body as Registration;
+  it('preserves legacy node reads and hides agent details from other users', async () => {
+    const agent = await provision(collaborator, [firstPath]);
+    const [nodeId] = agent.managedNodes;
     const url = `/topology/agents/${agent.agentId}`;
     expect(
       (await http().get(url).auth(collaborator, { type: 'bearer' }).expect(200))
@@ -1039,7 +1853,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       _id: randomUUID(),
       email: 'other@example.com',
       passwordHash: await hash(password),
-      role: UserRole.COLLABORATOR,
+      role: UserRole.USER,
     });
     const outsider = (await login('other@example.com')).body
       .access_token as string;

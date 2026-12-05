@@ -8,6 +8,8 @@
   "type": "module",
   "scripts": {
     "build": "nest build",
+    "migrate:user-roles": "node dist/control-plane/commands/migrate-user-roles.js",
+    "migrate:agent-heartbeat": "node dist/control-plane/commands/backfill-agent-heartbeat.js",
     "migrate:topology": "node dist/topology/storage/migrate-client-topology.js",
     "deploy": "nest deploy",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",

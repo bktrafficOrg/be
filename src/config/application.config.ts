@@ -106,6 +106,27 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     'PAYOS_CANCEL_URL',
   ] as const;
   const httpsUrl = z.url({ protocol: /^https$/ });
+  const tomtomUrl = httpsUrl.refine((value) => {
+    const { username, password, search, hash } = new URL(value);
+    return !(username || password || search || hash);
+  });
+  const tomtomApiKey = env.TOMTOM_API_KEY?.trim();
+  const tomtom = tomtomApiKey
+    ? {
+        apiKey: tomtomApiKey,
+        flowSegmentUrl: read('TOMTOM_FLOW_SEGMENT_URL', '', tomtomUrl),
+        searchUrl: read(
+          'TOMTOM_SEARCH_URL',
+          'https://api.tomtom.com/search/2/search',
+          tomtomUrl,
+        ),
+        timeoutMs: readInteger(
+          'TOMTOM_TIMEOUT_MS',
+          '',
+          z.int().min(1).max(2_147_483_647),
+        ),
+      }
+    : undefined;
   const payos = payosKeys.some((key) => env[key]?.trim())
     ? {
         clientId: read('PAYOS_CLIENT_ID', '', z.string().min(1)),
@@ -134,7 +155,10 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     },
     smtp,
     payos,
+    forecastTimeBucketMs: readInteger('FORECAST_TIME_BUCKET_MS', '300000'),
+    tomtom,
     port: readInteger('PORT', '3000', z.int().min(1).max(65_535)),
+    agentTimeoutMinutes: readInteger('AGENT_TIMEOUT_MINUTES', '5'),
     topology: {
       resolution: readInteger('H3RESOLUTION', '12', z.int().min(0).max(15)),
       overlapThreshold: read(

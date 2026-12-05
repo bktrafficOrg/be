@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomInt, timingSafeEqual } from 'node:crypto';
 import {
   Inject,
   Injectable,
@@ -8,67 +8,51 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { hash, verify } from 'argon2';
-import nodemailer, { type Transporter } from 'nodemailer';
 import { applicationConfig } from '../../config/application.config.js';
 import { AuditService } from '../audit/audit.service.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
+import { passwordResetEmail } from '../notifications/email-templates.js';
+import { MailService } from '../notifications/mail.module.js';
 import { UserStatus } from './entities/user.entity.js';
 import type { HumanPrincipal } from './guards/human-auth.guard.js';
-import { IdentityRepository } from './identity.repository.js';
+import {
+  IdentityRepository,
+  type PasswordChangeProof,
+} from './identity.repository.js';
 
 const RESET_LIFETIME_MS = 15 * 60 * 1000;
-
-function digest(code: string) {
-  return createHash('sha256').update(code).digest('hex');
-}
+const RESET_RESEND_MS = 60 * 1000;
+const RESET_MAX_ATTEMPTS = 5;
 
 @Injectable()
 export class PasswordService {
   private readonly logger = new Logger(PasswordService.name);
-  private readonly transport?: Transporter;
 
   constructor(
-    @Inject(applicationConfig.KEY) config: ConfigType<typeof applicationConfig>,
+    @Inject(applicationConfig.KEY)
+    private readonly config: ConfigType<typeof applicationConfig>,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
-  ) {
-    if (config.smtp) {
-      this.transport = nodemailer.createTransport(
-        {
-          url: config.smtp.url,
-          requireTLS: true,
-          connectionTimeout: 5_000,
-          greetingTimeout: 5_000,
-          socketTimeout: 10_000,
-        },
-        { from: config.smtp.from },
-      );
-    }
-  }
+    @Inject(MailService) private readonly mail: MailService,
+  ) {}
 
   async requestReset(email: string) {
-    const transport = this.transport;
-    if (!transport)
+    if (!this.mail.enabled)
       throw new ServiceUnavailableException('Password reset requires SMTP.');
-    const user = await this.identities.findByEmail(email);
-    if (!user?.passwordHash || user.status !== UserStatus.ACTIVE) return;
-    const code = randomBytes(32).toString('base64url');
-    const expiresAt = new Date(Date.now() + RESET_LIFETIME_MS);
-    if (
-      !(await this.identities.storePasswordReset(
-        user._id,
-        user.authVersion,
-        digest(code),
-        expiresAt,
-      ))
-    )
-      return;
-    void transport
-      .sendMail({
-        to: user.email,
-        subject: 'BKTraffic password reset',
-        text: `Your password reset code is ${code}. It expires in 15 minutes. If you did not request it, ignore this email.`,
-      })
+    const now = Date.now();
+    const code = randomInt(1_000_000).toString().padStart(6, '0');
+    const expiresAt = await this.identities.storePasswordReset(
+      email,
+      this.resetDigest(email, code),
+      new Date(now),
+      new Date(now + RESET_LIFETIME_MS),
+      new Date(now + RESET_RESEND_MS),
+      RESET_MAX_ATTEMPTS,
+    );
+    if (!expiresAt) return;
+    const minutes = Math.ceil((expiresAt.getTime() - now) / 60_000);
+    void this.mail
+      .send(email, passwordResetEmail(code, minutes))
       .catch(() => this.logger.error('Password reset email delivery failed.'));
   }
 
@@ -93,14 +77,31 @@ export class PasswordService {
     );
   }
 
-  async reset(code: string, newPassword: string) {
-    await this.replace({ resetDigest: digest(code) }, newPassword);
+  async reset(code: string, newPassword: string, email?: string) {
+    if (email === undefined) {
+      const resetDigest = createHash('sha256').update(code).digest('hex');
+      await this.replace({ resetDigest }, newPassword);
+      return;
+    }
+    const expected = await this.identities.reservePasswordResetAttempt(email);
+    const resetDigest = this.resetDigest(email, code);
+    if (
+      expected?.length !== resetDigest.length ||
+      !timingSafeEqual(Buffer.from(expected), Buffer.from(resetDigest))
+    ) {
+      throw new UnauthorizedException('Invalid or expired password reset code.');
+    }
+    await this.replace({ email, resetDigest }, newPassword);
   }
 
-  private async replace(
-    proof: { userId: string; authVersion: number } | { resetDigest: string },
-    newPassword: string,
-  ) {
+  private resetDigest(email: string, code: string) {
+    const digest = createHmac('sha256', this.config.auth.jwtSecret)
+      .update(`password-reset\0${email}\0${code}`)
+      .digest('hex');
+    return `otp:${digest}`;
+  }
+
+  private async replace(proof: PasswordChangeProof, newPassword: string) {
     const passwordHash = await hash(newPassword);
     await this.identities.transact(async (session) => {
       const user = await this.identities.changePassword(

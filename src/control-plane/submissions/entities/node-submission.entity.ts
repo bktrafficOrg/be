@@ -28,3 +28,4 @@ export class NodeSubmissionEntity {
 
 export const NodeSubmissionSchema =
   SchemaFactory.createForClass(NodeSubmissionEntity);
+NodeSubmissionSchema.index({ timestamp: 1 });

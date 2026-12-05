@@ -10,6 +10,7 @@ import {
   ParseUUIDPipe,
   Post,
   Put,
+  Query,
   Req,
   StandardSchemaValidationPipe,
   UseGuards,
@@ -27,14 +28,37 @@ import {
 import { z } from 'zod';
 import { UserRole } from '../control-plane/identity/entities/user.entity.js';
 import { uuid } from '../common/uuid.schema.js';
+import { TomtomService } from '../tomtom/tomtom.service.js';
 import { type RegisterDto, registerSchema } from './dto/register.dto.js';
 import { TopologyService } from './topology.service.js';
+
+const coordinateQuery = z
+  .string()
+  .trim()
+  .regex(/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i)
+  .transform(Number);
 
 @Controller('topology')
 export class TopologyController {
   constructor(
     @Inject(TopologyService) private readonly topologyService: TopologyService,
+    @Inject(TomtomService) private readonly tomtomService: TomtomService,
   ) {}
+
+  @Get('snap-to-road')
+  @UseGuards(HumanAuthGuard)
+  @Roles(UserRole.USER, UserRole.ADMIN)
+  @UsePipes(StandardSchemaValidationPipe)
+  snapToRoad(
+    @Query('lat', { schema: coordinateQuery.pipe(z.number().min(-90).max(90)) })
+    lat: number,
+    @Query('lng', {
+      schema: coordinateQuery.pipe(z.number().min(-180).max(180)),
+    })
+    lng: number,
+  ) {
+    return this.tomtomService.snapToNearestRoad(lat, lng);
+  }
 
   @Post('register')
   @UsePipes(StandardSchemaValidationPipe)

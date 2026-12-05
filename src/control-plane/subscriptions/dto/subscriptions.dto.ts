@@ -6,12 +6,6 @@ export class SubscriptionRequestDto {
   plan: SubscriptionPlan;
 }
 
-export class SubscriptionRequestsQueryDto {
-  @IsOptional()
-  @IsUUID('4')
-  after?: string;
-}
-
 export class SubscriptionHistoryQueryDto {
   @IsOptional()
   @IsUUID('4')

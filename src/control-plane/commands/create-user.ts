@@ -4,20 +4,27 @@ import { getModelToken } from '@nestjs/mongoose';
 import { hash } from 'argon2';
 import type { Model } from 'mongoose';
 import { AppModule } from '../../app.module.js';
-import { createUserSchema } from '../identity/dto/identity.schemas.js';
-import { UserEntity } from '../identity/entities/user.entity.js';
+import { createOperatorUserSchema } from '../identity/dto/identity.schemas.js';
+import {
+  LEGACY_USER_ROLE,
+  UserEntity,
+  UserRole,
+} from '../identity/entities/user.entity.js';
 
 const app = await NestFactory.createApplicationContext(AppModule);
 try {
-  const user = createUserSchema.safeParse({
+  const user = createOperatorUserSchema.safeParse({
     email: process.env.BKTRAFFIC_USER_EMAIL,
-    role: process.env.BKTRAFFIC_USER_ROLE,
+    role:
+      process.env.BKTRAFFIC_USER_ROLE === LEGACY_USER_ROLE
+        ? UserRole.USER
+        : process.env.BKTRAFFIC_USER_ROLE,
     password: process.env.BKTRAFFIC_USER_PASSWORD,
     googleSubject: process.env.BKTRAFFIC_USER_GOOGLE_SUBJECT,
   });
   if (!user.success) {
     throw new Error(
-      'Set a valid user email, role, and password (12+ characters) or Google subject.',
+      'Set a valid user email and role, and supply a Google subject or a password with at least 6 characters, including a letter and a digit.',
     );
   }
   const { password, ...profile } = user.data;

@@ -3,6 +3,8 @@ import {
   Delete,
   Get,
   Patch,
+  Post,
+  Query,
   HttpCode,
   HttpStatus,
   Header,
@@ -18,6 +20,8 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import { validateDto } from '../../common/validate-dto.pipe.js';
+import { AfterCursorDto } from '../../common/after-cursor.dto.js';
+import { createUserSchema } from './dto/identity.schemas.js';
 import { UserStatusDto } from './dto/users.dto.js';
 import { UserRole } from './entities/user.entity.js';
 import {
@@ -32,6 +36,24 @@ import { UsersService } from './users.service.js';
 export class UsersController {
   constructor(@Inject(UsersService) private readonly users: UsersService) {}
 
+  @Get()
+  @Roles(UserRole.ADMIN)
+  @Header('Cache-Control', 'no-store')
+  listUsers(@Query(validateDto(AfterCursorDto)) { after }: AfterCursorDto) {
+    return this.users.listUsers(after);
+  }
+
+  @Post()
+  @Roles(UserRole.ADMIN)
+  @UsePipes(StandardSchemaValidationPipe)
+  createUser(
+    @Body({ schema: createUserSchema })
+    body: z.infer<typeof createUserSchema>,
+    @Req() request: HumanRequest,
+  ) {
+    return this.users.createUser(request.user, body);
+  }
+
   @Get('me')
   @Header('Cache-Control', 'no-store')
   profile(@Req() request: HumanRequest) {
@@ -42,7 +64,11 @@ export class UsersController {
   @UsePipes(StandardSchemaValidationPipe)
   @Header('Cache-Control', 'no-store')
   updateProfile(
-    @Body({ schema: z.strictObject({ displayName: z.string().trim().min(1).max(100) }) })
+    @Body({
+      schema: z.strictObject({
+        displayName: z.string().trim().min(1).max(100),
+      }),
+    })
     body: { displayName: string },
     @Req() request: HumanRequest,
   ) {
@@ -50,16 +76,20 @@ export class UsersController {
   }
 
   @Delete('me')
-  @Roles(UserRole.COLLABORATOR)
+  @Roles(UserRole.USER)
   @HttpCode(HttpStatus.NO_CONTENT)
   deleteOwnAccount(@Req() request: HumanRequest) {
-    return this.users.deleteAccount(request.user, request.user.userId, UserRole.COLLABORATOR);
+    return this.users.deleteAccount(
+      request.user,
+      request.user.userId,
+      UserRole.USER,
+    );
   }
 
   @Delete(':userId')
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
-  deleteCollaborator(
+  deleteUser(
     @Param('userId', new ParseUUIDPipe({ version: '4' })) userId: string,
     @Req() request: HumanRequest,
   ) {

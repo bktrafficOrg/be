@@ -25,6 +25,7 @@ import { SubscriptionsService } from './subscriptions.service.js';
   ],
   controllers: [SubscriptionsController, PaymentWebhookController],
   providers: [SubscriptionsRepository, SubscriptionsService, PayosClient],
+  exports: [MongooseModule],
 })
 export class SubscriptionsModule implements OnModuleInit {
   constructor(

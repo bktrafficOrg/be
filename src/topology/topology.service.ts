@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
   ForbiddenException,
@@ -13,109 +12,41 @@ import type { HumanPrincipal } from '../control-plane/identity/guards/human-auth
 import { ActorType } from '../control-plane/audit/entities/audit-log.entity.js';
 import { UserRole } from '../control-plane/identity/entities/user.entity.js';
 import { IdentityRepository } from '../control-plane/identity/identity.repository.js';
-import type { ConfigType } from '@nestjs/config';
-import { applicationConfig } from '../config/application.config.js';
-import { activeAgentStatuses } from '../control-plane/agents/entities/agent.entity.js';
+import { quotaAgentStatuses } from '../control-plane/agents/entities/agent.entity.js';
 import type { RegisterDto } from './dto/register.dto.js';
-import type { NodeEntity } from './entities/node.entity.js';
-import { H3CoverageService } from './h3-coverage.service.js';
+import { TopologyPlanner } from './topology-planner.js';
 import { MongoRegistrationRepository } from './storage/mongo-registration.repository.js';
 
 @Injectable()
 export class TopologyService {
   constructor(
-    @Inject(applicationConfig.KEY)
-    private readonly config: ConfigType<typeof applicationConfig>,
-    @Inject(H3CoverageService) private readonly h3Coverage: H3CoverageService,
+    @Inject(TopologyPlanner) private readonly planner: TopologyPlanner,
     @Inject(MongoRegistrationRepository)
     private readonly registrations: MongoRegistrationRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
   ) {}
 
-  async register(agentId: string, { paths }: RegisterDto, apiKeyHash?: string) {
-    const { overlapThreshold } = this.config.topology;
-    const cellsByPath = await this.h3Coverage.getCellsByPath(paths);
-    const requestedCells = new Set(cellsByPath.flat());
+  async register(agentId: string, payload: RegisterDto, apiKeyHash?: string) {
+    const cellsByPath = await this.planner.prepare(payload);
 
     return this.registrations.mutateGraph(async (session) => {
-      if (
-        !(await this.registrations.findActiveAgent(
-          agentId,
-          session,
-          apiKeyHash,
-        ))
-      ) {
-        throw new UnauthorizedException('Agent is unavailable.');
-      }
-      const candidates = await this.registrations.findCandidates(
-        [...requestedCells],
+      const agent = await this.registrations.findActiveAgent(
+        agentId,
+        session,
+        apiKeyHash,
+      );
+      if (!agent) throw new UnauthorizedException('Agent is unavailable.');
+      const plan = await this.planner.match(
+        payload,
+        cellsByPath,
         session,
       );
-      const candidateIdsByCell = new Map<string, Set<string>>();
-      for (const candidate of candidates) {
-        for (const cell of candidate.h3Cells) {
-          if (!requestedCells.has(cell)) continue;
-          let nodeIds = candidateIdsByCell.get(cell);
-          if (!nodeIds) {
-            nodeIds = new Set();
-            candidateIdsByCell.set(cell, nodeIds);
-          }
-          nodeIds.add(candidate._id);
-        }
-      }
-
-      const newNodes: NodeEntity[] = [];
-      const managedNodes = new Set<string>();
-      for (const [index, h3Cells] of cellsByPath.entries()) {
-        const pathCells = new Set(h3Cells);
-        const overlapCounts = new Map<string, number>();
-        for (const cell of pathCells) {
-          for (const nodeId of candidateIdsByCell.get(cell) ?? []) {
-            overlapCounts.set(nodeId, (overlapCounts.get(nodeId) ?? 0) + 1);
-          }
-        }
-
-        let bestNodeId: string | undefined;
-        let bestOverlap = 0;
-        for (const [nodeId, intersectionSize] of overlapCounts) {
-          const overlap = intersectionSize / pathCells.size;
-          if (
-            overlap > bestOverlap ||
-            (overlap === bestOverlap &&
-              bestNodeId !== undefined &&
-              nodeId < bestNodeId)
-          ) {
-            bestNodeId = nodeId;
-            bestOverlap = overlap;
-          }
-        }
-
-        if (bestNodeId && bestOverlap >= overlapThreshold) {
-          managedNodes.add(bestNodeId);
-          continue;
-        }
-
-        const node: NodeEntity = {
-          _id: randomUUID(),
-          h3Cells,
-          coordinates: paths[index].map(({ lat, lng }) => [lat, lng]),
-        };
-        newNodes.push(node);
-        managedNodes.add(node._id);
-      }
-
-      if (newNodes.length === 0) {
-        throw new ConflictException(
-          'Every submitted path matches an existing node.',
-        );
-      }
-
       const allManagedNodes = await this.registrations.saveRegistration(
         agentId,
-        [...managedNodes],
-        newNodes,
+        plan,
         session,
+        { previousNodes: agent.managedNodes },
       );
       await this.audit.append(
         {
@@ -123,7 +54,11 @@ export class TopologyService {
           actorType: ActorType.MACHINE,
           action: 'TOPOLOGY_REGISTERED',
           targetId: agentId,
-          metadata: { addedNodes: newNodes.length, pathCount: paths.length },
+          metadata: {
+            addedNodes: plan.newNodes.length,
+            extendedNodes: plan.extendedNodes.size,
+            pathCount: payload.paths.length,
+          },
         },
         session,
       );
@@ -172,16 +107,25 @@ export class TopologyService {
         }
         if (!current.has(change.transfer))
           throw new NotFoundException('Node is not assigned to this agent.');
-        const destination = await this.registrations.findActiveAgent(
+        const destination = await this.registrations.findAgentForAssignment(
           change.toAgentId,
+          undefined,
           session,
         );
-        if (!destination)
+        if (
+          !destination ||
+          !destination.managedNodes.length ||
+          !quotaAgentStatuses.includes(destination.status)
+        )
           throw new NotFoundException('Active destination agent not found.');
         await this.registrations.setManagedNodes(
           change.toAgentId,
           [...new Set([...destination.managedNodes, change.transfer])],
           session,
+          [],
+          destination.managedNodes.includes(change.transfer)
+            ? []
+            : [change.transfer],
         );
         toAgentId = change.toAgentId;
         next = agent.managedNodes.filter((id) => id !== change.transfer);
@@ -199,8 +143,13 @@ export class TopologyService {
           throw new ForbiddenException(
             'Only admins can assign existing nodes by ID.',
           );
-        if (!activeAgentStatuses.includes(agent.status)) {
-          throw new ConflictException('The agent has been revoked.');
+        if (
+          !agent.managedNodes.length ||
+          !quotaAgentStatuses.includes(agent.status)
+        ) {
+          throw new ConflictException(
+            'The agent must have registered topology and cannot be revoked.',
+          );
         }
         if (
           (await this.registrations.countNodes(added, session)) !== added.length
@@ -212,7 +161,12 @@ export class TopologyService {
       const remaining = new Set(next);
       const removed = agent.managedNodes.filter((id) => !remaining.has(id));
       if (added.length || removed.length) {
-        await this.registrations.setManagedNodes(agentId, next, session);
+        await this.registrations.setManagedNodes(
+          agentId,
+          next,
+          session,
+          removed,
+        );
         await this.registrations.removeOrphanedNodes(removed, session);
         await this.audit.append(
           {

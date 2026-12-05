@@ -7,7 +7,11 @@ import {
   parseApplicationConfig,
 } from '../config/application.config.js';
 import { H3CoverageService } from './h3-coverage.service.js';
-import { MongoRegistrationRepository } from './storage/mongo-registration.repository.js';
+import {
+  MongoRegistrationRepository,
+  type TopologyRegistrationPlan,
+} from './storage/mongo-registration.repository.js';
+import { TopologyPlanner } from './topology-planner.js';
 import { TopologyService } from './topology.service.js';
 
 const agentId = '4d923644-1710-4ec8-8330-b185ed92dfe8';
@@ -27,13 +31,18 @@ async function setup(cellsByPath: string[][], threshold = '0.5') {
     findCandidates: vi
       .fn<() => Promise<{ _id: string; h3Cells: string[] }[]>>()
       .mockResolvedValue([]),
-    findActiveAgent: vi.fn().mockResolvedValue({ _id: agentId }),
-    saveRegistration: vi.fn(async (_id: string, nodeIds: string[]) => nodeIds),
+    findActiveAgent: vi
+      .fn()
+      .mockResolvedValue({ _id: agentId, managedNodes: [] }),
+    saveRegistration: vi.fn(
+      async (_id: string, plan: TopologyRegistrationPlan) => plan.nodeIds,
+    ),
   };
   const h3Coverage = { getCellsByPath: vi.fn().mockResolvedValue(cellsByPath) };
   const module = await Test.createTestingModule({
     providers: [
       TopologyService,
+      TopologyPlanner,
       { provide: AuditService, useValue: { append: vi.fn() } },
       { provide: IdentityRepository, useValue: {} },
       {
@@ -76,25 +85,54 @@ describe('TopologyService registration', () => {
     );
     expect(repository.saveRegistration).toHaveBeenCalledWith(
       agentId,
-      result.managedNodes,
-      [
-        {
-          _id: result.managedNodes[1],
-          h3Cells: ['d', 'e', 'd'],
-          coordinates: route.map(({ lat, lng }) => [lat, lng]),
-        },
-      ],
+      {
+        nodeIds: result.managedNodes,
+        pathNodeIds: result.managedNodes,
+        newNodes: [
+          {
+            _id: result.managedNodes[1],
+            h3Cells: ['d', 'e', 'd'],
+            coordinates: route.map(({ lat, lng }) => [lat, lng]),
+          },
+        ],
+        extendedNodes: new Map([['best-overlap', new Set(['c'])]]),
+      },
       session,
+      { previousNodes: [] },
     );
   });
 
-  it('rejects all-reused routes, including a match exactly at the threshold', async () => {
+  it('extends the same node once per uncovered cell at the overlap threshold', async () => {
+    const { service, repository, session } = await setup([
+      ['a', 'b', 'c', 'c'],
+      ['c', 'a', 'b', 'd'],
+    ]);
+    repository.findCandidates.mockResolvedValue([
+      { _id: 'shared', h3Cells: ['a', 'b'] },
+    ]);
+
+    const result = await service.register(agentId, { paths: [route, route] });
+    expect(result.managedNodes).toEqual(['shared']);
+    expect(repository.saveRegistration).toHaveBeenCalledExactlyOnceWith(
+      agentId,
+      {
+        nodeIds: ['shared'],
+        pathNodeIds: ['shared', 'shared'],
+        newNodes: [],
+        extendedNodes: new Map([['shared', new Set(['c', 'd'])]]),
+      },
+      session,
+      { previousNodes: [] },
+    );
+  });
+
+  it('rejects a registration that adds no H3 coverage', async () => {
     const { service, repository } = await setup([
       ['a', 'b'],
       ['b', 'a'],
     ]);
     repository.findCandidates.mockResolvedValue([
-      { _id: 'shared', h3Cells: ['a'] },
+      { _id: 'shared', h3Cells: ['a', 'b'] },
     ]);
 
     await expect(
