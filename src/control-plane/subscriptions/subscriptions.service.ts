@@ -1,0 +1,690 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import {
+  BadGatewayException,
+  BadRequestException,
+  ServiceUnavailableException,
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
+import type { ClientSession } from 'mongoose';
+import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { AuditService } from '../audit/audit.service.js';
+import { ActorType } from '../audit/entities/audit-log.entity.js';
+import { UserRole } from '../identity/entities/user.entity.js';
+import type { HumanPrincipal } from '../identity/guards/human-auth.guard.js';
+import { IdentityRepository } from '../identity/identity.repository.js';
+import {
+  COLLABORATOR_DELETED,
+  type CollaboratorDeleted,
+  UsersService,
+} from '../identity/users.service.js';
+import {
+  PLAN_QUOTAS,
+  type SubscriptionEntity,
+  SubscriptionPlan,
+  SubscriptionStatus,
+} from './entities/subscription.entity.js';
+import {
+  SUBSCRIPTION_APPROVED,
+  SUBSCRIPTION_REQUESTED,
+} from './subscription.events.js';
+import { PayosClient, PLUS_PRICE_VND } from './payos.client.js';
+import { SubscriptionsRepository } from './subscriptions.repository.js';
+
+const PAGE_SIZE = 50;
+
+@Injectable()
+export class SubscriptionsService {
+  constructor(
+    @Inject(MongoRegistrationRepository)
+    private readonly graph: MongoRegistrationRepository,
+    @Inject(IdentityRepository) private readonly identities: IdentityRepository,
+    @Inject(UsersService) private readonly users: UsersService,
+    @Inject(SubscriptionsRepository)
+    private readonly subscriptions: SubscriptionsRepository,
+    @Inject(AuditService) private readonly audit: AuditService,
+    @Inject(EventEmitter2) private readonly events: EventEmitter2,
+    @Inject(PayosClient) private readonly payos: PayosClient,
+  ) {}
+
+  plans() {
+    return {
+      plans: Object.values(SubscriptionPlan).map((plan) => ({
+        plan,
+        maxAgentsAllowed: PLAN_QUOTAS[plan],
+        requiresApproval: true,
+        payment:
+          plan === SubscriptionPlan.PLUS && this.payos.enabled
+            ? {
+                provider: 'payOS',
+                amount: PLUS_PRICE_VND,
+                currency: 'VND',
+                recurring: false,
+              }
+            : null,
+      })),
+    };
+  }
+
+  async request(actor: HumanPrincipal, plan: SubscriptionPlan) {
+    const subscriptionId = randomUUID();
+    const maxAgentsAllowed = PLAN_QUOTAS[plan];
+    const user = await this.graph.mutateGraph(async (session) => {
+      const user = await this.requireActiveUser(actor, session);
+      const active = await this.subscriptions.findForUser(
+        user._id,
+        SubscriptionStatus.ACTIVE,
+        session,
+      );
+      if (user.maxAgentsAllowed > 0 && (!active || active.plan === plan)) {
+        throw new BadRequestException(
+          'User is already enrolled or has a higher tier',
+        );
+      }
+      if (
+        await this.subscriptions.findForUser(
+          user._id,
+          SubscriptionStatus.PENDING,
+          session,
+        )
+      ) {
+        throw new ConflictException(
+          'A subscription request is already pending',
+        );
+      }
+      await this.subscriptions.create(
+        {
+          _id: subscriptionId,
+          userId: user._id,
+          plan,
+          maxAgentsAllowed,
+          status: SubscriptionStatus.PENDING,
+          requestedAt: new Date(),
+        },
+        session,
+      );
+      await this.audit.append(
+        {
+          actorId: user._id,
+          actorType: ActorType.HUMAN,
+          targetId: user._id,
+          action:
+            plan === SubscriptionPlan.FREE
+              ? 'FREE_TIER_REQUESTED'
+              : 'SUBSCRIPTION_REQUESTED',
+          metadata: { subscriptionId, plan },
+        },
+        session,
+      );
+      return user;
+    });
+
+    this.events.emit(SUBSCRIPTION_REQUESTED, {
+      subscriptionId,
+      userId: user._id,
+      email: user.email,
+      plan,
+      maxAgentsAllowed,
+    });
+    return {
+      message: 'Subscription request is pending admin approval',
+      subscriptionId,
+      plan,
+      status: SubscriptionStatus.PENDING,
+      maxAgentsAllowed: user.maxAgentsAllowed,
+    };
+  }
+
+  async approve(
+    actor: HumanPrincipal,
+    target: { subscriptionId: string } | { freeTierUserId: string },
+  ) {
+    const result = await this.graph.mutateGraph(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      const pending =
+        'subscriptionId' in target
+          ? await this.subscriptions.findById(target.subscriptionId, session)
+          : await this.subscriptions.findForUser(
+              target.freeTierUserId,
+              SubscriptionStatus.PENDING,
+              session,
+              SubscriptionPlan.FREE,
+            );
+      if (pending?.status !== SubscriptionStatus.PENDING) {
+        throw new NotFoundException('No pending subscription request');
+      }
+      const user = await this.identities.findActiveUser(
+        pending.userId,
+        session,
+      );
+      if (!user)
+        throw new NotFoundException(
+          'No pending subscription request for an active user',
+        );
+
+      const active = await this.subscriptions.findForUser(
+        user._id,
+        SubscriptionStatus.ACTIVE,
+        session,
+      );
+      if (
+        user.maxAgentsAllowed > 0 &&
+        (!active || active.plan === pending.plan)
+      ) {
+        throw new ConflictException(
+          'The current quota cannot be replaced by this request',
+        );
+      }
+      if (
+        pending.plan === SubscriptionPlan.PLUS &&
+        (this.payos.enabled || pending.approvedAt)
+      ) {
+        if (!pending.approvedAt) {
+          await this.subscriptions.updatePayment(
+            pending._id,
+            {
+              approvedBy: actor.userId,
+              approvedAt: new Date(),
+            },
+            session,
+          );
+          await this.audit.append(
+            {
+              actorId: actor.userId,
+              actorType: ActorType.HUMAN,
+              action: 'SUBSCRIPTION_CHECKOUT_APPROVED',
+              targetId: user._id,
+              metadata: { subscriptionId: pending._id },
+            },
+            session,
+          );
+        }
+        return {
+          status: SubscriptionStatus.PENDING as const,
+          subscriptionId: pending._id,
+          userId: user._id,
+          plan: pending.plan,
+          maxAgentsAllowed: user.maxAgentsAllowed,
+          paymentRequired: true,
+          amount: PLUS_PRICE_VND,
+          currency: 'VND',
+        };
+      }
+
+      await this.activate(pending, active, actor.userId, session);
+      return {
+        subscriptionId: pending._id,
+        userId: user._id,
+        email: user.email,
+        plan: pending.plan,
+        maxAgentsAllowed: pending.maxAgentsAllowed,
+        status: SubscriptionStatus.ACTIVE as const,
+      };
+    });
+
+    if (result.status === SubscriptionStatus.PENDING) return result;
+    this.events.emit(SUBSCRIPTION_APPROVED, result);
+    const { email: _email, ...response } = result;
+    return { message: 'Subscription activated', ...response };
+  }
+
+  private async activate(
+    pending: SubscriptionEntity,
+    active: SubscriptionEntity | null,
+    approvedBy: string,
+    session: ClientSession,
+    paid = false,
+  ) {
+    const now = new Date();
+    if (active) {
+      await this.subscriptions.end(
+        active._id,
+        SubscriptionStatus.SUPERSEDED,
+        now,
+        session,
+      );
+    }
+    await this.subscriptions.activate(
+      pending._id,
+      approvedBy,
+      pending.approvedAt ?? now,
+      session,
+    );
+    await this.subscriptions.setQuota(
+      pending.userId,
+      pending.maxAgentsAllowed,
+      session,
+    );
+    await this.audit.append(
+      {
+        actorId: approvedBy,
+        actorType: ActorType.HUMAN,
+        targetId: pending.userId,
+        action: paid
+          ? 'SUBSCRIPTION_PAYMENT_CONFIRMED'
+          : pending.plan === SubscriptionPlan.FREE
+            ? 'FREE_TIER_ENROLLED'
+            : 'SUBSCRIPTION_APPROVED',
+        metadata: {
+          subscriptionId: pending._id,
+          plan: pending.plan,
+          maxAgentsAllowed: pending.maxAgentsAllowed,
+          previousSubscriptionId: active?._id,
+          ...(paid && {
+            orderCode: pending.paymentOrderCode,
+            amount: PLUS_PRICE_VND,
+            currency: 'VND',
+          }),
+        },
+      },
+      session,
+    );
+  }
+
+  async checkout(actor: HumanPrincipal, subscriptionId: string) {
+    if (!this.payos.enabled)
+      throw new ServiceUnavailableException('payOS is not configured.');
+    const order = await this.graph.mutateGraph(async (session) => {
+      await this.requireActiveUser(actor, session);
+      const subscription = await this.subscriptions.findById(
+        subscriptionId,
+        session,
+      );
+      if (subscription?.userId !== actor.userId)
+        throw new NotFoundException('Subscription not found.');
+      if (
+        subscription.status !== SubscriptionStatus.PENDING ||
+        subscription.plan !== SubscriptionPlan.PLUS ||
+        !subscription.approvedAt ||
+        subscription.paymentClosedAt
+      ) {
+        throw new ConflictException(
+          'The subscription is not awaiting payment.',
+        );
+      }
+      if (subscription.paymentOrderCode && subscription.paymentLinkExpiresAt) {
+        return {
+          code: subscription.paymentOrderCode,
+          expiresAt: subscription.paymentLinkExpiresAt,
+        };
+      }
+      const code = randomInt(1, 2 ** 47);
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+      await this.subscriptions.updatePayment(
+        subscriptionId,
+        {
+          paymentOrderCode: code,
+          paymentLinkExpiresAt: expiresAt,
+        },
+        session,
+      );
+      return { code, expiresAt };
+    });
+
+    let link = await this.payos.getLink(order.code);
+    if (!link && order.expiresAt.getTime() > Date.now()) {
+      try {
+        const created = await this.payos.createLink(
+          order.code,
+          order.expiresAt,
+        );
+        if (
+          !created ||
+          created.orderCode !== order.code ||
+          created.amount !== PLUS_PRICE_VND
+        ) {
+          throw new BadGatewayException('payOS returned a different order.');
+        }
+      } catch (error) {
+        link = await this.payos.getLink(order.code);
+        if (!link) throw error;
+      }
+      link ??= await this.payos.getLink(order.code);
+    }
+    const result = await this.applyPaymentStatus(order.code, link);
+    return {
+      subscriptionId,
+      orderCode: order.code,
+      amount: PLUS_PRICE_VND,
+      currency: 'VND',
+      ...result,
+    };
+  }
+
+  async syncPayment(actor: HumanPrincipal, subscriptionId: string) {
+    const subscription = await this.graph.transact((session) =>
+      this.subscriptions.findById(subscriptionId, session),
+    );
+    if (
+      !subscription ||
+      (subscription.userId !== actor.userId && actor.role !== UserRole.ADMIN)
+    ) {
+      throw new NotFoundException('Subscription not found.');
+    }
+    if (!subscription.paymentOrderCode)
+      throw new ConflictException('No checkout has been started.');
+    return this.applyPaymentStatus(
+      subscription.paymentOrderCode,
+      await this.payos.getLink(subscription.paymentOrderCode),
+    );
+  }
+
+  async paymentWebhook(body: unknown) {
+    const payment = this.payos.verifyWebhook(body);
+    const subscription = await this.subscriptions.findByPaymentOrderCode(
+      payment.orderCode,
+    );
+    if (!subscription || subscription.paidAt || payment.code !== '00') return;
+    const link = await this.payos.getLink(payment.orderCode);
+    if (!link || link.id !== payment.paymentLinkId) {
+      throw new BadGatewayException('payOS returned a different payment link.');
+    }
+    const result = await this.applyPaymentStatus(payment.orderCode, link);
+    if (
+      result.paymentStatus === 'PENDING' ||
+      result.paymentStatus === 'PROCESSING'
+    ) {
+      throw new ServiceUnavailableException(
+        'Payment has not settled at payOS.',
+      );
+    }
+  }
+
+  private async applyPaymentStatus(
+    orderCode: number,
+    link: Awaited<ReturnType<PayosClient['getLink']>>,
+  ) {
+    if (
+      link &&
+      (link.orderCode !== orderCode || link.amount !== PLUS_PRICE_VND)
+    ) {
+      throw new BadGatewayException(
+        'payOS returned a different order or amount.',
+      );
+    }
+    const result = await this.graph.mutateGraph(async (session) => {
+      const subscription = await this.subscriptions.findByPaymentOrderCode(
+        orderCode,
+        session,
+      );
+      if (!subscription) throw new NotFoundException('Subscription not found.');
+      if (subscription.paidAt) {
+        return { status: subscription.status, paymentStatus: 'PAID' };
+      }
+      if (
+        subscription.paymentClosedAt ||
+        subscription.status !== SubscriptionStatus.PENDING
+      ) {
+        return { status: subscription.status, paymentStatus: 'CLOSED' };
+      }
+      if (
+        link &&
+        subscription.paymentLinkId &&
+        link.id !== subscription.paymentLinkId
+      ) {
+        throw new ConflictException(
+          'Payment link does not match the reserved checkout.',
+        );
+      }
+
+      if (link?.status === 'PAID') {
+        if (
+          link.amountPaid !== PLUS_PRICE_VND ||
+          link.amountRemaining !== 0 ||
+          !subscription.approvedBy
+        ) {
+          throw new ConflictException(
+            'Payment amounts or approval do not match.',
+          );
+        }
+        const active = await this.subscriptions.findForUser(
+          subscription.userId,
+          SubscriptionStatus.ACTIVE,
+          session,
+        );
+        await this.subscriptions.updatePayment(
+          subscription._id,
+          {
+            paidAt: new Date(),
+            paymentLinkId: link.id,
+          },
+          session,
+        );
+        await this.activate(
+          subscription,
+          active,
+          subscription.approvedBy,
+          session,
+          true,
+        );
+        const user = await this.identities.findActiveUser(
+          subscription.userId,
+          session,
+        );
+        return {
+          status: SubscriptionStatus.ACTIVE,
+          paymentStatus: 'PAID',
+          notification: user && {
+            subscriptionId: subscription._id,
+            userId: subscription.userId,
+            email: user.email,
+            plan: subscription.plan,
+            maxAgentsAllowed: subscription.maxAgentsAllowed,
+          },
+        };
+      }
+
+      const passedExpiry =
+        (subscription.paymentLinkExpiresAt?.getTime() ?? Infinity) <=
+        Date.now();
+      const closed = link
+        ? ['CANCELLED', 'EXPIRED'].includes(link.status) &&
+          link.amountPaid === 0
+        : passedExpiry && !subscription.paymentLinkId;
+      if (closed) {
+        await this.subscriptions.updatePayment(
+          subscription._id,
+          { paymentClosedAt: new Date() },
+          session,
+        );
+        return { status: subscription.status, paymentStatus: 'CLOSED' };
+      }
+      if (link && !subscription.paymentLinkId) {
+        await this.subscriptions.updatePayment(
+          subscription._id,
+          { paymentLinkId: link.id },
+          session,
+        );
+      }
+      return {
+        status: subscription.status,
+        paymentStatus: link?.status ?? 'PENDING',
+        ...(link?.status === 'PENDING' &&
+          !passedExpiry && {
+            checkoutUrl: `https://pay.payos.vn/web/${link.id}`,
+          }),
+      };
+    });
+
+    const { notification, ...response } = result;
+    if (notification) this.events.emit(SUBSCRIPTION_APPROVED, notification);
+    return response;
+  }
+
+  private requireCheckoutClosed(subscription: SubscriptionEntity) {
+    if (
+      subscription.paymentOrderCode &&
+      !subscription.paymentClosedAt &&
+      !subscription.paidAt
+    ) {
+      throw new ConflictException(
+        'Reconcile the open payOS checkout before ending this subscription.',
+      );
+    }
+  }
+
+  async cancel(actor: HumanPrincipal, subscriptionId: string) {
+    return this.graph.mutateGraph(async (session) => {
+      const user = await this.requireActiveUser(actor, session);
+      const subscription = await this.subscriptions.findById(
+        subscriptionId,
+        session,
+      );
+      if (subscription?.userId !== user._id)
+        throw new NotFoundException('Subscription not found');
+
+      if (subscription.status === SubscriptionStatus.CANCELLED) {
+        return {
+          subscriptionId,
+          status: subscription.status,
+          maxAgentsAllowed: user.maxAgentsAllowed,
+        };
+      }
+      if (
+        subscription.status === SubscriptionStatus.SUPERSEDED ||
+        subscription.status === SubscriptionStatus.REJECTED
+      ) {
+        throw new ConflictException('Subscription has already ended');
+      }
+
+      this.requireCheckoutClosed(subscription);
+      const wasActive = subscription.status === SubscriptionStatus.ACTIVE;
+      await this.subscriptions.end(
+        subscriptionId,
+        SubscriptionStatus.CANCELLED,
+        new Date(),
+        session,
+      );
+      if (wasActive) await this.subscriptions.setQuota(user._id, 0, session);
+      await this.audit.append(
+        {
+          actorId: user._id,
+          actorType: ActorType.HUMAN,
+          targetId: user._id,
+          action: 'SUBSCRIPTION_CANCELLED',
+          metadata: {
+            subscriptionId,
+            plan: subscription.plan,
+            previousStatus: subscription.status,
+          },
+        },
+        session,
+      );
+      return {
+        subscriptionId,
+        status: SubscriptionStatus.CANCELLED,
+        maxAgentsAllowed: wasActive ? 0 : user.maxAgentsAllowed,
+      };
+    });
+  }
+
+  async reject(actor: HumanPrincipal, subscriptionId: string) {
+    return this.graph.mutateGraph(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      const subscription = await this.subscriptions.findById(
+        subscriptionId,
+        session,
+      );
+      if (!subscription) throw new NotFoundException('Subscription not found.');
+      if (subscription.status === SubscriptionStatus.REJECTED) {
+        return { subscriptionId, status: subscription.status };
+      }
+      if (subscription.status !== SubscriptionStatus.PENDING) {
+        throw new ConflictException('Only pending requests can be rejected.');
+      }
+      this.requireCheckoutClosed(subscription);
+      await this.subscriptions.end(
+        subscriptionId,
+        SubscriptionStatus.REJECTED,
+        new Date(),
+        session,
+      );
+      await this.audit.append(
+        {
+          actorId: actor.userId,
+          actorType: ActorType.HUMAN,
+          action: 'SUBSCRIPTION_REJECTED',
+          targetId: subscription.userId,
+          metadata: { subscriptionId, plan: subscription.plan },
+        },
+        session,
+      );
+      return { subscriptionId, status: SubscriptionStatus.REJECTED };
+    });
+  }
+
+  @OnEvent(COLLABORATOR_DELETED, { suppressErrors: false })
+  async cancelDeletedAccountSubscriptions({
+    userId,
+    session,
+  }: CollaboratorDeleted) {
+    const pending = await this.subscriptions.findForUser(
+      userId,
+      SubscriptionStatus.PENDING,
+      session,
+    );
+    if (pending) this.requireCheckoutClosed(pending);
+    await this.subscriptions.cancelCurrentForUser(userId, session);
+  }
+
+  async listPending(after: string | undefined, plan?: SubscriptionPlan) {
+    const rows = await this.subscriptions.pendingRequests(
+      after,
+      PAGE_SIZE + 1,
+      plan,
+    );
+    const requests = rows
+      .slice(0, PAGE_SIZE)
+      .map(({ _id, ...row }) => ({ subscriptionId: _id, ...row }));
+    return {
+      requests,
+      nextCursor:
+        rows.length > PAGE_SIZE ? requests[PAGE_SIZE - 1].userId : null,
+    };
+  }
+
+  async history(actor: HumanPrincipal, before?: string) {
+    const rows = await this.subscriptions.history(
+      actor.userId,
+      before,
+      PAGE_SIZE + 1,
+    );
+    const subscriptions = rows
+      .slice(0, PAGE_SIZE)
+      .map(({ _id, userId: _userId, ...row }) => ({
+        subscriptionId: _id,
+        ...row,
+      }));
+    return {
+      subscriptions,
+      nextCursor:
+        rows.length > PAGE_SIZE
+          ? subscriptions[PAGE_SIZE - 1].subscriptionId
+          : null,
+    };
+  }
+
+  private async requireActiveUser(
+    actor: HumanPrincipal,
+    session: ClientSession,
+  ) {
+    const user = await this.identities.findActiveUser(actor.userId, session);
+    if (!user || user.authVersion !== actor.authVersion)
+      throw new UnauthorizedException();
+    return user;
+  }
+}

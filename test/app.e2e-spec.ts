@@ -1,0 +1,214 @@
+import { Test } from '@nestjs/testing';
+import type { ExecutionContext, INestApplication } from '@nestjs/common';
+import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
+import { RedisRateLimitStorage } from '../src/control-plane/rate-limit/rate-limit.module.js';
+import { ThrottlerGuard } from '@nestjs/throttler';
+import { Mongoose } from 'mongoose';
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import type { App } from 'supertest/types.js';
+import { AppModule } from '../src/app.module.js';
+import { AuditService } from '../src/control-plane/audit/audit.service.js';
+import {
+  ApiKeyGuard,
+  type MachineRequest,
+} from '../src/control-plane/agents/guards/api-key.guard.js';
+import {
+  HumanAuthGuard,
+  type HumanRequest,
+} from '../src/control-plane/identity/guards/human-auth.guard.js';
+import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
+import { SubscriptionEntity } from '../src/control-plane/subscriptions/entities/subscription.entity.js';
+import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
+import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
+import {
+  UserEntity,
+  UserRole,
+} from '../src/control-plane/identity/entities/user.entity.js';
+import { IdentityRepository } from '../src/control-plane/identity/identity.repository.js';
+import type { NodeEntity } from '../src/topology/entities/node.entity.js';
+import { MongoRegistrationRepository } from '../src/topology/storage/mongo-registration.repository.js';
+import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
+
+describe('Topology HTTP API', () => {
+  let app: INestApplication<App>;
+  const firstAgentId = randomUUID();
+  const secondAgentId = randomUUID();
+  const path = [
+    { lat: 10.771, lng: 106.657 },
+    { lat: 10.7711, lng: 106.6571 },
+  ];
+  const actor = {
+    userId: randomUUID(),
+    email: 'admin@example.com',
+    role: UserRole.ADMIN,
+    authVersion: 0,
+  };
+
+  beforeEach(async () => {
+    const agents = new Map<string, string[]>([
+      [firstAgentId, []],
+      [secondAgentId, []],
+    ]);
+    const nodes = new Map<string, NodeEntity>();
+    const builder = Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(getConnectionToken())
+      .useValue(new Mongoose().createConnection())
+      .overrideProvider(RedisRateLimitStorage)
+      .useValue({})
+      .overrideGuard(ThrottlerGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(ApiKeyGuard)
+      .useValue({
+        canActivate: (context: ExecutionContext) => {
+          const req = context.switchToHttp().getRequest<MachineRequest>();
+          req.agentId = String(req.headers['x-api-key'] ?? firstAgentId);
+          return true;
+        },
+      })
+      .overrideGuard(HumanAuthGuard)
+      .useValue({
+        canActivate: (context: ExecutionContext) => {
+          context.switchToHttp().getRequest<HumanRequest>().user = actor;
+          return true;
+        },
+      })
+      .overrideProvider(AuditService)
+      .useValue({ append: async () => undefined })
+      .overrideProvider(IdentityRepository)
+      .useValue({ findActiveUser: async () => actor })
+      .overrideProvider(MongoRegistrationRepository)
+      .useValue({
+        mutateGraph: async (operation: () => Promise<unknown>) => operation(),
+        findActiveAgent: async (agentId: string) => agents.has(agentId),
+        findCandidates: async (cells: string[]) => {
+          const requested = new Set(cells);
+          return [...nodes.values()].filter((node) =>
+            node.h3Cells.some((cell) => requested.has(cell)),
+          );
+        },
+        saveRegistration: async (
+          agentId: string,
+          newIds: string[],
+          newNodes: NodeEntity[],
+        ) => {
+          const managedNodes = [
+            ...new Set([...(agents.get(agentId) ?? []), ...newIds]),
+          ];
+          agents.set(agentId, managedNodes);
+          for (const node of newNodes) nodes.set(node._id, node);
+          return managedNodes;
+        },
+        findAgent: async (agentId: string) => {
+          const managedNodes = agents.get(agentId);
+          return (
+            managedNodes && {
+              agentId,
+              managedNodes,
+              nodes: managedNodes.map((id) => nodes.get(id)),
+            }
+          );
+        },
+        unregister: async (agentId: string) => agents.delete(agentId),
+      })
+      .overrideProvider(RedisCoverageCache)
+      .useValue({ get: async () => undefined, set: async () => undefined });
+    for (const entity of [
+      UserEntity,
+      AuditLogEntity,
+      NodeSubmissionEntity,
+      RefreshSessionEntity,
+      SubscriptionEntity,
+    ]) {
+      builder
+        .overrideProvider(getModelToken(entity.name))
+        .useValue({ init: async () => undefined });
+    }
+
+    const fixture = await builder.compile();
+    app = fixture.createNestApplication();
+    await app.init();
+  });
+
+  it('updates the authenticated agent and reuses nodes for a partially new registration', async () => {
+    const http = request(app.getHttpServer());
+    const first = await http
+      .post('/topology/register')
+      .send({ paths: [path] })
+      .expect(200);
+    const { agentId, managedNodes } = first.body as {
+      agentId: string;
+      managedNodes: string[];
+    };
+    expect(agentId).toBe(firstAgentId);
+    await http.post('/topology/register').send({ path }).expect(409);
+
+    const second = await http
+      .post('/topology/register')
+      .set('x-api-key', secondAgentId)
+      .send({
+        paths: [
+          path,
+          [
+            [10.775, 106.66],
+            [10.7751, 106.6601],
+          ],
+        ],
+      })
+      .expect(200);
+    expect(second.body).toEqual({
+      agentId: secondAgentId,
+      managedNodes: [managedNodes[0], expect.any(String)],
+    });
+    const details = await http.get(`/topology/agents/${agentId}`).expect(200);
+    expect(details.body).toEqual({
+      agentId,
+      managedNodes,
+      nodes: [
+        {
+          _id: managedNodes[0],
+          h3Cells: expect.any(Array),
+          coordinates: path.map(({ lat, lng }) => [lat, lng]),
+        },
+      ],
+    });
+    await http.delete(`/topology/agents/${agentId}`).expect(204);
+    await http.get(`/topology/agents/${agentId}`).expect(404);
+    await http.delete(`/topology/agents/${agentId}`).expect(404);
+    await http.get(`/topology/agents/${secondAgentId}`).expect(200);
+  });
+
+  it('rejects malformed agent IDs', async () => {
+    const http = request(app.getHttpServer());
+    await http.get('/topology/agents/invalid').expect(400);
+    await http.delete('/topology/agents/invalid').expect(400);
+  });
+
+  it.each([
+    {
+      path: [
+        [91, 0],
+        [0, 0],
+      ],
+    },
+    {
+      path: [
+        ['10', 0],
+        [0, 0],
+      ],
+    },
+    { clientId: randomUUID(), path },
+    { agentId: randomUUID(), path },
+    { path, paths: [path] },
+    { paths: [] },
+  ])('returns 400 for an invalid registration %#', async (body) => {
+    await request(app.getHttpServer())
+      .post('/topology/register')
+      .send(body)
+      .expect(400);
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+});

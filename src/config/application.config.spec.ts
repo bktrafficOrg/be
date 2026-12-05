@@ -1,0 +1,65 @@
+import { parseApplicationConfig } from './application.config.js';
+
+describe('application configuration', () => {
+  it('defaults to H3 resolution 12 and overlap threshold 0.5', () => {
+    expect(parseApplicationConfig({}).topology).toMatchObject({
+      resolution: 12,
+      overlapThreshold: 0.5,
+    });
+  });
+
+  it('accepts overrides, including H3 resolution zero', () => {
+    const env = {
+      H3RESOLUTION: '0',
+      TOPOLOGY_OVERLAP_THRESHOLD: '1',
+      REDIS_CACHE_TTL_SECONDS: '60',
+    };
+    const config = parseApplicationConfig(env);
+    expect(config.topology).toMatchObject({
+      resolution: 0,
+      overlapThreshold: 1,
+    });
+    expect(config.redis.ttlSeconds).toBe(60);
+  });
+
+  it('accepts decimal thresholds, MongoDB replica sets, and TLS Redis URLs', () => {
+    const config = parseApplicationConfig({
+      TOPOLOGY_OVERLAP_THRESHOLD: ' .5 ',
+      MONGODB_URI: 'mongodb://db1:27017,db2:27017/bktraffic?replicaSet=rs0',
+      REDIS_URL: 'rediss://redis.example.com:6379',
+    });
+    expect(config.topology.overlapThreshold).toBe(0.5);
+    expect(config.mongo.uri).toContain('db1:27017,db2:27017');
+    expect(config.redis.url).toBe('rediss://redis.example.com:6379');
+  });
+
+  it('enables welcome emails when both SMTP settings are present', () => {
+    expect(parseApplicationConfig({}).smtp).toBeUndefined();
+    expect(
+      parseApplicationConfig({
+        SMTP_URL: 'smtps://smtp.example.com:465',
+        SMTP_FROM: 'welcome@example.com',
+      }).smtp,
+    ).toEqual({
+      url: 'smtps://smtp.example.com:465',
+      from: 'welcome@example.com',
+    });
+  });
+
+  it.each([
+    ['H3RESOLUTION', ''],
+    ['H3RESOLUTION', '16'],
+    ['H3RESOLUTION', '12.5'],
+    ['H3RESOLUTION', '0xc'],
+    ['TOPOLOGY_OVERLAP_THRESHOLD', '0'],
+    ['TOPOLOGY_OVERLAP_THRESHOLD', '50'],
+    ['TOPOLOGY_OVERLAP_THRESHOLD', '5e-1'],
+    ['MONGODB_URI', 'http://localhost'],
+    ['MONGODB_URI', 'mongodb:///bktraffic'],
+    ['REDIS_URL', 'http://localhost'],
+    ['REDIS_URL', 'redis:///0'],
+    ['SMTP_URL', 'http://smtp.example.com'],
+  ])('rejects invalid %s=%s', (key, value) => {
+    expect(() => parseApplicationConfig({ [key]: value })).toThrow(key);
+  });
+});

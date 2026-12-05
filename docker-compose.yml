@@ -1,0 +1,76 @@
+services:
+
+  mongodb:
+    image: mongo:7.0
+    container_name: bktraffic_mongo_test
+    restart: unless-stopped
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27017"]
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          try {
+            rs.status();
+            if (!db.hello().isWritablePrimary) quit(1);
+          } catch (error) {
+            if (error.code !== 94) throw error;
+            rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]});
+            quit(1);
+          }
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    ports:
+      - 27017:27017
+    volumes:
+      - mongo_data_test:/data/db
+    networks:
+      - bktraffic_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: bktraffic_redis_test
+    restart: unless-stopped
+    ports:
+      - 6379:6379
+    command: >
+      redis-server 
+      --maxmemory 30mb 
+      --maxmemory-policy allkeys-lru 
+      --appendonly yes
+    volumes:
+      - redis_data_test:/data
+    networks:
+      - bktraffic_net
+
+  bktraffic-backend:
+    image: phuongnguyen7035/bktraffic-be:v1.0.0
+    container_name: bktraffic-backend-app
+    ports:
+      - "3000:3000" 
+    networks:
+      - bktraffic_net
+    environment:
+      - NODE_ENV=development
+      - AUTH_SECURE_COOKIES=false
+    env_file:
+      - .env
+
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+    restart: unless-stopped
+
+volumes:
+  mongo_data_test:
+  redis_data_test:
+
+networks:
+  bktraffic_net:
+    driver: bridge

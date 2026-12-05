@@ -1,0 +1,3 @@
+1. Move all config params to .env file, do a clean architecture for easier managing in future.
+2. I want to change logic of register, id of agent or i refer client in this situation (please change the name) must be provided by server not by theirself. change the service logic to return id when they register with paths.
+3. storage tech i wanna combine Redis (Hot Data) + MongoDB (Cold Data). config in .env 
