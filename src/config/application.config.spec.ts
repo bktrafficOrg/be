@@ -22,6 +22,20 @@ describe('application configuration', () => {
     expect(config.redis.ttlSeconds).toBe(60);
   });
 
+  it('loads the CARTO key from the runtime environment', () => {
+    expect(parseApplicationConfig({}).cartoBasemapKey).toBeNull();
+    expect(
+      parseApplicationConfig({
+        CARTO_BASEMAP_KEY: ' current ',
+        VITE_CARTO_BASEMAP_KEY: 'legacy',
+      }).cartoBasemapKey,
+    ).toBe('current');
+    expect(
+      parseApplicationConfig({ VITE_CARTO_BASEMAP_KEY: 'legacy' })
+        .cartoBasemapKey,
+    ).toBe('legacy');
+  });
+
   it('accepts decimal thresholds, MongoDB replica sets, and TLS Redis URLs', () => {
     const config = parseApplicationConfig({
       TOPOLOGY_OVERLAP_THRESHOLD: ' .5 ',

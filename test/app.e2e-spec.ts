@@ -8,6 +8,10 @@ import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { AppModule } from '../src/app.module.js';
+import {
+  applicationConfig,
+  parseApplicationConfig,
+} from '../src/config/application.config.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import {
   ApiKeyGuard,
@@ -136,6 +140,21 @@ describe('Topology HTTP API', () => {
     const fixture = await builder.compile();
     app = fixture.createNestApplication();
     await app.init();
+  });
+
+  it('exposes only the runtime browser key through the public map config', async () => {
+    const http = request(app.getHttpServer());
+    const config = app.get<ReturnType<typeof parseApplicationConfig>>(
+      applicationConfig.KEY,
+    );
+    config.cartoBasemapKey = 'carto-browser-test';
+    await http
+      .get('/map/config')
+      .expect('Cache-Control', 'no-store')
+      .expect(200, { cartoBasemapKey: 'carto-browser-test' });
+
+    config.cartoBasemapKey = null;
+    await http.get('/map/config').expect(200, { cartoBasemapKey: null });
   });
 
   it('searches for a place without a login and validates the query', async () => {

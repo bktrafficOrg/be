@@ -8,8 +8,10 @@ import {
   UseGuards,
   UsePipes,
 } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
 import { ThrottlerGuard } from '@nestjs/throttler';
 import { z } from 'zod';
+import { applicationConfig } from '../config/application.config.js';
 import { TomtomService } from '../tomtom/tomtom.service.js';
 import { MapService } from './map.service.js';
 
@@ -29,7 +31,15 @@ export class MapController {
   constructor(
     @Inject(MapService) private readonly mapService: MapService,
     @Inject(TomtomService) private readonly tomtom: TomtomService,
+    @Inject(applicationConfig.KEY)
+    private readonly config: ConfigType<typeof applicationConfig>,
   ) {}
+
+  @Get('config')
+  @Header('Cache-Control', 'no-store')
+  getMapConfig() {
+    return { cartoBasemapKey: this.config.cartoBasemapKey };
+  }
 
   @Get('search')
   @Header('Cache-Control', 'no-store')

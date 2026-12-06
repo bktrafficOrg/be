@@ -37,9 +37,9 @@ services:
     ports:
       - 6379:6379
     command: >
-      redis-server 
-      --maxmemory 30mb 
-      --maxmemory-policy allkeys-lru 
+      redis-server
+      --maxmemory 30mb
+      --maxmemory-policy allkeys-lru
       --appendonly yes
     volumes:
       - redis_data_test:/data
@@ -48,14 +48,19 @@ services:
 
   bktraffic-backend:
     image: ${BKTRAFFIC_BACKEND_IMAGE:-bktraffic-be:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
     container_name: bktraffic-backend-app
     ports:
-      - "3000:3000" 
+      - "3000:3000"
     networks:
       - bktraffic_net
     environment:
       - NODE_ENV=development
       - AUTH_SECURE_COOKIES=false
+      - MONGODB_URI=${BKTRAFFIC_COMPOSE_MONGODB_URI:-mongodb://mongodb:27017/bktraffic?replicaSet=rs0&directConnection=true}
+      - REDIS_URL=${BKTRAFFIC_COMPOSE_REDIS_URL:-redis://redis:6379}
     env_file:
       - .env
 

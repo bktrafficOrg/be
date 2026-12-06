@@ -155,6 +155,10 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     },
     smtp,
     payos,
+    cartoBasemapKey:
+      env.CARTO_BASEMAP_KEY?.trim() ||
+      env.VITE_CARTO_BASEMAP_KEY?.trim() ||
+      null,
     forecastTimeBucketMs: readInteger('FORECAST_TIME_BUCKET_MS', '300000'),
     tomtom,
     port: readInteger('PORT', '3000', z.int().min(1).max(65_535)),
