@@ -253,8 +253,7 @@ export class AgentRepository {
     await this.agents.updateOne(
       { _id: agentId, status: AgentStatus.DRAFT },
       {
-        $addToSet: { managedNodes: alias.nodeId },
-        $push: { nodeAliases: alias },
+        $push: { managedNodes: alias.nodeId, nodeAliases: alias },
         ...(cells?.size && {
           $set: { [`draftCoverage.${alias.nodeId}`]: [...cells] },
         }),

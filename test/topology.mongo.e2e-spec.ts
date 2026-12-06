@@ -624,6 +624,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       agentId,
       status: 'WAITING_FOR_DATA',
       managedNodes: [source, target],
+      connections: [
+        { source, target },
+        { source: target, target: source },
+      ],
     });
     await activate().expect(409);
     await owner(http().delete(endpoint)).expect(409);

@@ -193,10 +193,12 @@ The Console wizard starts with `POST /agents` containing only `name` and optiona
 
 - `POST /agents/:agentId/nodes` accepts `{ name, path }` and returns the agent-local alias, the resolved graph node ID and whether it matched. `GET /agents/:agentId/nodes` returns node labels and connections. `DELETE /agents/:agentId/nodes/:nodeId` removes a draft node and its incident connections.
 - `POST /agents/:agentId/connections` accepts graph node IDs as `{ source, target, twoWay }`. `DELETE /agents/:agentId/connections` removes the specified direction.
-- `PUT /agents/:agentId/status` with `{ "status": "WAITING_FOR_DATA" }` activates a non-empty draft and returns the one-time API key. `GET /agents/:agentId/status` reports `ONLINE` after the backend receives a fresh prediction batch for an assigned node.
+- `PUT /agents/:agentId/status` with `{ "status": "WAITING_FOR_DATA" }` activates a non-empty draft and returns the one-time API key, `managedNodes` in registration order, and the saved directional `connections`. `GET /agents/:agentId/status` reports `ONLINE` after the backend receives a fresh prediction batch for an assigned node.
 - `DELETE /agents/:agentId` cancels a draft and releases its slot. Nodes that still have a manager are kept. Extensions to shared H3 coverage become visible when the draft is activated.
 
 Existing clients can still provision in one request with `path`, `paths`, or `nodes`. For this form of the API, connection endpoints remain zero-based indexes into the submitted routes.
+
+Download `topology.json` from the deployment step in the Console. The `nodes` object maps zero-based model indexes to server node UUIDs. The two rows of `edge_index` contain the source and target indexes of each directed connection. Configure `SERVER_URL`, `AGENT_ID` and `API_KEY` on the device. When publishing a prediction, look up its local index in `nodes` and send the UUID as `nodeId`.
 
 The public map and the topology builder share `GET /map/search?q=<place>`. This endpoint uses the backend `TOMTOM_API_KEY` and returns the first matched coordinates as `{ "position": { "lat": 21.0285, "lng": 105.8542 } }`, or `{ "position": null }` for an empty result.
 

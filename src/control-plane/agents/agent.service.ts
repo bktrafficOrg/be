@@ -402,6 +402,7 @@ export class AgentService {
         agentId,
         apiKey,
         managedNodes: agent.managedNodes,
+        connections: agent.connections ?? [],
         status: 'WAITING_FOR_DATA',
       };
     });
