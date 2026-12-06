@@ -24,6 +24,7 @@ flowchart LR
 | [Identity](src/control-plane/identity/) | Password and Google sign-in, session rotation and revocation, human roles and account status. |
 | [Subscriptions](src/control-plane/subscriptions/) | Free and Plus requests, admin approval, cancellation, history and quota updates. |
 | [Agents](src/control-plane/agents/) | Provisioning, API-key authentication, quota checks and suspension-driven revocation. |
+| [Federated learning](src/control-plane/fl/) | Versioned configuration, FL server credentials, heartbeat, round history and Edge Agent training access. |
 | [Topology](src/topology/) | H3 path coverage, overlap matching, node reuse and orphan-node cleanup. |
 | [Submissions](src/control-plane/submissions/) | Prediction validation, node authorization and atomic batch writes. |
 | [Audit](src/control-plane/audit/), [rate limiting](src/control-plane/rate-limit/) and [notifications](src/control-plane/notifications/) | Transactional audit records, shared Redis budgets and background emails. |
@@ -187,6 +188,36 @@ Request emails go to active admins and activation emails go to applicants. Both 
 
 For an existing deployment, pause writes and run `npm run build` followed by `npm run migrate:subscriptions` before reopening the API. The command converts legacy pending requests and uses the approval audit log to identify existing Free Tier accounts with the old quota of five. Those accounts receive quota one. It preserves manually assigned quotas and can be safely rerun.
 
+## Federated learning control plane
+
+NestJS stores the desired configuration for each FL server. The Python process polls for changes and reports the version it has applied. Training and model aggregation run on the FL server. Updated configurations and their audit records commit in one MongoDB transaction.
+
+Admin routes use `Authorization: Bearer <human JWT>` and require the `ADMIN` role.
+
+| Route | Contract |
+| --- | --- |
+| `GET /admin/fl-servers` | Lists server IDs, desired and applied configuration versions, round status, model version, valid client count and last heartbeat. Status is `OFFLINE` before the first heartbeat or when the last heartbeat is older than `FL_HEARTBEAT_TIMEOUT_SECONDS` (120 by default). |
+| `POST /admin/fl-servers` | Send `{"name":"HCMC"}`. Returns `201` with the server UUID, configuration version 1, `training_enabled: false`, default configuration, and a one-time `apiKey`. Save the key when the response arrives. |
+| `GET /admin/fl-servers/:serverId/config` | Returns `serverId`, `configVersion`, `training_enabled`, `round`, `fedprox` and `quality_gate`, with a strong `ETag` header. |
+| `PATCH /admin/fl-servers/:serverId/config` | Send the current strong ETag in `If-Match` and the fields to change in JSON. A successful write increments `configVersion` and returns the updated config and ETag. A missing header returns `428`. A stale, weak or wildcard validator returns `412`. |
+| `GET /admin/fl-servers/:serverId/history` | Returns `{items,nextCursor}` with up to 50 observations, most recent first. Send `nextCursor` as `before` to get older entries. |
+| `GET /admin/fl-servers/:serverId/audit-logs` | Returns `{items,nextCursor}` with `serverId`, `changedBy`, `timestamp`, `oldValues` and `newValues` for each committed configuration update. |
+| `PUT /admin/fl-agents/:agentId/access` | Send `{"enabled":true}` to grant an Edge Agent FL access or `{"enabled":false}` to revoke the grant. Returns `204`. Agents require an explicit grant, including existing agents. |
+
+Updates merge supplied `round` and `fedprox` fields with the stored configuration. To replace the quality gate, send `quality_gate.mode` and the thresholds required by it. `ABSOLUTE` requires `max_abs_loss`, `RATIO` requires `max_loss_ratio_vs_baseline`, `BOTH` requires both thresholds, and `DISABLED` requires neither. To change a threshold while keeping the current mode, omit `mode`.
+
+Round schedules use five cron fields and an IANA time zone. APScheduler 3 treats `0` as Monday. The default round opens at 02:00 in `Asia/Ho_Chi_Minh`. [APScheduler cron reference](https://apscheduler.readthedocs.io/en/3.x/modules/triggers/cron.html)
+
+The internal routes use `Authorization: Bearer <FL server apiKey>` with the credential issued for the `serverId` in the URL. The credential is stored as a digest.
+
+| Route under `/internal/fl/servers/:serverId` | Contract |
+| --- | --- |
+| `GET /config` | Send the last response's `ETag` as `If-None-Match`. A match returns `304` without a body. A new version returns `200` with the full desired config and its ETag. |
+| `POST /heartbeat` | Send `appliedConfigVersion`, `roundStatus`, `validClientsCount` and `modelVersion`. Send an optional string `roundId` to identify a specific round. Returns `204`. The backend records the first observation and changes to round ID, round status or model version in history. Heartbeats with the same values refresh current telemetry. |
+| `POST /agents/verify` | Send `{"apiKey":"<Edge Agent API key>"}`. An authorized agent receives `200` with `{ "agentId": "<uuid>", "status": "VALID" }`. An invalid key or unavailable agent receives `401`, and a valid agent without FL access receives `403`. |
+
+The FL controllers and DTOs include Swagger metadata. When generating an OpenAPI document for `FlModule`, register the default human bearer scheme and a second HTTP bearer scheme named `fl-server`.
+
 ## Agent workflows
 
 The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. A draft reserves one quota slot and can be reopened from the agents list.
@@ -314,6 +345,7 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `FORECAST_DEFAULT_FREE_FLOW_SPEED` | Migration default, 40 km/h. |
 | `FORECAST_FREE_FLOW_RATIO`, `FORECAST_SLOW_RATIO`, `FORECAST_CONGESTED_RATIO` | Lower thresholds, 0.75, 0.5 and 0.3. |
 | `AGENT_TIMEOUT_MINUTES` | Maximum age of an accepted node submission for heartbeat. Defaults to 5 minutes. |
+| `FL_HEARTBEAT_TIMEOUT_SECONDS` | Maximum age of an FL server heartbeat for online status. Defaults to 120 seconds. |
 | `H3RESOLUTION` | H3 resolution from 0 to 15 |
 | `TOPOLOGY_OVERLAP_THRESHOLD` | Minimum overlap for node reuse, greater than 0 and at most 1 |
 | `TOPOLOGY_MAX_POINTS` | Maximum coordinate points per request |

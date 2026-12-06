@@ -165,7 +165,13 @@ export class AgentRepository {
         status: { $in: activeAgentStatuses },
         'managedNodes.0': { $exists: true },
       })
-      .select({ _id: 1, ownerId: 1, apiKeyHash: 1, managedNodes: 1 })
+      .select({
+        _id: 1,
+        ownerId: 1,
+        apiKeyHash: 1,
+        managedNodes: 1,
+        flTrainingAllowed: 1,
+      })
       .lean()
       .exec();
   }
@@ -202,6 +208,19 @@ export class AgentRepository {
       },
       { $set: { apiKeyHash } },
     );
+  }
+
+  async setFlTrainingAccess(
+    agentId: string,
+    enabled: boolean,
+    session: ClientSession,
+  ) {
+    const result = await this.agents.updateOne(
+      { _id: agentId },
+      { $set: { flTrainingAllowed: enabled } },
+      { session },
+    );
+    return result.matchedCount === 1;
   }
 
   countActive(ownerId: string, session: ClientSession) {

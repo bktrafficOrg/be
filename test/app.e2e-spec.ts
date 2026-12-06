@@ -22,6 +22,11 @@ import {
   type HumanRequest,
 } from '../src/control-plane/identity/guards/human-auth.guard.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
+import {
+  FlConfigAuditEntity,
+  FlRoundHistoryEntity,
+  FlServerEntity,
+} from '../src/control-plane/fl/fl.entities.js';
 import { SubscriptionEntity } from '../src/control-plane/subscriptions/entities/subscription.entity.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
@@ -131,6 +136,9 @@ describe('Topology HTTP API', () => {
       NodeSubmissionEntity,
       RefreshSessionEntity,
       SubscriptionEntity,
+      FlServerEntity,
+      FlRoundHistoryEntity,
+      FlConfigAuditEntity,
     ]) {
       builder
         .overrideProvider(getModelToken(entity.name))

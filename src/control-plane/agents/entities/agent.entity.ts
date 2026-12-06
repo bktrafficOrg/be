@@ -68,6 +68,9 @@ export class AgentEntity {
   @Prop({ type: String, required: requiresCredentials, select: false })
   apiKeyHash?: string;
 
+  @Prop({ type: Boolean, default: false, select: false })
+  flTrainingAllowed?: boolean;
+
   @Prop({
     type: String,
     enum: AgentStatus,

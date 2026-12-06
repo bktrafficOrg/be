@@ -4,6 +4,7 @@ import { TopologyStorageModule } from '../../topology/storage/topology-storage.m
 import { TopologyPlanningModule } from '../../topology/topology-planning.module.js';
 import { AuditModule } from '../audit/audit.module.js';
 import { IdentityModule } from '../identity/identity.module.js';
+import { AgentAuthService } from './agent-auth.service.js';
 import { AgentRepository } from './agent.repository.js';
 import { AgentService } from './agent.service.js';
 import { AgentNodesController, AgentsController } from './agents.controller.js';
@@ -17,7 +18,13 @@ import { ApiKeyGuard } from './guards/api-key.guard.js';
     IdentityModule,
   ],
   controllers: [AgentsController, AgentNodesController],
-  providers: [AgentRepository, AgentService, ApiKeyGuard, ThrottlerGuard],
-  exports: [AgentRepository, AgentService, ApiKeyGuard],
+  providers: [
+    AgentAuthService,
+    AgentRepository,
+    AgentService,
+    ApiKeyGuard,
+    ThrottlerGuard,
+  ],
+  exports: [AgentAuthService, AgentRepository, AgentService, ApiKeyGuard],
 })
 export class AgentsModule {}

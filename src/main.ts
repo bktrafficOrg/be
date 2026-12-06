@@ -21,6 +21,7 @@ async function bootstrap() {
     express.get(
       [
         '/',
+        /^\/admin\/?$/,
         /^\/(?:map|about|console(?:\/.*)?|auth(?:\/(?:login|register|forgot-password|reset-password))?)\/?$/,
       ],
       (_request, response) => response.sendFile(indexFile),

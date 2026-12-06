@@ -1,5 +1,6 @@
 import type { INestApplication } from '@nestjs/common';
 import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
+import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test } from '@nestjs/testing';
 import { ThrottlerStorageService } from '@nestjs/throttler';
 import { hash } from 'argon2';
@@ -18,6 +19,9 @@ import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
+import { FlServerEntity } from '../src/control-plane/fl/fl.entities.js';
+import { FlModule } from '../src/control-plane/fl/fl.module.js';
+import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
 import {
   SubscriptionEntity,
@@ -122,6 +126,16 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .send({ paths });
   }
 
+  async function registerFlServer(name: string) {
+    const response = await http()
+      .post('/admin/fl-servers')
+      .auth(admin, { type: 'bearer' })
+      .send({ name })
+      .expect(201)
+      .expect('Cache-Control', 'no-store');
+    return response.body as { serverId: string; apiKey: string };
+  }
+
   beforeEach(async () => {
     provisionedCount = 0;
     sendMail.mockReset();
@@ -188,6 +202,308 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     vi.unstubAllGlobals();
     await connection.dropDatabase();
     await app.close();
+  });
+
+  it('uses per-server ETags, serializes competing FL config writes and rolls back a failed audit', async () => {
+    const root = '/admin/fl-servers';
+    await http().get(root).expect(401);
+    await http().get(root).auth(collaborator, { type: 'bearer' }).expect(403);
+    const server = await registerFlServer('HCMC');
+    const other = await registerFlServer('Hanoi');
+    const adminConfig = `${root}/${server.serverId}/config`;
+    const internalConfig = `/internal/fl/servers/${server.serverId}/config`;
+    const current = () =>
+      http().get(adminConfig).auth(admin, { type: 'bearer' });
+    const poll = (token: string) =>
+      http().get(internalConfig).auth(token, { type: 'bearer' });
+    const patch = () =>
+      http().patch(adminConfig).auth(admin, { type: 'bearer' });
+    const audits = () =>
+      http()
+        .get(`${root}/${server.serverId}/audit-logs`)
+        .auth(admin, { type: 'bearer' });
+
+    const initial = await current().expect(200);
+    const etag = initial.get('ETag')!;
+    expect(initial.body).toMatchObject({
+      serverId: server.serverId,
+      configVersion: 1,
+      training_enabled: false,
+    });
+    expect(initial.body).not.toHaveProperty('apiKey');
+    expect(initial.body).not.toHaveProperty('apiKeyHash');
+    const stored = await app
+      .get<Model<FlServerEntity>>(getModelToken(FlServerEntity.name))
+      .findById(server.serverId)
+      .select('+apiKeyHash')
+      .lean()
+      .exec();
+    expect(stored?.apiKeyHash).toBe(
+      `sha256:${createHash('sha256').update(server.apiKey).digest('hex')}`,
+    );
+
+    await poll(other.apiKey).set('If-None-Match', etag).expect(401);
+    await poll(server.apiKey).expect(200).expect('ETag', etag);
+    const unchanged = await poll(server.apiKey)
+      .set('If-None-Match', `"unrelated", W/${etag}`)
+      .expect(304)
+      .expect('ETag', etag);
+    expect(unchanged.text).toBe('');
+
+    await patch().send({ training_enabled: true }).expect(428);
+    await patch()
+      .set('If-Match', '*')
+      .send({ training_enabled: true })
+      .expect(412);
+    await patch()
+      .set('If-Match', `W/${etag}`)
+      .send({ training_enabled: true })
+      .expect(412);
+    await patch()
+      .set('If-Match', etag)
+      .send({ round: { min_clients: 11 } })
+      .expect(400);
+    await patch()
+      .set('If-Match', etag)
+      .send({ round: { schedule_cron: '*/60 2 * * mon-fri' } })
+      .expect(400);
+    await patch()
+      .set('If-Match', etag)
+      .send({ quality_gate: { mode: 'ABSOLUTE' } })
+      .expect(400);
+    await patch()
+      .set('If-Match', etag)
+      .send({ quality_gate: { mode: 'RATIO', max_abs_loss: 50 } })
+      .expect(400);
+    await patch()
+      .set('If-Match', etag)
+      .send({ quality_gate: { mode: 'BOTH', max_loss_ratio_vs_baseline: 2.5 } })
+      .expect(400);
+
+    const results = await Promise.all([
+      patch().set('If-Match', etag).send({ training_enabled: true }),
+      patch()
+        .set('If-Match', etag)
+        .send({ fedprox: { local_epochs: 4 } }),
+    ]);
+    expect(
+      results.map((result) => result.status).sort((a, b) => a - b),
+    ).toEqual([200, 412]);
+    const accepted = results.find((result) => result.status === 200)!;
+    const nextEtag = accepted.get('ETag')!;
+    expect(accepted.body).toHaveProperty('configVersion', 2);
+    expect(nextEtag).not.toEqual(etag);
+    const changed = await poll(server.apiKey)
+      .set('If-None-Match', etag)
+      .expect(200)
+      .expect('ETag', nextEtag);
+    expect(changed.text).toBe(accepted.text);
+
+    const auditFailure = vi
+      .spyOn(app.get(FlRepository), 'appendAudit')
+      .mockRejectedValueOnce(new Error('audit failure'));
+    try {
+      await patch()
+        .set('If-Match', nextEtag)
+        .send({ quality_gate: { mode: 'DISABLED' } })
+        .expect(500);
+    } finally {
+      auditFailure.mockRestore();
+    }
+    await current().expect(200).expect('ETag', nextEtag);
+    const history = await audits().expect(200);
+    expect(history.body).toEqual({
+      items: [
+        expect.objectContaining({
+          serverId: server.serverId,
+          changedBy: expect.any(String),
+          timestamp: expect.any(String),
+          oldValues: expect.objectContaining({ configVersion: 1 }),
+          newValues: expect.objectContaining({ configVersion: 2 }),
+        }),
+      ],
+      nextCursor: null,
+    });
+
+    await patch()
+      .set('If-Match', nextEtag)
+      .send({ quality_gate: { mode: 'DISABLED' } })
+      .expect(200);
+    const disabled = await current().expect(200);
+    expect(disabled.body).toHaveProperty('quality_gate', { mode: 'DISABLED' });
+  });
+
+  it('tracks FL round history and heartbeat independently of Edge Agent training access', async () => {
+    const { serverId, apiKey } = await registerFlServer('HCMC');
+    const internal = `/internal/fl/servers/${serverId}`;
+    const list = () =>
+      http().get('/admin/fl-servers').auth(admin, { type: 'bearer' });
+    const history = () =>
+      http()
+        .get(`/admin/fl-servers/${serverId}/history`)
+        .auth(admin, { type: 'bearer' });
+    const beat = () =>
+      http().post(`${internal}/heartbeat`).auth(apiKey, { type: 'bearer' });
+    const initial = await list().expect(200);
+    expect(initial.body).toEqual([
+      expect.objectContaining({
+        serverId,
+        status: 'OFFLINE',
+        lastHeartbeat: null,
+      }),
+    ]);
+
+    const heartbeat = {
+      appliedConfigVersion: 1,
+      roundId: '1',
+      roundStatus: 'COLLECTING',
+      validClientsCount: 0,
+      modelVersion: 'fl-r0000',
+    };
+    await beat()
+      .send({ ...heartbeat, appliedConfigVersion: 2 })
+      .expect(400);
+    await beat().send(heartbeat).expect(204);
+    await beat()
+      .send({ ...heartbeat, validClientsCount: 1 })
+      .expect(204);
+    expect((await history().expect(200)).body).toMatchObject({
+      items: [heartbeat],
+    });
+    await beat()
+      .send({
+        ...heartbeat,
+        roundStatus: 'COMMITTED',
+        validClientsCount: 2,
+        modelVersion: 'fl-r0001',
+      })
+      .expect(204);
+    const online = await list().expect(200);
+    expect(online.body).toEqual([
+      expect.objectContaining({
+        serverId,
+        status: 'ONLINE',
+        currentRoundStatus: 'COMMITTED',
+        currentModelVersion: 'fl-r0001',
+        validClientsCount: 2,
+      }),
+    ]);
+    expect(online.body[0]).not.toHaveProperty('apiKeyHash');
+    const roundHistory = await history().expect(200);
+    expect(roundHistory.body).toMatchObject({
+      items: [{ roundStatus: 'COMMITTED' }, { roundStatus: 'COLLECTING' }],
+    });
+
+    const flServers = app.get<Model<FlServerEntity>>(
+      getModelToken(FlServerEntity.name),
+    );
+    await flServers.updateOne(
+      { _id: serverId },
+      {
+        lastHeartbeat: new Date(
+          Date.now() - (config.flHeartbeatTimeoutSeconds + 1) * 1000,
+        ),
+      },
+    );
+    expect((await list().expect(200)).body[0]).toHaveProperty(
+      'status',
+      'OFFLINE',
+    );
+
+    const agent = await provision();
+    const verify = () =>
+      http().post(`${internal}/agents/verify`).auth(apiKey, { type: 'bearer' });
+    const access = (token: string) =>
+      http()
+        .put(`/admin/fl-agents/${agent.agentId}/access`)
+        .auth(token, { type: 'bearer' });
+    await verify().send({ apiKey: 'invalid' }).expect(401);
+    await verify().send({ apiKey: agent.apiKey }).expect(403);
+    await access(collaborator).send({ enabled: true }).expect(403);
+    await access(admin).send({ enabled: true }).expect(204);
+    await verify()
+      .send({ apiKey: agent.apiKey })
+      .expect(200, { agentId: agent.agentId, status: 'VALID' });
+    await access(admin).send({ enabled: false }).expect(204);
+    await verify().send({ apiKey: agent.apiKey }).expect(403);
+    await access(admin).send({ enabled: true }).expect(204);
+    await http()
+      .put(`/users/${ownerId}/status`)
+      .auth(admin, { type: 'bearer' })
+      .send({ status: 'SUSPENDED' })
+      .expect(200);
+    await verify().send({ apiKey: agent.apiKey }).expect(401);
+  });
+
+  it('generates Swagger schemas and conditional responses for the FL API', () => {
+    const spec = SwaggerModule.createDocument(
+      app,
+      new DocumentBuilder()
+        .addBearerAuth()
+        .addBearerAuth({ type: 'http', scheme: 'bearer' }, 'fl-server')
+        .build(),
+      { include: [FlModule] },
+    );
+    expect(
+      spec.paths['/admin/fl-servers/{serverId}/config']?.patch,
+    ).toMatchObject({
+      parameters: expect.arrayContaining([
+        expect.objectContaining({ name: 'If-Match', required: true }),
+      ]),
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              properties: {
+                quality_gate: {
+                  properties: {
+                    mode: { enum: ['ABSOLUTE', 'RATIO', 'BOTH', 'DISABLED'] },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      responses: { '412': expect.any(Object), '428': expect.any(Object) },
+    });
+    expect(
+      spec.paths['/internal/fl/servers/{serverId}/config']?.get,
+    ).toMatchObject({
+      security: [{ 'fl-server': [] }],
+      responses: { '304': { headers: { ETag: expect.any(Object) } } },
+    });
+    expect(
+      spec.paths['/internal/fl/servers/{serverId}/heartbeat']?.post,
+    ).toMatchObject({
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              required: [
+                'appliedConfigVersion',
+                'roundStatus',
+                'validClientsCount',
+                'modelVersion',
+              ],
+            },
+          },
+        },
+      },
+    });
+    expect(
+      spec.paths['/internal/fl/servers/{serverId}/agents/verify']?.post,
+    ).toMatchObject({
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              properties: { apiKey: { writeOnly: true, format: 'password' } },
+            },
+          },
+        },
+      },
+    });
   });
 
   it('normalizes jitter across agents and aggregates only each latest vote', async () => {
