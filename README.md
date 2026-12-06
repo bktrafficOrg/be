@@ -179,7 +179,14 @@ For an existing deployment, pause writes and run `npm run build` followed by `np
 
 ## Agent workflows
 
-The Console wizard at `/console/agents/create` can also send `name`, `description`, and directional `connections` in `POST /agents`. Each connection has zero-based `source` and `target` indexes into `paths`. The server stores the resolved node IDs on the agent, deduplicates connections, and omits links whose two paths resolve to the same node. `GET /topology/agents/:agentId` returns the connections when present. Existing clients can still send only `path` or `paths`.
+The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. A draft reserves one quota slot and can be reopened from the agents list.
+
+- `POST /agents/:agentId/nodes` accepts `{ name, path }` and returns the agent-local alias, the resolved graph node ID and whether it matched. `GET /agents/:agentId/nodes` returns node labels and connections. `DELETE /agents/:agentId/nodes/:nodeId` removes a draft node and its incident connections.
+- `POST /agents/:agentId/connections` accepts graph node IDs as `{ source, target, twoWay }`. `DELETE /agents/:agentId/connections` removes the specified direction.
+- `PUT /agents/:agentId/status` with `{ "status": "WAITING_FOR_DATA" }` activates a non-empty draft and returns the one-time API key. `GET /agents/:agentId/status` reports `ONLINE` after the backend receives a fresh prediction batch for an assigned node.
+- `DELETE /agents/:agentId` cancels a draft and releases its slot. Nodes that still have a manager are kept. Extensions to shared H3 coverage become visible when the draft is activated.
+
+Existing clients can still provision in one request with `path`, `paths`, or `nodes`. For this form of the API, connection endpoints remain zero-based indexes into the submitted routes.
 
 The public map and the topology builder share `GET /map/search?q=<place>`. This endpoint uses the backend `TOMTOM_API_KEY` and returns the first matched coordinates as `{ "position": { "lat": 21.0285, "lng": 105.8542 } }`, or `{ "position": null }` for an empty result.
 

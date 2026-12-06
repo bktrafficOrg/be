@@ -4,6 +4,7 @@ import { UserEntity } from '../../identity/entities/user.entity.js';
 import { NodeEntity } from '../../../topology/entities/node.entity.js';
 
 export enum AgentStatus {
+  DRAFT = 'DRAFT',
   ONLINE = 'ONLINE',
   OFFLINE = 'OFFLINE',
   PAUSED = 'PAUSED',
@@ -12,10 +13,18 @@ export enum AgentStatus {
 
 export const activeAgentStatuses = [AgentStatus.ONLINE, AgentStatus.OFFLINE];
 
-export const quotaAgentStatuses = [...activeAgentStatuses, AgentStatus.PAUSED];
+export const quotaAgentStatuses = [
+  ...activeAgentStatuses,
+  AgentStatus.PAUSED,
+  AgentStatus.DRAFT,
+];
+
+function requiresOwner(this: AgentEntity) {
+  return this.status !== AgentStatus.REVOKED;
+}
 
 function requiresCredentials(this: AgentEntity) {
-  return this.status !== AgentStatus.REVOKED;
+  return requiresOwner.call(this) && this.status !== AgentStatus.DRAFT;
 }
 
 const agentConnectionSchema = new MongooseSchema<{
@@ -29,12 +38,31 @@ const agentConnectionSchema = new MongooseSchema<{
   { _id: false },
 );
 
+export interface AgentNodeAlias {
+  id: string;
+  nodeId: string;
+  name: string;
+  matched?: boolean;
+  coordinates?: [number, number][];
+}
+
+const agentNodeAliasSchema = new MongooseSchema<AgentNodeAlias>(
+  {
+    id: { type: String, required: true },
+    nodeId: { type: String, required: true },
+    name: { type: String, required: true },
+    matched: { type: Boolean },
+    coordinates: { type: [[Number]], default: undefined },
+  },
+  { _id: false },
+);
+
 @Schema({ collection: 'agents', timestamps: true, versionKey: false })
 export class AgentEntity {
   @Prop({ type: String, required: true })
   _id: string;
 
-  @Prop({ type: String, ref: UserEntity.name, required: requiresCredentials })
+  @Prop({ type: String, ref: UserEntity.name, required: requiresOwner })
   ownerId?: string;
 
   @Prop({ type: String, required: requiresCredentials, select: false })
@@ -59,6 +87,12 @@ export class AgentEntity {
 
   @Prop({ type: [agentConnectionSchema], default: undefined })
   connections?: { source: string; target: string }[];
+
+  @Prop({ type: [agentNodeAliasSchema], default: undefined })
+  nodeAliases?: AgentNodeAlias[];
+
+  @Prop({ type: MongooseSchema.Types.Mixed, select: false })
+  draftCoverage?: Record<string, string[]>;
 
   @Prop({ type: Number, select: false })
   submissionVersion?: number;

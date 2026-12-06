@@ -29,6 +29,7 @@ export class TopologyPlanner {
     { paths }: RegisterDto,
     cellsByPath: string[][],
     session: ClientSession,
+    allowCoveredPaths = false,
   ): Promise<TopologyRegistrationPlan> {
     const { overlapThreshold } = this.config.topology;
     const requestedCells = new Set(cellsByPath.flat());
@@ -99,7 +100,11 @@ export class TopologyPlanner {
       pathNodeIds.push(node._id);
     }
 
-    if (newNodes.length === 0 && extendedNodes.size === 0) {
+    if (
+      !allowCoveredPaths &&
+      newNodes.length === 0 &&
+      extendedNodes.size === 0
+    ) {
       throw new ConflictException(
         'Every submitted path is already covered by a matching node.',
       );

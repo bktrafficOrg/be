@@ -282,6 +282,215 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect((await topology().expect(200)).body.connections).toBeUndefined();
   });
 
+  it('persists draft topology incrementally, reserves quota and issues a key only on activation', async () => {
+    const owner = (request: ReturnType<ReturnType<typeof http>['get']>) =>
+      request.auth(collaborator, { type: 'bearer' });
+    const { body: draft } = await owner(http().post('/agents'))
+      .send({ name: 'Workshop', description: 'North entrance' })
+      .expect(201);
+    const agentId = draft.agentId as string;
+    const endpoint = `/agents/${agentId}`;
+    expect(draft).toEqual({ agentId, status: 'DRAFT' });
+    expect(
+      await agents.findById(agentId).select('+apiKeyHash').lean(),
+    ).not.toHaveProperty('apiKeyHash');
+
+    await owner(http().post('/agents'))
+      .send({ name: ' workshop ' })
+      .expect(409);
+    await owner(http().get('/agents/stats'))
+      .expect(200)
+      .expect(({ body }) => expect(body.quotaUsed).toBe(1));
+    await owner(http().put(endpoint + '/status'))
+      .send({ enabled: true })
+      .expect(409);
+    const activate = () =>
+      owner(http().put(endpoint + '/status')).send({
+        status: 'WAITING_FOR_DATA',
+      });
+    await activate().expect(409);
+
+    const first = await provision(collaborator, [firstPath]);
+    const [source] = first.managedNodes;
+    await owner(http().post(endpoint + '/nodes'))
+      .send({ name: 'Existing road', path: firstPath })
+      .expect(201, {
+        name: 'Existing road',
+        id: 'node_0',
+        nodeId: source,
+        matched: true,
+      });
+    const { body: targetNode } = await owner(http().post(endpoint + '/nodes'))
+      .send({ name: 'New road', path: secondPath })
+      .expect(201);
+    const target = targetNode.nodeId as string;
+    expect(targetNode.matched).toBe(false);
+
+    const edge = { source, target, twoWay: true };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await owner(http().post(endpoint + '/connections'))
+        .send(edge)
+        .expect(201, {
+          connections: [
+            { source, target },
+            { source: target, target: source },
+          ],
+        });
+    }
+    await owner(http().get(endpoint + '/nodes')).expect(200, {
+      agentId,
+      nodes: [
+        {
+          id: 'node_0',
+          name: 'Existing road',
+          nodeId: source,
+          matched: true,
+          coordinates: firstPath,
+        },
+        { ...targetNode, coordinates: secondPath },
+      ],
+      connections: [
+        { source, target },
+        { source: target, target: source },
+      ],
+    });
+    const { body: activated } = await activate().expect(200);
+    expect(activated).toMatchObject({
+      agentId,
+      status: 'WAITING_FOR_DATA',
+      managedNodes: [source, target],
+    });
+    await activate().expect(409);
+    await owner(http().delete(endpoint)).expect(409);
+    await owner(http().get(endpoint + '/status')).expect(200, {
+      agentId,
+      status: 'WAITING_FOR_DATA',
+    });
+    await http()
+      .post('/nodes/submissions')
+      .set('x-api-key', activated.apiKey as string)
+      .send({ submissions: [prediction(source)] })
+      .expect(201);
+    await owner(http().get(endpoint + '/status')).expect(200, {
+      agentId,
+      status: 'ONLINE',
+    });
+  });
+
+  it('cancels drafts and discards pending shared coverage without deleting shared nodes', async () => {
+    config.topology.resolution = 12;
+    const bearer = { type: 'bearer' } as const;
+    const [shared] = (await provision(collaborator, [firstPath])).managedNodes;
+    const original = await nodes.findById(shared).lean().orFail();
+    const { body } = await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send({ name: 'Draft' })
+      .expect(201);
+    const endpoint = `/agents/${body.agentId as string}`;
+    const extension = [...firstPath, [10.7712, 106.6572]];
+    await http()
+      .post(endpoint + '/nodes')
+      .auth(collaborator, bearer)
+      .send({ name: 'Shared extension', path: extension })
+      .expect(201);
+    await http()
+      .get(endpoint + '/nodes')
+      .auth(collaborator, bearer)
+      .expect(200)
+      .expect(({ body: topology }) =>
+        expect(topology.nodes).toEqual([
+          expect.objectContaining({ coordinates: extension, nodeId: shared }),
+        ]),
+      );
+    await http().delete(endpoint).auth(admin, bearer).expect(403);
+    const { body: created } = await http()
+      .post(endpoint + '/nodes')
+      .auth(collaborator, bearer)
+      .send({ name: 'New road', path: secondPath })
+      .expect(201);
+    await http().delete(endpoint).auth(collaborator, bearer).expect(204);
+    await http()
+      .get(endpoint + '/nodes')
+      .auth(collaborator, bearer)
+      .expect(404);
+    expect(await nodes.exists({ _id: created.nodeId as string })).toBeNull();
+    expect((await nodes.findById(shared).lean().orFail()).h3Cells).toEqual(
+      original.h3Cells,
+    );
+    const { body: recreated } = await http()
+      .post('/agents')
+      .auth(collaborator, bearer)
+      .send({ name: 'Draft' })
+      .expect(201);
+    const recreatedEndpoint = `/agents/${recreated.agentId as string}`;
+    await http()
+      .post(recreatedEndpoint + '/nodes')
+      .auth(collaborator, bearer)
+      .send({ name: 'Shared extension', path: extension })
+      .expect(201);
+    await http()
+      .put(recreatedEndpoint + '/status')
+      .auth(collaborator, bearer)
+      .send({ status: 'WAITING_FOR_DATA' })
+      .expect(200);
+    expect((await nodes.findById(shared).lean().orFail()).h3Cells).toHaveLength(
+      original.h3Cells.length + 1,
+    );
+  });
+
+  it('keeps per-agent node names when paths share a graph node and saves both directions', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const existing = await provision(collaborator, [firstPath]);
+    const nodes = [
+      { id: 'node_0', name: ' North ', path: firstPath },
+      { id: 'node_1', name: 'South', path: secondPath },
+      { id: 'node_3', name: 'North alternate', path: firstPath },
+    ];
+    const connections = [
+      { source: 0, target: 1 },
+      { source: 1, target: 0 },
+    ];
+    const create = () => http().post('/agents').auth(collaborator, bearer);
+    await create()
+      .send({ nodes: [nodes[0], { ...nodes[1], id: 'node_0' }] })
+      .expect(400);
+    await create()
+      .send({ nodes: [{ ...nodes[0], name: ' ' }] })
+      .expect(400);
+    const { body } = await create().send({ nodes, connections }).expect(201);
+    const {
+      agentId,
+      managedNodes: [source, target],
+    } = body as Provisioned;
+    expect(source).toBe(existing.managedNodes[0]);
+    const topology = (id: string) =>
+      http().get(`/topology/agents/${id}`).auth(collaborator, bearer);
+    expect((await topology(agentId).expect(200)).body).toMatchObject({
+      connections: [
+        { source, target },
+        { source: target, target: source },
+      ],
+      nodeAliases: [
+        { id: 'node_0', name: 'North', nodeId: source },
+        { id: 'node_1', name: 'South', nodeId: target },
+        { id: 'node_3', name: 'North alternate', nodeId: source },
+      ],
+    });
+    expect(
+      (await topology(existing.agentId).expect(200)).body.nodeAliases,
+    ).toBeUndefined();
+    await http()
+      .delete(`/topology/agents/${agentId}/nodes/${source}`)
+      .auth(collaborator, bearer)
+      .expect(200);
+    const after = (await topology(agentId).expect(200)).body;
+    expect(after.nodeAliases).toEqual([
+      { id: 'node_1', name: 'South', nodeId: target },
+    ]);
+    expect(after.connections).toBeUndefined();
+  });
+
   it('allows signed-in users and admins to look up a road with valid coordinates', async () => {
     const bearer = { type: 'bearer' } as const;
     const lookup = (lat: number | string, lng: number) =>
@@ -1633,6 +1842,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           losingAgent.agentId,
           {
             nodeIds: [existingNode._id],
+            pathNodeIds: [existingNode._id],
             newNodes: [existingNode],
             extendedNodes: new Map(),
           },

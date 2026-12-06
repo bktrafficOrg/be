@@ -8,6 +8,7 @@ export function agentHealth(
   const monitoringSince = agent.monitoringSince?.getTime();
   const agentStartedAt = monitoringSince ?? agent.createdAt?.getTime() ?? 0;
   const inactive =
+    agent.status === AgentStatus.DRAFT ||
     agent.status === AgentStatus.PAUSED ||
     agent.status === AgentStatus.REVOKED ||
     !agent.status;

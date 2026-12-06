@@ -10,6 +10,8 @@ import {
 import type { ConfigType } from '@nestjs/config';
 import { applicationConfig } from '../../config/application.config.js';
 import type {
+  DraftAgentDto,
+  DraftNodeDto,
   ProvisionAgentDto,
   RegisterDto,
 } from '../../topology/dto/register.dto.js';
@@ -128,6 +130,262 @@ export class AgentService {
     return this.summary(agent, Date.now(), true);
   }
 
+  async getStatus(agentId: string, actor: HumanPrincipal) {
+    const agent = await this.getSummary(agentId, actor);
+    const online = agent.health.nodes?.some(
+      (node) => node.status === 'HEALTHY',
+    );
+    return {
+      agentId,
+      status: activeAgentStatuses.includes(agent.status)
+        ? online
+          ? AgentStatus.ONLINE
+          : 'WAITING_FOR_DATA'
+        : agent.status,
+    };
+  }
+
+  async getTopology(agentId: string, actor: HumanPrincipal) {
+    const topology = await this.graph.findAgent(
+      agentId,
+      actor.role === UserRole.ADMIN ? undefined : actor.userId,
+      false,
+    );
+    if (!topology) throw new NotFoundException('Agent not found.');
+    const aliases = new Map(
+      topology.nodeAliases?.map((node) => [node.nodeId, node]),
+    );
+    return {
+      agentId,
+      nodes: topology.nodes.map(({ _id: nodeId, coordinates }) => {
+        const alias = aliases.get(nodeId);
+        return {
+          nodeId,
+          id: alias?.id ?? nodeId,
+          name: alias?.name ?? nodeId,
+          matched: alias?.matched,
+          coordinates: alias?.coordinates ?? coordinates,
+        };
+      }),
+      connections: topology.connections ?? [],
+    };
+  }
+
+  createDraft(actor: HumanPrincipal, payload: DraftAgentDto) {
+    return this.graph.mutateGraph(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.USER,
+        session,
+        actor.authVersion,
+      );
+      if (await this.agents.hasName(actor.userId, payload.name, session)) {
+        throw new ConflictException({
+          code: 'AGENT_NAME_TAKEN',
+          message: 'An agent already uses this name.',
+        });
+      }
+      await this.requireAgentQuota(actor.userId, session, actor.authVersion);
+      const agentId = randomUUID();
+      await this.agents.createDraft(
+        { _id: agentId, ownerId: actor.userId, ...payload },
+        session,
+      );
+      await this.auditDraft(actor, 'AGENT_DRAFT_CREATED', agentId, session);
+      return { agentId, status: AgentStatus.DRAFT };
+    });
+  }
+
+  async addDraftNode(
+    agentId: string,
+    actor: HumanPrincipal,
+    { name, path }: DraftNodeDto,
+  ) {
+    const payload = { paths: [path] };
+    const coverage = await this.planner.prepare(payload);
+    return this.graph.mutateGraph(async (session) => {
+      const agent = await this.requireDraft(agentId, actor, session);
+      const plan = await this.planner.match(payload, coverage, session, true);
+      const nodeId = plan.pathNodeIds[0];
+      if (agent.managedNodes.includes(nodeId))
+        throw new ConflictException(
+          'This node is already assigned to the draft.',
+        );
+
+      const aliases = new Set(agent.nodeAliases?.map((alias) => alias.id));
+      let index = agent.managedNodes.length;
+      while (aliases.has(`node_${index}`)) index++;
+      const alias = {
+        id: `node_${index}`,
+        name,
+        nodeId,
+        matched: plan.newNodes.length === 0,
+      };
+      await this.graph.saveNodeCoverage(
+        { ...plan, extendedNodes: new Map() },
+        session,
+      );
+      await this.agents.addDraftNode(
+        agentId,
+        {
+          ...alias,
+          // A matched node keeps its original geometry in the shared graph.
+          ...(alias.matched && {
+            coordinates: path.map(({ lat, lng }): [number, number] => [lat, lng]),
+          }),
+        },
+        plan.extendedNodes.get(nodeId),
+        session,
+      );
+      await this.auditDraft(actor, 'AGENT_DRAFT_NODE_ADDED', agentId, session);
+      return alias;
+    });
+  }
+
+  async removeDraftNode(
+    agentId: string,
+    nodeId: string,
+    actor: HumanPrincipal,
+  ) {
+    await this.graph.mutateGraph(async (session) => {
+      const agent = await this.requireDraft(agentId, actor, session);
+      if (!agent.managedNodes.includes(nodeId)) return;
+      await this.graph.setManagedNodes(
+        agentId,
+        agent.managedNodes.filter((id) => id !== nodeId),
+        session,
+        [nodeId],
+      );
+      await this.graph.removeOrphanedNodes([nodeId], session);
+      await this.auditDraft(
+        actor,
+        'AGENT_DRAFT_NODE_REMOVED',
+        agentId,
+        session,
+      );
+    });
+  }
+
+  changeDraftConnection(
+    agentId: string,
+    actor: HumanPrincipal,
+    edge: { source: string; target: string; twoWay?: boolean },
+    remove = false,
+  ) {
+    return this.graph.mutateGraph(async (session) => {
+      const agent = await this.requireDraft(agentId, actor, session);
+      const { source, target, twoWay } = edge;
+      if (
+        !agent.managedNodes.includes(source) ||
+        !agent.managedNodes.includes(target)
+      ) {
+        throw new NotFoundException(
+          'Both connection endpoints must belong to the draft.',
+        );
+      }
+      const matches = (
+        entry: { source: string; target: string },
+        from: string,
+        to: string,
+      ) => entry.source === from && entry.target === to;
+      const current = agent.connections ?? [];
+      const next = remove
+        ? current.filter((entry) => !matches(entry, source, target))
+        : [...current];
+      if (!remove) {
+        if (!next.some((entry) => matches(entry, source, target)))
+          next.push({ source, target });
+        if (twoWay && !next.some((entry) => matches(entry, target, source)))
+          next.push({ source: target, target: source });
+        if (next.length > 2000)
+          throw new ConflictException('Connection limit reached.');
+      }
+      if (next.length !== current.length) {
+        await this.agents.setDraftConnections(agentId, next, session);
+        await this.auditDraft(
+          actor,
+          'AGENT_DRAFT_CONNECTIONS_UPDATED',
+          agentId,
+          session,
+        );
+      }
+      return { connections: next };
+    });
+  }
+
+  activateDraft(agentId: string, actor: HumanPrincipal) {
+    return this.graph.mutateGraph(async (session) => {
+      const agent = await this.requireDraft(agentId, actor, session);
+      if (!agent.managedNodes.length)
+        throw new ConflictException(
+          'Add at least one node before activating the agent.',
+        );
+      await this.requireAgentQuota(
+        actor.userId,
+        session,
+        actor.authVersion,
+        true,
+      );
+      const apiKey = generateApiKey(agentId);
+      await this.graph.applyDraftCoverage(agent.draftCoverage, session);
+      await this.agents.activateDraft(agentId, hashApiKey(apiKey), session);
+      await this.auditDraft(actor, 'AGENT_PROVISIONED', agentId, session);
+      return {
+        agentId,
+        apiKey,
+        managedNodes: agent.managedNodes,
+        status: 'WAITING_FOR_DATA',
+      };
+    });
+  }
+
+  async cancelDraft(agentId: string, actor: HumanPrincipal) {
+    await this.graph.mutateGraph(async (session) => {
+      await this.requireDraft(agentId, actor, session);
+      await this.graph.unregister(agentId, actor.userId, session);
+      await this.auditDraft(actor, 'AGENT_REMOVED', agentId, session);
+    });
+  }
+
+  private async requireDraft(
+    agentId: string,
+    actor: HumanPrincipal,
+    session: ClientSession,
+  ) {
+    await this.users.requireCurrentRole(
+      actor.userId,
+      UserRole.USER,
+      session,
+      actor.authVersion,
+    );
+    const agent = await this.graph.findAgentForAssignment(
+      agentId,
+      actor.userId,
+      session,
+    );
+    if (!agent) throw new NotFoundException('Agent not found.');
+    if (agent.status !== AgentStatus.DRAFT)
+      throw new ConflictException('This agent is no longer a draft.');
+    return agent;
+  }
+
+  private auditDraft(
+    actor: HumanPrincipal,
+    action: string,
+    agentId: string,
+    session: ClientSession,
+  ) {
+    return this.audit.append(
+      {
+        actorId: actor.userId,
+        actorType: ActorType.HUMAN,
+        action,
+        targetId: agentId,
+      },
+      session,
+    );
+  }
+
   async setEnabled(agentId: string, enabled: boolean, actor: HumanPrincipal) {
     return this.graph.mutateGraph(async (session) => {
       const user = await this.identities.findActiveUser(actor.userId, session);
@@ -140,10 +398,12 @@ export class AgentService {
         session,
       );
       if (!agent) throw new NotFoundException('Agent not found.');
-      if (!agent.status || agent.status === AgentStatus.REVOKED) {
-        throw new ConflictException(
-          'A revoked agent cannot be resumed or paused.',
-        );
+      if (
+        !agent.status ||
+        agent.status === AgentStatus.REVOKED ||
+        agent.status === AgentStatus.DRAFT
+      ) {
+        throw new ConflictException('This agent cannot be resumed or paused.');
       }
       const status = enabled
         ? agent.status === AgentStatus.PAUSED
@@ -173,6 +433,10 @@ export class AgentService {
       await this.requireAgentQuota(actor.userId, session, actor.authVersion);
       const plan = await this.planner.match(payload, cells, session);
       const { nodeIds, pathNodeIds, newNodes, extendedNodes } = plan;
+      const nodeAliases = payload.aliases.map((alias, index) => ({
+        ...alias,
+        nodeId: pathNodeIds[index],
+      }));
       const connections = new Map<string, { source: string; target: string }>();
       for (const edge of payload.connections) {
         const source = pathNodeIds[edge.source];
@@ -192,6 +456,7 @@ export class AgentService {
           name: payload.name,
           description: payload.description,
           ...(connections.size && { connections: [...connections.values()] }),
+          ...(nodeAliases.length && { nodeAliases }),
         },
         session,
       );
@@ -344,6 +609,7 @@ export class AgentService {
     ownerId: string,
     session: ClientSession,
     authVersion?: number,
+    reservedSlot = false,
   ) {
     const owner = await this.users.requireCurrentRole(
       ownerId,
@@ -352,7 +618,7 @@ export class AgentService {
       authVersion,
     );
     const activeCount = await this.agents.countActive(ownerId, session);
-    if (activeCount >= owner.maxAgentsAllowed) {
+    if (activeCount + (reservedSlot ? 0 : 1) > owner.maxAgentsAllowed) {
       throw new ForbiddenException('Agent quota reached.');
     }
   }

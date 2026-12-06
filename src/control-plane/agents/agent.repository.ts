@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
 import {
   AgentEntity,
+  type AgentNodeAlias,
   AgentStatus,
   activeAgentStatuses,
   quotaAgentStatuses,
@@ -214,7 +215,7 @@ export class AgentRepository {
     agent: Required<
       Pick<AgentEntity, '_id' | 'ownerId' | 'apiKeyHash' | 'managedNodes'>
     > &
-      Pick<AgentEntity, 'name' | 'description' | 'connections'>,
+      Pick<AgentEntity, 'name' | 'description' | 'connections' | 'nodeAliases'>,
     session: ClientSession,
   ) {
     await new this.agents({
@@ -222,6 +223,75 @@ export class AgentRepository {
       status: AgentStatus.ONLINE,
       monitoringSince: new Date(),
     }).save({ session });
+  }
+
+  hasName(ownerId: string, name: string, session: ClientSession) {
+    return this.agents
+      .exists({ ownerId, name })
+      .collation({ locale: 'en', strength: 2 })
+      .session(session)
+      .exec();
+  }
+
+  async createDraft(
+    agent: Pick<AgentEntity, '_id' | 'ownerId' | 'name' | 'description'>,
+    session: ClientSession,
+  ) {
+    await new this.agents({
+      ...agent,
+      status: AgentStatus.DRAFT,
+      managedNodes: [],
+    }).save({ session });
+  }
+
+  async addDraftNode(
+    agentId: string,
+    alias: AgentNodeAlias,
+    cells: Set<string> | undefined,
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId, status: AgentStatus.DRAFT },
+      {
+        $addToSet: { managedNodes: alias.nodeId },
+        $push: { nodeAliases: alias },
+        ...(cells?.size && {
+          $set: { [`draftCoverage.${alias.nodeId}`]: [...cells] },
+        }),
+      },
+      { session },
+    );
+  }
+
+  async setDraftConnections(
+    agentId: string,
+    connections: NonNullable<AgentEntity['connections']>,
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId, status: AgentStatus.DRAFT },
+      { $set: { connections } },
+      { session },
+    );
+  }
+
+  async activateDraft(
+    agentId: string,
+    apiKeyHash: string,
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId, status: AgentStatus.DRAFT },
+      {
+        $set: {
+          status: AgentStatus.OFFLINE,
+          apiKeyHash,
+          monitoringSince: new Date(),
+        },
+        $unset: { draftCoverage: 1 },
+      },
+      { session },
+    );
   }
 
   async enrollLegacyAgent(

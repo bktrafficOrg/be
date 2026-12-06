@@ -169,7 +169,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
     });
   }
 
-  async findAgent(agentId: string, ownerId?: string) {
+  async findAgent(agentId: string, ownerId?: string, includeCoverage = true) {
     return this.connection.transaction(
       async (session) => {
         const agent = await this.agents
@@ -178,7 +178,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
           .lean()
           .populate<{ managedNodes: NodeEntity[] }>({
             path: 'managedNodes',
-            select: '_id h3Cells coordinates',
+            select: includeCoverage ? '_id h3Cells coordinates' : '_id coordinates',
             options: { session },
           })
           .exec();
@@ -190,6 +190,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
           managedNodes: agent.managedNodes.map((node) => node._id),
           nodes: agent.managedNodes,
           ...(agent.connections?.length && { connections: agent.connections }),
+          ...(agent.nodeAliases?.length && { nodeAliases: agent.nodeAliases }),
         };
       },
       { readPreference: 'primary', readConcern: { level: 'snapshot' } },
@@ -206,7 +207,13 @@ export class MongoRegistrationRepository implements OnModuleInit {
         _id: agentId,
         ...(ownerId && { ownerId }),
       })
-      .select({ managedNodes: 1, status: 1 })
+      .select({
+        managedNodes: 1,
+        status: 1,
+        nodeAliases: 1,
+        connections: 1,
+        draftCoverage: 1,
+      })
       .session(session)
       .lean()
       .exec();
@@ -230,6 +237,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
       removed.flatMap((id) => [
         [`lastSubmissions.${id}`, 1] as const,
         [`nodeMonitoringSince.${id}`, 1] as const,
+        [`draftCoverage.${id}`, 1] as const,
       ]),
     );
     if (!nodeIds.length) unset.apiKeyHash = 1;
@@ -240,6 +248,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
         ...(Object.keys(unset).length > 0 && { $unset: unset }),
         ...(removed.length > 0 && {
           $pull: {
+            nodeAliases: { nodeId: { $in: removed } },
             connections: {
               $or: [{ source: { $in: removed } }, { target: { $in: removed } }],
             },
@@ -260,6 +269,22 @@ export class MongoRegistrationRepository implements OnModuleInit {
     await this.removeOrphanedNodes(
       agents.flatMap(({ managedNodes }) => managedNodes),
       session,
+    );
+  }
+
+  async applyDraftCoverage(
+    coverage: Record<string, string[]> | undefined,
+    session: ClientSession,
+  ) {
+    if (!coverage || !Object.keys(coverage).length) return;
+    await this.nodes.bulkWrite(
+      Object.entries(coverage).map(([_id, cells]) => ({
+        updateOne: {
+          filter: { _id },
+          update: { $addToSet: { h3Cells: { $each: cells } } },
+        },
+      })),
+      { session },
     );
   }
 

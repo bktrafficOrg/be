@@ -41,14 +41,50 @@ const agentFields = {
     .default([]),
 };
 
+const namedNode = z.strictObject({
+  id: z
+    .string()
+    .max(32)
+    .regex(/^node_\d+$/),
+  name: z.string().trim().min(1).max(100),
+  path: pathSchema,
+});
+
+export const draftAgentSchema = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  description: agentFields.description,
+});
+export const draftNodeSchema = namedNode.pick({ name: true, path: true });
+export type DraftAgentDto = z.output<typeof draftAgentSchema>;
+export type DraftNodeDto = z.output<typeof draftNodeSchema>;
+
 export const provisionAgentSchema = z
-  .union([singlePath.extend(agentFields), multiplePaths.extend(agentFields)])
-  .transform(({ name, description, connections, ...payload }) => ({
-    name,
-    description,
-    connections,
-    paths: 'paths' in payload ? payload.paths : [payload.path],
-  }))
+  .union([
+    singlePath.extend(agentFields),
+    multiplePaths.extend(agentFields),
+    z.strictObject({ ...agentFields, nodes: z.array(namedNode).min(1) }),
+  ])
+  .transform(({ name, description, connections, ...payload }) => {
+    const aliases =
+      'nodes' in payload
+        ? payload.nodes.map(({ id, name }) => ({ id, name }))
+        : [];
+    const paths =
+      'nodes' in payload
+        ? payload.nodes.map(({ path }) => path)
+        : 'paths' in payload
+          ? payload.paths
+          : [payload.path];
+    return { name, description, connections, paths, aliases };
+  })
+  .refine(
+    ({ aliases }) =>
+      new Set(aliases.map(({ id }) => id)).size === aliases.length,
+    {
+      path: ['nodes'],
+      message: 'Node IDs must be unique within the agent.',
+    },
+  )
   .refine(
     ({ paths, connections }) =>
       connections.every(
