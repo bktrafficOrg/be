@@ -15,7 +15,10 @@ describe('MapController', () => {
     try {
       await controller.getForecast(0);
       await controller.getForecast();
-      expect(getTrafficForecast.mock.calls).toEqual([[0], [20_000]]);
+      expect(getTrafficForecast.mock.calls).toEqual([
+        [0, undefined],
+        [20_000, undefined],
+      ]);
     } finally {
       current.mockRestore();
     }

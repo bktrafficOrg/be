@@ -19,6 +19,24 @@ export class NodeEntity {
 
   @Prop({ type: [String], required: true, default: undefined, index: true })
   h3Cells: string[];
+
+  @Prop({ type: Number, min: Number.MIN_VALUE })
+  freeFlowSpeed?: number;
+
+  @Prop({ type: Number, default: 1, min: 1 })
+  freeFlowVersion?: number;
+
+  @Prop({ type: Boolean })
+  freeFlowNeedsReview?: boolean;
+
+  @Prop({ type: Number, min: Number.MIN_VALUE })
+  speedLimit?: number;
+
+  @Prop({ type: String })
+  roadClass?: string;
+
+  @Prop({ type: Number, min: Number.MIN_VALUE })
+  lengthM?: number;
 }
 
 export const NodeSchema = SchemaFactory.createForClass(NodeEntity);

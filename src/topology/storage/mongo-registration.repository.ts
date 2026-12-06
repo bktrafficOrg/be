@@ -169,16 +169,28 @@ export class MongoRegistrationRepository implements OnModuleInit {
     });
   }
 
-  async findAgent(agentId: string, ownerId?: string, includeCoverage = true) {
+  async findAgent(
+    agentId: string,
+    ownerId?: string,
+    includeCoverage = true,
+    apiKeyHash?: string,
+  ) {
     return this.connection.transaction(
       async (session) => {
         const agent = await this.agents
-          .findOne({ _id: agentId, ...(ownerId && { ownerId }) })
+          .findOne({
+            _id: agentId,
+            ...(ownerId && { ownerId }),
+            ...(apiKeyHash && {
+              apiKeyHash,
+              status: { $in: activeAgentStatuses },
+            }),
+          })
           .session(session)
           .lean()
           .populate<{ managedNodes: NodeEntity[] }>({
             path: 'managedNodes',
-            select: includeCoverage ? '_id h3Cells coordinates' : '_id coordinates',
+            select: `_id coordinates freeFlowSpeed freeFlowVersion freeFlowNeedsReview speedLimit roadClass lengthM${includeCoverage ? ' h3Cells' : ''}`,
             options: { session },
           })
           .exec();
@@ -223,6 +235,57 @@ export class MongoRegistrationRepository implements OnModuleInit {
     return this.nodes
       .countDocuments({ _id: { $in: nodeIds } })
       .session(session)
+      .exec();
+  }
+
+  forecastNodes(nodeIds: string[], session: ClientSession) {
+    return this.nodes
+      .find({ _id: { $in: nodeIds } }, '_id freeFlowSpeed freeFlowVersion')
+      .session(session)
+      .lean()
+      .exec();
+  }
+
+  updateRoadMetadata(
+    nodeId: string,
+    metadata: Partial<
+      Pick<NodeEntity, 'freeFlowSpeed' | 'speedLimit' | 'roadClass' | 'lengthM'>
+    >,
+    session: ClientSession,
+  ) {
+    return this.nodes
+      .findOneAndUpdate(
+        { _id: nodeId },
+        [
+          {
+            $set: {
+              ...Object.fromEntries(
+                Object.entries(metadata).map(([field, value]) => [
+                  field,
+                  { $literal: value },
+                ]),
+              ),
+              ...(metadata.freeFlowSpeed !== undefined && {
+                freeFlowNeedsReview: false,
+                freeFlowVersion: {
+                  $add: [
+                    { $ifNull: ['$freeFlowVersion', 1] },
+                    {
+                      $cond: [
+                        { $eq: ['$freeFlowSpeed', metadata.freeFlowSpeed] },
+                        0,
+                        1,
+                      ],
+                    },
+                  ],
+                },
+              }),
+            },
+          },
+        ],
+        { session, returnDocument: 'after', updatePipeline: true },
+      )
+      .lean()
       .exec();
   }
 

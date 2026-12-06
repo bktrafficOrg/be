@@ -2,6 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { registerAs } from '@nestjs/config';
 import { mongo } from 'mongoose';
 import { z } from 'zod';
+import {
+  emailAddress,
+  newPasswordSchema,
+} from '../control-plane/identity/dto/identity.schemas.js';
 
 const positiveInteger = z.int().positive();
 
@@ -56,6 +60,19 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
   }
 
   const production = env.NODE_ENV === 'production';
+  const bootstrapAdminPassword = env.BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD;
+  let bootstrapAdmin;
+  if (env.BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL?.trim() || bootstrapAdminPassword) {
+    const email = read('BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL', '', emailAddress);
+    const password = newPasswordSchema.safeParse(bootstrapAdminPassword);
+    if (!password.success) {
+      throw new Error(
+        'Invalid configuration for BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD.',
+      );
+    }
+    bootstrapAdmin = { email, password: password.data };
+  }
+
   const googleKeys = [
     'GOOGLE_CLIENT_ID',
     'GOOGLE_CLIENT_SECRET',
@@ -137,6 +154,32 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
       }
     : undefined;
 
+  const forecastLevels = {
+    free_flow: read(
+      'FORECAST_FREE_FLOW_RATIO',
+      '0.75',
+      decimalFromEnv.pipe(z.number().positive().max(1.5)),
+    ),
+    slow: read(
+      'FORECAST_SLOW_RATIO',
+      '0.5',
+      decimalFromEnv.pipe(z.number().positive().max(1.5)),
+    ),
+    congested: read(
+      'FORECAST_CONGESTED_RATIO',
+      '0.3',
+      decimalFromEnv.pipe(z.number().positive().max(1.5)),
+    ),
+  };
+  if (!(
+    forecastLevels.free_flow > forecastLevels.slow &&
+    forecastLevels.slow > forecastLevels.congested
+  )) {
+    throw new Error(
+      'Expected FORECAST_FREE_FLOW_RATIO > FORECAST_SLOW_RATIO > FORECAST_CONGESTED_RATIO.',
+    );
+  }
+
   return {
     auth: {
       jwtSecret: read(
@@ -152,6 +195,7 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
         ),
       ),
       google,
+      bootstrapAdmin,
     },
     smtp,
     payos,
@@ -160,6 +204,30 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
       env.VITE_CARTO_BASEMAP_KEY?.trim() ||
       null,
     forecastTimeBucketMs: readInteger('FORECAST_TIME_BUCKET_MS', '300000'),
+    forecast: {
+      maxClockSkewSeconds: readInteger(
+        'FORECAST_MAX_CLOCK_SKEW_SECONDS',
+        '30',
+        z.int().nonnegative(),
+      ),
+      retentionSeconds: readInteger(
+        'FORECAST_RETENTION_SECONDS',
+        '604800',
+        z.int().min(1).max(2_147_483_647),
+      ),
+      staleMinutes: readInteger('FORECAST_STALE_MINUTES', '30'),
+      disputeSpread: read(
+        'FORECAST_DISPUTE_SPREAD',
+        '0.35',
+        decimalFromEnv.pipe(z.number().min(0).max(1.5)),
+      ),
+      defaultFreeFlowSpeed: read(
+        'FORECAST_DEFAULT_FREE_FLOW_SPEED',
+        '40',
+        decimalFromEnv.pipe(z.number().positive()),
+      ),
+      levels: forecastLevels,
+    },
     tomtom,
     port: readInteger('PORT', '3000', z.int().min(1).max(65_535)),
     agentTimeoutMinutes: readInteger('AGENT_TIMEOUT_MINUTES', '5'),

@@ -12,6 +12,7 @@ import {
   applicationConfig,
   parseApplicationConfig,
 } from '../src/config/application.config.js';
+import { migrateForecasts } from '../src/control-plane/commands/migrate-forecasts.js';
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
@@ -57,9 +58,12 @@ const password = 'control plane test credential';
 const timestamp = '2026-12-05T10:30:00Z';
 const prediction = (nodeId: string) => ({
   nodeId,
-  predictedSpeed: 45.5,
+  speedRatio: 0.65,
   confidence: 0.89,
   timestamp,
+  generatedAt: '2026-12-05T10:20:00Z',
+  modelVersion: 'test-v1',
+  freeFlowVersion: 1,
 });
 
 type Provisioned = { agentId: string; apiKey: string; managedNodes: string[] };
@@ -83,6 +87,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   let provisionedCount: number;
   let config: ReturnType<typeof parseApplicationConfig>;
   const http = () => request(app.getHttpServer());
+  const rawUsers = () =>
+    connection.db!.collection<{ _id: string; role: string }>(
+      users.collection.name,
+    );
 
   async function login(email: string, credential = password) {
     return http()
@@ -182,57 +190,307 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await app.close();
   });
 
-  it('returns public forecasts at the exact rounded timestamp with node geometry', async () => {
-    config.forecastTimeBucketMs = 300_000;
-    const {
-      agentId,
-      managedNodes: [nodeId],
-    } = await provision(collaborator, [firstPath]);
-    const submissions = app.get<Model<NodeSubmissionEntity>>(
+  it('normalizes jitter across agents and aggregates only each latest vote', async () => {
+    const first = await provision(collaborator, [firstPath]);
+    const second = await provision(collaborator, [firstPath, secondPath]);
+    const thirdPath = [
+      [10.78, 106.66],
+      [10.7801, 106.6601],
+    ];
+    const third = await provision(collaborator, [firstPath, thirdPath]);
+    const [nodeId] = first.managedNodes;
+    await nodes.updateOne({ _id: nodeId }, { freeFlowSpeed: 40 });
+    const bucket = Math.floor(Date.now() / 300_000) * 300_000;
+    const generatedAt = new Date(bucket - 5 * 60_000).toISOString();
+    const row = (offset: number, speedRatio: number) => ({
+      ...prediction(nodeId),
+      generatedAt,
+      timestamp: new Date(bucket + offset).toISOString(),
+      speedRatio,
+    });
+    const write = (agent: Provisioned, submissions: unknown[]) =>
+      http()
+        .post('/nodes/submissions')
+        .set('x-api-key', agent.apiKey)
+        .send({ submissions });
+    await write(first, [
+      { ...row(0, 1.4), generatedAt: new Date(bucket - 600_000).toISOString() },
+    ]).expect(201);
+    await write(first, [row(0, 0.3)]).expect(201);
+    await write(second, [row(7_000, 0.9)]).expect(201);
+    await write(third, [row(-5_000, 0.5)]).expect(201);
+    const duplicates = await write(first, [
+      row(0, 0.3),
+      row(7_000, 0.9),
+    ]).expect(400);
+    expect(duplicates.body).toMatchObject({ rows: [1, 2], nodeId });
+    await write(first, [
+      { ...row(120_000, 0.5), generatedAt: new Date(bucket).toISOString() },
+    ]).expect(400);
+
+    const stored = app.get<Model<NodeSubmissionEntity>>(
       getModelToken(NodeSubmissionEntity.name),
     );
-    const resolvedTimestamp = '2026-12-05T10:30:00.000Z';
-    await submissions.create([
-      {
-        ...prediction(nodeId),
-        _id: randomUUID(),
-        agentId,
-        timestamp: resolvedTimestamp,
-        predictedSpeed: 20,
-      },
-      {
-        ...prediction(nodeId),
-        _id: randomUUID(),
-        agentId,
-        timestamp: resolvedTimestamp,
-        predictedSpeed: 40,
-      },
-      {
-        ...prediction(nodeId),
-        _id: randomUUID(),
-        agentId,
-        timestamp: '2026-12-05T10:31:00Z',
-      },
-      {
-        ...prediction(randomUUID()),
-        _id: randomUUID(),
-        agentId,
-        timestamp: resolvedTimestamp,
-      },
-    ]);
+    const selected = await stored
+      .find({ generatedAt: new Date(generatedAt) })
+      .lean();
+    expect(selected).toHaveLength(3);
+    expect(
+      selected
+        .map(({ rawTimestamp }) => rawTimestamp.getTime() - bucket)
+        .sort((a, b) => a - b),
+    ).toEqual([-5_000, 0, 7_000]);
+    expect(
+      selected.every(
+        (record) =>
+          record.timestamp.getTime() === bucket && record.horizonMinutes === 5,
+      ),
+    ).toBe(true);
     const forecast = (timestamp: string | number) =>
       http().get('/map/forecast').query({ timestamp });
-    const expected = {
-      resolvedTimestamp,
-      data: [{ nodeId, averageSpeed: 30, polyline: firstPath }],
-    };
-    await forecast('2026-12-05T17:31:59+07:00').expect(200, expected);
-    await forecast(Date.parse(resolvedTimestamp)).expect(200, expected);
-    await forecast('2026-12-05T10:35:00Z').expect(200, {
-      resolvedTimestamp: '2026-12-05T10:35:00.000Z',
-      data: [],
+    const { body } = await forecast(bucket + 7_000).expect(200);
+    expect(body).toMatchObject({
+      resolvedTimestamp: new Date(bucket).toISOString(),
+      thresholds: config.forecast.levels,
     });
+    expect(body.data).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          nodeId,
+          speedRatio: 0.5,
+          speedKmh: 20,
+          level: 'slow',
+          agentCount: 3,
+          disputed: true,
+          stale: false,
+          horizonMinutes: 5,
+          polyline: firstPath,
+        }),
+        expect.objectContaining({
+          nodeId: second.managedNodes[1],
+          level: 'no_data',
+          speedKmh: null,
+          agentCount: 0,
+        }),
+      ]),
+    );
+    expect(
+      body.data.find((route: { nodeId: string }) => route.nodeId === nodeId)
+        .spread,
+    ).toBeCloseTo(0.6);
     await forecast('invalid').expect(400);
+  });
+
+  it('keeps IDs on mixed retries and updates road metadata for shared nodes', async () => {
+    const first = await provision(collaborator, [firstPath, secondPath]);
+    const [nodeId, anotherNode] = first.managedNodes;
+    const another = await provision(collaborator, [
+      firstPath,
+      [
+        [10.79, 106.7],
+        [10.7901, 106.7001],
+      ],
+    ]);
+    const route = `/agents/${first.agentId}/nodes`;
+    const patch = (speed: number) =>
+      http()
+        .patch(`${route}/${nodeId}`)
+        .auth(collaborator, { type: 'bearer' })
+        .send({ freeFlowSpeed: speed });
+    const firstVersion = (await patch(40).expect(200)).body
+      .freeFlowVersion as number;
+    expect((await patch(40).expect(200)).body.freeFlowVersion).toBe(
+      firstVersion,
+    );
+    expect((await patch(50).expect(200)).body.freeFlowVersion).toBe(
+      firstVersion + 1,
+    );
+
+    const nodesFromMachine = (
+      await http()
+        .get(`/agents/${another.agentId}/nodes`)
+        .set('x-api-key', another.apiKey)
+        .expect(200)
+    ).body.nodes;
+    expect(nodesFromMachine).toContainEqual(
+      expect.objectContaining({
+        nodeId,
+        freeFlowSpeed: 50,
+        freeFlowVersion: firstVersion + 1,
+      }),
+    );
+    await http().get(route).set('x-api-key', another.apiKey).expect(403);
+    await http().get(route).auth(collaborator, { type: 'bearer' }).expect(200);
+
+    const submit = (...ids: string[]) =>
+      http()
+        .post('/nodes/submissions')
+        .set('x-api-key', first.apiKey)
+        .send({ submissions: ids.map(prediction) });
+    const original = (await submit(nodeId).expect(201)).body;
+    const mixed = (await submit(nodeId, anotherNode).expect(201)).body;
+    expect(mixed).toEqual({
+      duplicates: 1,
+      submissionIds: [original.submissionIds[0], expect.any(String)],
+    });
+    const oldHeartbeat = new Date(Date.now() - 600_000);
+    await agents.updateOne(
+      { _id: first.agentId },
+      {
+        $set: {
+          [`lastSubmissions.${nodeId}`]: oldHeartbeat,
+          [`lastSubmissions.${anotherNode}`]: oldHeartbeat,
+        },
+      },
+    );
+    expect((await submit(nodeId, anotherNode).expect(201)).body).toEqual({
+      ...mixed,
+      duplicates: 2,
+    });
+    const stored = app.get<Model<NodeSubmissionEntity>>(
+      getModelToken(NodeSubmissionEntity.name),
+    );
+    expect(await stored.countDocuments()).toBe(2);
+    const { lastSubmissions } = await agents
+      .findById(first.agentId)
+      .lean()
+      .orFail();
+    for (const id of [nodeId, anotherNode]) {
+      expect(lastSubmissions?.[id]?.getTime()).toBeGreaterThan(
+        oldHeartbeat.getTime(),
+      );
+    }
+  });
+
+  it('uses recency weights, rejects obsolete free-flow versions, and resolves ties consistently', async () => {
+    const first = await provision(collaborator, [firstPath]);
+    const second = await provision(collaborator, [firstPath, secondPath]);
+    const [nodeId] = first.managedNodes;
+    const stored = app.get<Model<NodeSubmissionEntity>>(
+      getModelToken(NodeSubmissionEntity.name),
+    );
+    await stored.collection.dropIndex(
+      'agentId_1_nodeId_1_timestamp_1_generatedAt_1',
+    );
+    const bucket = new Date(Math.floor(Date.now() / 300_000) * 300_000);
+    const now = bucket.getTime();
+    const record = (
+      id: string,
+      agentId: string,
+      speedRatio: number,
+      age: number,
+      freeFlowVersion = 1,
+    ) => ({
+      ...prediction(nodeId),
+      _id: id,
+      agentId,
+      speedRatio,
+      freeFlowVersion,
+      timestamp: bucket,
+      rawTimestamp: bucket,
+      generatedAt: new Date(now - age * 60_000),
+      horizonMinutes: age,
+    });
+    await stored.create([
+      record('first-older', first.agentId, 0.1, 10),
+      record('first-a', first.agentId, 0.2, 5),
+      record('first-z', first.agentId, 0.8, 5),
+      record('second-fresh', second.agentId, 0.4, 15),
+    ]);
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const map = () =>
+        http().get('/map/forecast').query({ timestamp: now, nodeIds: nodeId });
+      const result = (await map().expect(200)).body.data[0];
+      expect(result.speedRatio).toBeCloseTo((0.8 * 0.75 + 0.4 * 0.5) / 1.25);
+      expect(result).toMatchObject({
+        agentCount: 2,
+        horizonMinutes: 5,
+        disputed: true,
+        speedKmh: null,
+      });
+      await stored.create(
+        record('second-obsolete', second.agentId, 0.1, 10, 2),
+      );
+      expect((await map().expect(200)).body.data[0]).toMatchObject({
+        speedRatio: 0.8,
+        agentCount: 1,
+      });
+      spy.mockReturnValue(now + 31 * 60_000);
+      expect((await map().expect(200)).body.data[0]).toMatchObject({
+        speedRatio: 0.8,
+        agentCount: 1,
+        stale: true,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('migrates legacy timestamps and collisions once while retaining distinct issuance times', async () => {
+    const first = await provision(collaborator, [firstPath]);
+    const [nodeId] = first.managedNodes;
+    const stored = connection.db!.collection<{
+      _id: string;
+      agentId: string;
+      nodeId: string;
+      createdAt: Date;
+      timestamp: Date;
+      confidence: number;
+      predictedSpeed?: number;
+    }>('node_submissions');
+    const bucket = new Date(timestamp);
+    const generatedAt = new Date(bucket.getTime() - 300_000);
+    const legacy = (
+      id: string,
+      offset: number,
+      speed: number,
+      createdAt = generatedAt,
+    ) => ({
+      _id: id,
+      agentId: first.agentId,
+      nodeId,
+      createdAt,
+      timestamp: new Date(bucket.getTime() + offset),
+      confidence: 0.8,
+      predictedSpeed: speed,
+    });
+    await stored.insertMany([
+      legacy('a', 0, 10),
+      legacy('z', 7_000, 20),
+      legacy('older', -5_000, 10, new Date(generatedAt.getTime() - 60_000)),
+      legacy('late', 0, 10, bucket),
+    ]);
+    await stored.createIndex({ timestamp: 1 });
+    const migrate = () => migrateForecasts(connection.db!, config);
+    expect(await migrate()).toMatchObject({
+      defaultedNodes: 1,
+      quarantined: 1,
+      duplicates: 1,
+    });
+    const data = await stored.find().sort({ _id: 1 }).toArray();
+    expect(data).toHaveLength(3);
+    expect(await stored.indexExists('timestamp_1')).toBe(false);
+    expect(data.find((row) => String(row._id) === 'z')).toMatchObject({
+      timestamp: bucket,
+      rawTimestamp: new Date(bucket.getTime() + 7_000),
+      generatedAt,
+      speedRatio: 0.5,
+      freeFlowVersion: 1,
+      modelVersion: 'legacy',
+      horizonMinutes: 5,
+    });
+    expect(await nodes.findById(nodeId).lean()).toMatchObject({
+      freeFlowSpeed: 40,
+      freeFlowNeedsReview: true,
+    });
+    expect(await migrate()).toEqual({
+      defaultedNodes: 0,
+      quarantined: 0,
+      duplicates: 0,
+      migrated: 0,
+    });
+    expect(await stored.find().sort({ _id: 1 }).toArray()).toEqual(data);
   });
 
   it('provisions named agents with directional connections between resolved nodes', async () => {
@@ -346,8 +604,15 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           nodeId: source,
           matched: true,
           coordinates: firstPath,
+          freeFlowSpeed: null,
+          freeFlowVersion: 1,
         },
-        { ...targetNode, coordinates: secondPath },
+        {
+          ...targetNode,
+          coordinates: secondPath,
+          freeFlowSpeed: null,
+          freeFlowVersion: 1,
+        },
       ],
       connections: [
         { source, target },
@@ -551,7 +816,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         maxAgentsAllowed: plan === SubscriptionPlan.FREE ? 1 : 10,
       });
 
-    await users.collection.updateOne(
+    await rawUsers().updateOne(
       { _id: ownerId },
       { $set: { role: 'COLLABORATOR' } },
     );
@@ -624,7 +889,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('normalizes legacy roles and reports password capability without sending credentials', async () => {
-    await users.collection.updateOne(
+    await rawUsers().updateOne(
       { _id: ownerId },
       { $set: { role: 'COLLABORATOR' } },
     );
@@ -754,6 +1019,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           submissions: ids.map((id) => ({
             ...prediction(id),
             timestamp: '2000-01-01T00:00:00Z',
+            generatedAt: '1999-12-31T23:50:00Z',
           })),
         });
 
@@ -1978,6 +2244,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     ]).expect(201);
     expect(batch.body).toEqual({
       submissionIds: [expect.any(String), expect.any(String)],
+      duplicates: 0,
     });
     const stored = await submissions.find({ agentId: agent.agentId }).lean();
     expect(stored).toEqual(
@@ -1986,7 +2253,9 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           expect.objectContaining({
             agentId: agent.agentId,
             nodeId,
-            predictedSpeed: 45.5,
+            speedRatio: 0.65,
+            horizonMinutes: 10,
+            rawTimestamp: new Date(timestamp),
             confidence: 0.89,
             timestamp: new Date(timestamp),
           }),
@@ -2032,7 +2301,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await expect(
       app.get(SubmissionService).submit(agent.agentId, {
         submissions: [
-          { ...prediction(nodeId), timestamp: new Date(timestamp) },
+          {
+            ...prediction(nodeId),
+            timestamp: new Date(timestamp),
+            generatedAt: new Date(prediction(nodeId).generatedAt),
+          },
         ],
       }),
     ).rejects.toMatchObject({ status: 403 });
@@ -2050,14 +2323,21 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       (await http().get(url).auth(collaborator, { type: 'bearer' }).expect(200))
         .body.nodes,
     ).toEqual([
-      { _id: nodeId, h3Cells: expect.any(Array), coordinates: firstPath },
+      {
+        _id: nodeId,
+        h3Cells: expect.any(Array),
+        coordinates: firstPath,
+        freeFlowVersion: 1,
+      },
     ]);
 
     await nodes.updateOne({ _id: nodeId }, { $unset: { coordinates: 1 } });
     expect(
       (await http().get(url).auth(admin, { type: 'bearer' }).expect(200)).body
         .nodes,
-    ).toEqual([{ _id: nodeId, h3Cells: expect.any(Array) }]);
+    ).toEqual([
+      { _id: nodeId, h3Cells: expect.any(Array), freeFlowVersion: 1 },
+    ]);
 
     await users.create({
       _id: randomUUID(),

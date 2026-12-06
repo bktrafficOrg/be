@@ -7,6 +7,7 @@ import { applicationConfig } from '../../config/application.config.js';
 import { TopologyStorageModule } from '../../topology/storage/topology-storage.module.js';
 import { AuditModule } from '../audit/audit.module.js';
 import { MailModule } from '../notifications/mail.module.js';
+import { AdminBootstrapService } from './admin-bootstrap.service.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import {
@@ -40,6 +41,7 @@ import { UsersService } from './users.service.js';
   ],
   controllers: [AuthController, UsersController, PasswordController],
   providers: [
+    AdminBootstrapService,
     AuthService,
     PasswordService,
     GoogleOAuthService,

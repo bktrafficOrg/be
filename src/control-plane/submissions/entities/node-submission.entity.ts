@@ -13,8 +13,8 @@ export class NodeSubmissionEntity {
   @Prop({ type: String, ref: NodeEntity.name, required: true })
   nodeId: string;
 
-  @Prop({ type: Number, required: true, min: 0 })
-  predictedSpeed: number;
+  @Prop({ type: Number, required: true, min: 0, max: 1.5 })
+  speedRatio: number;
 
   @Prop({ type: Number, required: true, min: 0, max: 1 })
   confidence: number;
@@ -22,10 +22,43 @@ export class NodeSubmissionEntity {
   @Prop({ type: Date, required: true })
   timestamp: Date;
 
+  @Prop({ type: Date, required: true })
+  rawTimestamp: Date;
+
+  @Prop({ type: Date, required: true })
+  generatedAt: Date;
+
+  @Prop({ type: String, required: true })
+  modelVersion: string;
+
+  @Prop({ type: Number, required: true, min: 1 })
+  freeFlowVersion: number;
+
+  @Prop({ type: Number, required: true })
+  horizonMinutes: number;
+
   @Prop({ type: Date, required: true, default: Date.now })
   createdAt: Date;
 }
 
 export const NodeSubmissionSchema =
   SchemaFactory.createForClass(NodeSubmissionEntity);
-NodeSubmissionSchema.index({ timestamp: 1 });
+export const submissionIdentityIndex = {
+  agentId: 1,
+  nodeId: 1,
+  timestamp: 1,
+  generatedAt: 1,
+} as const;
+export const submissionIdentityOptions = {
+  unique: true,
+  // Quarantined historical rows have no speedRatio.
+  partialFilterExpression: { speedRatio: { $gte: 0 } },
+};
+NodeSubmissionSchema.index(submissionIdentityIndex, submissionIdentityOptions);
+export const submissionForecastIndex = {
+  nodeId: 1,
+  timestamp: 1,
+  agentId: 1,
+  generatedAt: -1,
+} as const;
+NodeSubmissionSchema.index(submissionForecastIndex);

@@ -13,20 +13,23 @@ export class ForecastService {
     targetBucketMs: number;
     targetTimestamp: Date;
   } {
-    const requestedTimeMs =
-      typeof requestedTime === 'number'
-        ? requestedTime
-        : new Date(requestedTime).getTime();
-    const bucketMs = this.config.forecastTimeBucketMs;
-    const targetBucketMs = Math.round(requestedTimeMs / bucketMs) * bucketMs;
-    const targetTimestamp = new Date(targetBucketMs);
-
-    if (
-      !Number.isFinite(new Date(requestedTimeMs).getTime()) ||
-      !Number.isFinite(targetTimestamp.getTime())
-    ) {
-      throw new BadRequestException('Invalid forecast timestamp.');
-    }
-    return { targetBucketMs, targetTimestamp };
+    return resolveForecastTimeBucket(
+      requestedTime,
+      this.config.forecastTimeBucketMs,
+    );
   }
+}
+
+export function resolveForecastTimeBucket(
+  requestedTime: string | Date | number,
+  bucketMs: number,
+) {
+  const requestedTimeMs = new Date(requestedTime).getTime();
+  const targetBucketMs = Math.round(requestedTimeMs / bucketMs) * bucketMs;
+  const targetTimestamp = new Date(targetBucketMs);
+
+  if (!Number.isFinite(targetTimestamp.getTime())) {
+    throw new BadRequestException('Invalid forecast timestamp.');
+  }
+  return { targetBucketMs, targetTimestamp };
 }

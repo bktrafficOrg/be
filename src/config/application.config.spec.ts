@@ -60,6 +60,38 @@ describe('application configuration', () => {
     });
   });
 
+  it('loads bootstrap admin credentials and preserves password whitespace', () => {
+    expect(parseApplicationConfig({}).auth.bootstrapAdmin).toBeUndefined();
+    expect(
+      parseApplicationConfig({
+        BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL: ' Admin@Example.com ',
+        BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD: ' initial password 1 ',
+      }).auth.bootstrapAdmin,
+    ).toEqual({
+      email: 'admin@example.com',
+      password: ' initial password 1 ',
+    });
+  });
+
+  it.each([
+    ['admin@example.com', undefined, 'PASSWORD'],
+    [undefined, 'initial password 1', 'EMAIL'],
+    ['invalid-email', 'initial password 1', 'EMAIL'],
+    ['admin@example.com', 'letters only', 'PASSWORD'],
+  ])(
+    'rejects incomplete or invalid bootstrap admin credentials',
+    (email, password, field) => {
+      expect(() =>
+        parseApplicationConfig({
+          BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL: email,
+          BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD: password,
+        }),
+      ).toThrow(
+        `Invalid configuration for BKTRAFFIC_BOOTSTRAP_ADMIN_${field}.`,
+      );
+    },
+  );
+
   it.each([
     ['H3RESOLUTION', ''],
     ['H3RESOLUTION', '16'],

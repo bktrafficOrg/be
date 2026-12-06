@@ -1,30 +1,28 @@
-FROM node:24-bookworm-slim AS frontend-build
+FROM node:24-bookworm-slim AS base
 
 WORKDIR /app
 
-COPY --from=frontend package.json package-lock.json ./
+FROM base AS frontend-build
+
+COPY bktraffic-fe/package.json bktraffic-fe/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
-COPY --from=frontend index.html vite.config.ts tsconfig*.json ./
-COPY --from=frontend src ./src
-COPY --from=frontend public ./public
+COPY bktraffic-fe/index.html bktraffic-fe/vite.config.ts bktraffic-fe/tsconfig*.json ./
+COPY bktraffic-fe/src ./src
+COPY bktraffic-fe/public ./public
 
 RUN npm run build
 
-FROM node:24-bookworm-slim AS backend-build
+FROM base AS backend-build
 
-WORKDIR /app
-
-COPY package.json package-lock.json ./
+COPY bktraffic-service/package.json bktraffic-service/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
-COPY nest-cli.json tsconfig.json tsconfig.build.json ./
-COPY src ./src
+COPY bktraffic-service/nest-cli.json bktraffic-service/tsconfig.json bktraffic-service/tsconfig.build.json ./
+COPY bktraffic-service/src ./src
 RUN --mount=type=cache,target=/root/.npm npm run build && npm prune --omit=dev
 
-FROM node:24-bookworm-slim AS runtime
-
-WORKDIR /app
+FROM base AS runtime
 
 ENV NODE_ENV=production
 

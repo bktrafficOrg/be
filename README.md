@@ -40,7 +40,6 @@ These findings are based on the current source and describe behavior to account 
 | --- | --- | --- |
 | High | Revocation leaves road nodes in the graph. If every path from a replacement agent is fully covered by a matching node, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology-planner.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
 | High | A provisioning request can commit before the response reaches the client. Retrying can spend another quota slot, and the original key is available only in the lost response. [Provisioning](src/control-plane/agents/agent.service.ts) | Add idempotency to provisioning and an authenticated key-rotation flow for recovery. |
-| Medium | Prediction retries currently append new rows, and the prediction schema has no retention index. An interrupted client can create duplicates and storage grows with ingestion. [Submission service](src/control-plane/submissions/submission.service.ts) · [Schema](src/control-plane/submissions/entities/node-submission.entity.ts) | Define batch idempotency and a retention window before sustained ingestion. |
 | Medium | The graph lock also covers quota and subscription mutations. Heavy overlap matching keeps that lock while unrelated users wait. [Graph repository](src/topology/storage/mongo-registration.repository.ts) · [Subscription service](src/control-plane/subscriptions/subscriptions.service.ts) | Measure transaction retries and time spent holding the lock before splitting it by resource. |
 | Medium | Subscription email delivery is in-process. A restart or SMTP failure after a successful commit can leave an admin or applicant without an email. The request remains in MongoDB. [Email listener](src/control-plane/notifications/subscription-email.listener.ts) | Use a transactional outbox if guaranteed delivery is required. |
 | Medium | Rate limiting uses Express's request IP, and the bootstrap has no trusted-proxy configuration. Behind a reverse proxy, many clients can share its quota. [Bootstrap](src/main.ts) · [Rate limiter](src/control-plane/rate-limit/rate-limit.module.ts) · [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) | Set trust for known proxy addresses before enforcing per-client budgets behind an ingress. |
@@ -61,41 +60,36 @@ The Compose stack supplies the local MongoDB replica set `rs0` and Redis on port
 
 ## Package and run the control plane
 
-Keep the `bktraffic-fe` checkout beside `bktraffic-service` and run this from `bktraffic-service` with Docker BuildKit:
+Keep `bktraffic-fe` beside `bktraffic-service`. From `bktraffic-service`, use the parent directory as the Docker build context so both checkouts are available:
 
 ```bash
-docker compose build bktraffic-backend
+docker build --file Dockerfile --tag bktraffic-be:latest ..
 ```
 
-To build the same image directly, run this from the directory containing both checkouts:
+To run the image you just built, start Compose from `bktraffic-service`:
 
 ```bash
-docker build --tag bktraffic-be:latest .
+cp -n .env.example .env
+docker compose -f ../docker-compose.yml up -d bktraffic-backend
 ```
 
-The multi-stage build compiles both apps from their npm lockfiles. NestJS serves the frontend and the API on the same port. The runtime uses the non-root `node` user on Debian-based Node.js 24. Supply backend secrets at runtime. Set `CARTO_BASEMAP_KEY` in the backend `.env` to enable CARTO tiles. The public `GET /map/config` endpoint returns only the browser key, which is visible in tile requests. The legacy runtime variable `VITE_CARTO_BASEMAP_KEY` is also accepted when `CARTO_BASEMAP_KEY` is empty.
+To run a published image, set `BKTRAFFIC_BACKEND_IMAGE` to its registry tag, pull it, then start the same service:
+
+```bash
+export BKTRAFFIC_BACKEND_IMAGE=registry.example.com/bktraffic-be:1.0
+docker compose -f ../docker-compose.yml pull --policy always bktraffic-backend
+docker compose -f ../docker-compose.yml up -d bktraffic-backend
+```
+
+Open `http://localhost:3000/` to use the site. The multi-stage build compiles both apps from their npm lockfiles. NestJS serves the frontend at `/` and the API on the same port. The runtime uses the non-root `node` user on Debian-based Node.js 24. Supply backend secrets at runtime. Set `CARTO_BASEMAP_KEY` in the backend `.env` to enable CARTO tiles. The public `GET /map/config` endpoint returns only the browser key, which is visible in tile requests. The legacy runtime variable `VITE_CARTO_BASEMAP_KEY` is also accepted when `CARTO_BASEMAP_KEY` is empty.
 
 After rotating the key on a deployed host, recreate the backend container from the same image:
 
 ```bash
-docker compose up -d --no-build --force-recreate bktraffic-backend
+docker compose -f ../docker-compose.yml up -d --force-recreate bktraffic-backend
 ```
 
-For a local container connected to the existing Compose stack from this checkout:
-
-```bash
-docker compose up -d --wait mongodb redis
-export AUTH_JWT_SECRET="$(openssl rand -hex 32)"
-docker run --rm --name bktraffic-control-plane \
-  --network bktraffic-service_bktraffic_net \
-  --publish 127.0.0.1:3000:3000 \
-  --env AUTH_JWT_SECRET \
-  --env MONGODB_URI='mongodb://mongodb:27017/bktraffic?replicaSet=rs0&directConnection=true' \
-  --env REDIS_URL='redis://redis:6379' \
-  bktraffic-be:latest
-```
-
-Use the actual Compose network name if the project name was overridden. `directConnection=true` is for this single-node local replica set, which advertises a loopback member address. In a deployment, use a replica-set URI whose advertised hosts are reachable from the container and provide HTTPS for human authentication. Set a shared `AUTH_JWT_SECRET` for all replicas. The image defaults to `NODE_ENV=production` and uses Secure cookies.
+The local Compose service uses development mode for HTTP. The image defaults to `NODE_ENV=production` and uses Secure cookies. For a deployment, provide HTTPS, set a shared `AUTH_JWT_SECRET` for all replicas, and use a replica-set URI whose advertised hosts are reachable from the container.
 
 To run a migration or admin setup inside the image, supply the same runtime connection settings and replace the default command with the relevant entry point:
 
@@ -121,6 +115,8 @@ npm run test:e2e
 Set `BKTRAFFIC_TEST_MONGODB_URI` to a test replica-set URI to run transaction tests. These tests create and remove temporary databases. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter. The suite mocks Google, SMTP and payOS.
 
 ## Accounts and sessions
+
+Set `BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL` and `BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD` in the backend `.env` or runtime environment to provision an active admin before the API starts listening. The password is only used when creating the account. Each startup checks the configured email and fails if it belongs to a regular or suspended account. Leave both variables unset to manage admin accounts manually.
 
 Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New accounts start with an agent quota of zero.
 
@@ -207,22 +203,28 @@ The public map and the topology builder share `GET /map/search?q=<place>`. This 
 1. A user calls `POST /agents` with a bearer token and at least one road path, for example `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The server writes topology and agent credentials in one transaction. After commit, the `201` response contains `agentId`, `managedNodes` and the one-time `apiKey`. Save the key when this response arrives. An invalid registration or one that adds no coverage consumes no quota. MongoDB stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
 2. Configure the provisioned key on the device at runtime. If your edge agent reads the `API_KEY` environment variable, export it and pass it to your existing image with `docker run --env API_KEY <edge-agent-image>`.
 3. To add routes, an owner calls `POST /agents/:agentId/routes` with a bearer token. An agent with a valid key can also add routes through `POST /topology/register`. The body uses the same route format, like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400`, requests beyond the H3 traversal budget return `422`, and requests that create no nodes and add no H3 cells return `409`.
-4. The agent sends predictions to `POST /nodes/submissions` with `x-api-key` and `Content-Type: application/json`.
+4. The agent reads its assigned nodes with `GET /agents/:agentId/nodes` and `x-api-key`. Each node includes `freeFlowSpeed` in km/h and `freeFlowVersion`. Read these on startup and periodically. This route shares the machine rate limit.
+5. The agent sends predictions to `POST /nodes/submissions` with `x-api-key` and `Content-Type: application/json`.
 
    ```json
    {
      "submissions": [
        {
          "nodeId": "4d923644-1710-4ec8-8330-b185ed92dfe8",
-         "predictedSpeed": 45.5,
+         "speedRatio": 0.65,
          "confidence": 0.89,
-         "timestamp": "2026-12-05T10:30:00Z"
+         "timestamp": "2026-12-05T10:30:07Z",
+         "generatedAt": "2026-12-05T10:25:00Z",
+         "modelVersion": "lstm-v1",
+         "freeFlowVersion": 1
        }
      ]
    }
    ```
 
-   Each batch contains 1–100 rows. Speed is in km/h and must be nonnegative, confidence must be between 0 and 1, and timestamps must include a UTC offset or `Z`. Success returns `201` with `submissionIds` in input order. An invalid key returns `401`, an invalid payload returns `400`, and a node outside the agent’s scope returns `403` for the entire batch. `POST /nodes/:nodeId/submissions` and `POST /topology/nodes/:nodeId/submissions` accept the same JSON format with every row matching the URL node ID.
+   Submit 1–100 rows with a ratio between 0 and 1.5, confidence between 0 and 1, and ISO 8601 timestamps with an offset or `Z`. Use the same `generatedAt` for one inference run. NestJS rounds the target `timestamp` to the nearest `FORECAST_TIME_BUCKET_MS` boundary, stores the original in `rawTimestamp` and computes `horizonMinutes` from the rounded target. The sample lands at 10:30 UTC with a five-minute horizon. `generatedAt` must be at or before the original target, strictly before the rounded target, and within the configured clock skew.
+
+   Success returns `201` with `submissionIds` in input order and a `duplicates` count. Retrying the same `(agentId, nodeId, timestamp, generatedAt)` returns the existing ID and refreshes heartbeat. Two rows for the same node and normalized target within a single batch return `400` with one-based row numbers. An invalid key returns `401`, and a node outside the agent’s scope returns `403` for the entire batch. The two submission routes with a node ID in the URL require every row to match that ID. During transition, `predictedSpeed` can replace `speedRatio` if the request includes all other metadata and the node’s current free-flow version.
 
 The authorization guards use one indexed MongoDB lookup for the key digest, agent status, and assigned nodes. The write transaction checks assignment on the agent again so that revocation or deletion cannot race with the insert. The 2 ms budget concerns the authentication and authorization guards with a warm MongoDB connection. Redis rate limiting and the database write are separate from that budget. The first authentication with an existing Argon2 agent hash includes verification and upgrade.
 
@@ -233,6 +235,20 @@ The machine routes share a limit of 10 requests per minute per source IP across 
 When a path meets the overlap threshold, the server keeps the matching node ID and appends that path’s missing H3 cells once. All agents that share that node see the expanded coverage. A path below the threshold creates a node with its full coverage. Updates to coverage and agent assignments commit together.
 
 `GET /topology/agents/:agentId` returns the current H3 coverage of each managed node along with the coordinates of its original path, when available. `DELETE /topology/agents/:agentId` removes the agent, then deletes any nodes that lost their last manager. These endpoints require the owning user’s or an admin’s bearer token.
+
+### Road metadata and map forecasts
+
+Owners and admins can send `PATCH /agents/:agentId/nodes/:nodeId` with any of `freeFlowSpeed`, `speedLimit`, `roadClass` and `lengthM`. The route checks the node belongs to the specified agent. A change to free-flow speed increments the node's version for every agent sharing it. Setting the same speed clears the review flag without incrementing the version.
+
+`GET /map/forecast` accepts a timestamp and optional comma-separated `nodeIds`. It returns one row per selected road node, including geometry and `level: "no_data"` for nodes without a valid prediction. It uses the latest run per agent, filters out mismatched free-flow versions, then combines fresh votes by recency-weighted mean for two agents or median for three or more. If every compatible vote is stale, the latest one is returned with `stale: true`. `speedKmh` is null until a free-flow speed is available. The response includes the configured ratio thresholds for the map legend.
+
+### Upgrading existing forecasts
+
+Back up MongoDB and stop all API writers before deploying this version. Build and run `npm run migrate:forecasts` against the configured replica set before starting the new API. The command uses the same `FORECAST_TIME_BUCKET_MS` as the API. It fills missing free-flow speeds with `FORECAST_DEFAULT_FREE_FLOW_SPEED` and marks them for review. It converts legacy km/h records using the node’s free-flow speed, preserves the original timestamp and uses the original receipt time as `generatedAt`.
+
+The migration sets `migrationIssue` on records with missing metadata or an invalid horizon. Those records are excluded from forecasts. Rows with a receipt timestamp expire under the retention policy. For rows with an identical normalized unique key, it keeps the greatest `_id`. Distinct issuance times are retained and the map selects the newest. The migration can be rerun. It creates the unique index after normalization and replaces the old timestamp-only index with the compound query index. The API creates the TTL index on startup. For a disposable test database, clearing `node_submissions` before the upgrade is an alternative to converting its history.
+
+Changing `FORECAST_RETENTION_SECONDS` on a database with an existing TTL index also requires updating that index’s `expireAfterSeconds` on MongoDB before restarting the API.
 
 ### Managing an existing agent
 
@@ -288,6 +304,13 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `SMTP_URL`, `SMTP_FROM` | SMTP connection URL and sender for subscription and password reset emails. Set both to enable delivery. |
 | `PAYOS_CLIENT_ID`, `PAYOS_API_KEY`, `PAYOS_CHECKSUM_KEY` | Credentials for the payOS payment channel. Set them only in the runtime environment. |
 | `PAYOS_RETURN_URL`, `PAYOS_CANCEL_URL` | HTTPS frontend URLs used by payOS to redirect after checkout. |
+| `FORECAST_TIME_BUCKET_MS` | Nearest target time bucket, 300000 ms. |
+| `FORECAST_MAX_CLOCK_SKEW_SECONDS` | Future inference time tolerance, 30 seconds. |
+| `FORECAST_RETENTION_SECONDS` | Prediction retention, 604800 seconds. |
+| `FORECAST_STALE_MINUTES` | Age after which a vote is stale, 30 minutes. |
+| `FORECAST_DISPUTE_SPREAD` | Ratio spread above which votes are disputed, 0.35. |
+| `FORECAST_DEFAULT_FREE_FLOW_SPEED` | Migration default, 40 km/h. |
+| `FORECAST_FREE_FLOW_RATIO`, `FORECAST_SLOW_RATIO`, `FORECAST_CONGESTED_RATIO` | Lower thresholds, 0.75, 0.5 and 0.3. |
 | `AGENT_TIMEOUT_MINUTES` | Maximum age of an accepted node submission for heartbeat. Defaults to 5 minutes. |
 | `H3RESOLUTION` | H3 resolution from 0 to 15 |
 | `TOPOLOGY_OVERLAP_THRESHOLD` | Minimum overlap for node reuse, greater than 0 and at most 1 |

@@ -11,6 +11,7 @@ import {
 import type { ConfigType } from '@nestjs/config';
 import { ThrottlerGuard } from '@nestjs/throttler';
 import { z } from 'zod';
+import { uuid } from '../common/uuid.schema.js';
 import { applicationConfig } from '../config/application.config.js';
 import { TomtomService } from '../tomtom/tomtom.service.js';
 import { MapService } from './map.service.js';
@@ -24,6 +25,12 @@ const timestampSchema = z
       .pipe(z.int()),
     z.iso.datetime({ offset: true }).transform(Date.parse),
   ])
+  .optional();
+
+const nodeIdsSchema = z
+  .string()
+  .transform((value) => value.split(','))
+  .pipe(z.array(uuid).max(1000))
   .optional();
 
 @Controller('map')
@@ -55,7 +62,8 @@ export class MapController {
   @UsePipes(StandardSchemaValidationPipe)
   getForecast(
     @Query('timestamp', { schema: timestampSchema }) timestamp?: number,
+    @Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[],
   ) {
-    return this.mapService.getTrafficForecast(timestamp ?? Date.now());
+    return this.mapService.getTrafficForecast(timestamp ?? Date.now(), nodeIds);
   }
 }

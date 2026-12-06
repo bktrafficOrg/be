@@ -30,6 +30,7 @@ describe('Topology schemas', () => {
     expect(agent.validateSync()).toBeUndefined();
     expect(node.toObject()).toEqual({
       _id: node._id,
+      freeFlowVersion: 1,
       h3Cells: ['8c65b56a0a733ff'],
       coordinates: node.coordinates,
     });

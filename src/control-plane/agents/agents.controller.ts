@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Put,
+  Patch,
   Query,
   StandardSchemaValidationPipe,
   Header,
@@ -16,6 +17,8 @@ import {
   Req,
   UseGuards,
   UsePipes,
+  ForbiddenException,
+  SetMetadata,
 } from '@nestjs/common';
 import {
   draftAgentSchema,
@@ -38,6 +41,11 @@ import {
 } from '../identity/guards/human-auth.guard.js';
 import { AgentService } from './agent.service.js';
 import { uuid } from '../../common/uuid.schema.js';
+import {
+  type AgentNodesRequest,
+  AgentNodesGuard,
+} from './guards/agent-nodes.guard.js';
+import { MACHINE_API } from '../rate-limit/rate-limit.metadata.js';
 
 const enabledSchema = z.strictObject({ enabled: z.boolean() });
 const activateSchema = z.strictObject({
@@ -49,6 +57,18 @@ const edgeSchema = z
   .refine(
     ({ source, target }) => source !== target,
     'A connection requires two distinct nodes.',
+  );
+
+const roadMetadataSchema = z
+  .strictObject({
+    freeFlowSpeed: z.number().positive().optional(),
+    speedLimit: z.number().positive().optional(),
+    roadClass: z.string().trim().min(1).max(100).optional(),
+    lengthM: z.number().positive().optional(),
+  })
+  .refine(
+    (metadata) => Object.keys(metadata).length > 0,
+    'Provide at least one road field.',
   );
 
 @Controller('agents')
@@ -119,13 +139,21 @@ export class AgentsController {
     return this.agents.cancelDraft(agentId, request.user);
   }
 
-  @Get(':agentId/nodes')
-  @Header('Cache-Control', 'no-store')
-  getNodes(
+  @Patch(':agentId/nodes/:nodeId')
+  @UsePipes(StandardSchemaValidationPipe)
+  updateRoadMetadata(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Param('nodeId', new ParseUUIDPipe({ version: '4' })) nodeId: string,
+    @Body({ schema: roadMetadataSchema })
+    metadata: z.output<typeof roadMetadataSchema>,
     @Req() request: HumanRequest,
   ) {
-    return this.agents.getTopology(agentId, request.user);
+    return this.agents.updateRoadMetadata(
+      agentId,
+      nodeId,
+      metadata,
+      request.user,
+    );
   }
 
   @Post(':agentId/nodes')
@@ -207,5 +235,28 @@ export class AgentsController {
     return 'paths' in payload
       ? this.agents.provision(request.user, payload)
       : this.agents.createDraft(request.user, payload);
+  }
+}
+
+@Controller('agents')
+export class AgentNodesController {
+  constructor(@Inject(AgentService) private readonly agents: AgentService) {}
+
+  @Get(':agentId/nodes')
+  @UseGuards(AgentNodesGuard)
+  @SetMetadata(MACHINE_API, true)
+  @Header('Cache-Control', 'no-store')
+  getNodes(
+    @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Req() request: AgentNodesRequest,
+  ) {
+    if (request.headers['x-api-key'] !== undefined) {
+      if (request.agentId !== agentId || !request.apiKeyHash)
+        throw new ForbiddenException();
+      return this.agents.getTopology(agentId, {
+        apiKeyHash: request.apiKeyHash,
+      });
+    }
+    return this.agents.getTopology(agentId, request.user);
   }
 }

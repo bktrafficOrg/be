@@ -16,6 +16,7 @@ import type {
   RegisterDto,
 } from '../../topology/dto/register.dto.js';
 import { TopologyPlanner } from '../../topology/topology-planner.js';
+import type { NodeEntity } from '../../topology/entities/node.entity.js';
 import { agentHealth } from './agent-health.js';
 import { OnEvent } from '@nestjs/event-emitter';
 import type { ClientSession } from 'mongoose';
@@ -145,11 +146,15 @@ export class AgentService {
     };
   }
 
-  async getTopology(agentId: string, actor: HumanPrincipal) {
+  async getTopology(
+    agentId: string,
+    auth: HumanPrincipal | { apiKeyHash: string },
+  ) {
     const topology = await this.graph.findAgent(
       agentId,
-      actor.role === UserRole.ADMIN ? undefined : actor.userId,
+      'role' in auth && auth.role !== UserRole.ADMIN ? auth.userId : undefined,
       false,
+      'apiKeyHash' in auth ? auth.apiKeyHash : undefined,
     );
     if (!topology) throw new NotFoundException('Agent not found.');
     const aliases = new Map(
@@ -157,18 +162,78 @@ export class AgentService {
     );
     return {
       agentId,
-      nodes: topology.nodes.map(({ _id: nodeId, coordinates }) => {
-        const alias = aliases.get(nodeId);
-        return {
-          nodeId,
-          id: alias?.id ?? nodeId,
-          name: alias?.name ?? nodeId,
-          matched: alias?.matched,
-          coordinates: alias?.coordinates ?? coordinates,
-        };
-      }),
+      nodes: topology.nodes.map(
+        ({
+          _id: nodeId,
+          coordinates,
+          freeFlowSpeed,
+          freeFlowVersion,
+          freeFlowNeedsReview,
+          speedLimit,
+          roadClass,
+          lengthM,
+        }) => {
+          const alias = aliases.get(nodeId);
+          return {
+            nodeId,
+            id: alias?.id ?? nodeId,
+            name: alias?.name ?? nodeId,
+            matched: alias?.matched,
+            coordinates: alias?.coordinates ?? coordinates,
+            freeFlowSpeed: freeFlowSpeed ?? null,
+            freeFlowVersion: freeFlowVersion ?? 1,
+            freeFlowNeedsReview,
+            speedLimit,
+            roadClass,
+            lengthM,
+          };
+        },
+      ),
       connections: topology.connections ?? [],
     };
+  }
+
+  updateRoadMetadata(
+    agentId: string,
+    nodeId: string,
+    metadata: Partial<
+      Pick<NodeEntity, 'freeFlowSpeed' | 'speedLimit' | 'roadClass' | 'lengthM'>
+    >,
+    actor: HumanPrincipal,
+  ) {
+    return this.graph.mutateGraph(async (session) => {
+      const user = await this.identities.findActiveUser(actor.userId, session);
+      if (!user || user.authVersion !== actor.authVersion)
+        throw new UnauthorizedException();
+      const agent = await this.graph.findAgentForAssignment(
+        agentId,
+        user.role === UserRole.ADMIN ? undefined : user._id,
+        session,
+      );
+      if (!agent?.managedNodes.includes(nodeId))
+        throw new NotFoundException('Node not found for this agent.');
+      const node = await this.graph.updateRoadMetadata(
+        nodeId,
+        metadata,
+        session,
+      );
+      if (!node) throw new NotFoundException('Node not found.');
+      await this.audit.append(
+        {
+          actorId: actor.userId,
+          actorType: ActorType.HUMAN,
+          action: 'NODE_ROAD_METADATA_UPDATED',
+          targetId: nodeId,
+          metadata: {
+            agentId,
+            ...metadata,
+            freeFlowVersion: node.freeFlowVersion,
+          },
+        },
+        session,
+      );
+      return node;
+    });
   }
 
   createDraft(actor: HumanPrincipal, payload: DraftAgentDto) {
@@ -231,7 +296,10 @@ export class AgentService {
           ...alias,
           // A matched node keeps its original geometry in the shared graph.
           ...(alias.matched && {
-            coordinates: path.map(({ lat, lng }): [number, number] => [lat, lng]),
+            coordinates: path.map(({ lat, lng }): [number, number] => [
+              lat,
+              lng,
+            ]),
           }),
         },
         plan.extendedNodes.get(nodeId),
