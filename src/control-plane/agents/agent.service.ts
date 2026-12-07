@@ -13,7 +13,7 @@ import type {
   DraftAgentDto,
   DraftNodeDto,
   ProvisionAgentDto,
-  RegisterDto,
+  RegisterAgentRoutesDto,
 } from '../../topology/dto/register.dto.js';
 import { TopologyPlanner } from '../../topology/topology-planner.js';
 import type { NodeEntity } from '../../topology/entities/node.entity.js';
@@ -24,6 +24,7 @@ import { MongoRegistrationRepository } from '../../topology/storage/mongo-regist
 import {
   activeAgentStatuses,
   type AgentEntity,
+  type AgentNodeAlias,
   AgentStatus,
 } from './entities/agent.entity.js';
 import { AgentRepository } from './agent.repository.js';
@@ -38,6 +39,26 @@ import {
   USER_SUSPENDED,
   type UserSuspended,
 } from '../identity/user-suspended.event.js';
+
+function nextNodeAliasId(aliases: AgentNodeAlias[], start: number) {
+  const ids = new Set(aliases.map(({ id }) => id));
+  while (ids.has(`node_${start}`)) start++;
+  return `node_${start}`;
+}
+
+function setNodeName(
+  aliases: AgentNodeAlias[],
+  nodeId: string,
+  name: string,
+  start: number,
+) {
+  const index = aliases.findLastIndex((alias) => alias.nodeId === nodeId);
+  if (index >= 0) {
+    aliases[index] = { ...aliases[index], name };
+  } else {
+    aliases.push({ id: nextNodeAliasId(aliases, start), nodeId, name });
+  }
+}
 
 @Injectable()
 export class AgentService {
@@ -180,7 +201,8 @@ export class AgentService {
             name: alias?.name ?? nodeId,
             matched: alias?.matched,
             coordinates: alias?.coordinates ?? coordinates,
-            freeFlowSpeed: freeFlowSpeed ?? null,
+            freeFlowSpeed:
+              topology.draftFreeFlowSpeeds?.[nodeId] ?? freeFlowSpeed ?? null,
             freeFlowVersion: freeFlowVersion ?? 1,
             freeFlowNeedsReview,
             speedLimit,
@@ -193,14 +215,19 @@ export class AgentService {
     };
   }
 
-  updateRoadMetadata(
+  async updateRoadMetadata(
     agentId: string,
     nodeId: string,
-    metadata: Partial<
+    {
+      path,
+      nodeName,
+      ...metadata
+    }: Partial<
       Pick<NodeEntity, 'freeFlowSpeed' | 'speedLimit' | 'roadClass' | 'lengthM'>
-    >,
+    > & { path?: DraftNodeDto['path']; nodeName?: string },
     actor: HumanPrincipal,
   ) {
+    const coverage = path && (await this.planner.prepare({ paths: [path] }));
     return this.graph.mutateGraph(async (session) => {
       const user = await this.identities.findActiveUser(actor.userId, session);
       if (!user || user.authVersion !== actor.authVersion)
@@ -212,10 +239,27 @@ export class AgentService {
       );
       if (!agent?.managedNodes.includes(nodeId))
         throw new NotFoundException('Node not found for this agent.');
+      if (nodeName !== undefined) {
+        const aliases = agent.nodeAliases ?? [];
+        setNodeName(
+          aliases,
+          nodeId,
+          nodeName,
+          agent.managedNodes.indexOf(nodeId),
+        );
+        await this.agents.setNodeAliases(agentId, aliases, session);
+      }
       const node = await this.graph.updateRoadMetadata(
         nodeId,
         metadata,
         session,
+        path && coverage
+          ? {
+              agentId,
+              coordinates: path.map(({ lat, lng }) => [lat, lng]),
+              h3Cells: coverage[0],
+            }
+          : undefined,
       );
       if (!node) throw new NotFoundException('Node not found.');
       await this.audit.append(
@@ -227,12 +271,14 @@ export class AgentService {
           metadata: {
             agentId,
             ...metadata,
+            ...(path && { path }),
+            ...(nodeName !== undefined && { nodeName }),
             freeFlowVersion: node.freeFlowVersion,
           },
         },
         session,
       );
-      return node;
+      return nodeName === undefined ? node : Object.assign(node, { nodeName });
     });
   }
 
@@ -264,7 +310,7 @@ export class AgentService {
   async addDraftNode(
     agentId: string,
     actor: HumanPrincipal,
-    { name, path }: DraftNodeDto,
+    { name, path, freeFlowSpeed }: DraftNodeDto,
   ) {
     const payload = { paths: [path] };
     const coverage = await this.planner.prepare(payload);
@@ -277,15 +323,14 @@ export class AgentService {
           'This node is already assigned to the draft.',
         );
 
-      const aliases = new Set(agent.nodeAliases?.map((alias) => alias.id));
-      let index = agent.managedNodes.length;
-      while (aliases.has(`node_${index}`)) index++;
       const alias = {
-        id: `node_${index}`,
+        id: nextNodeAliasId(agent.nodeAliases ?? [], agent.managedNodes.length),
         name,
         nodeId,
         matched: plan.newNodes.length === 0,
       };
+      if (!alias.matched && freeFlowSpeed !== undefined)
+        plan.newNodes[0].freeFlowSpeed = freeFlowSpeed;
       await this.graph.saveNodeCoverage(
         { ...plan, extendedNodes: new Map() },
         session,
@@ -302,7 +347,10 @@ export class AgentService {
             ]),
           }),
         },
-        plan.extendedNodes.get(nodeId),
+        {
+          cells: plan.extendedNodes.get(nodeId),
+          freeFlowSpeed: alias.matched ? freeFlowSpeed : undefined,
+        },
         session,
       );
       await this.auditDraft(actor, 'AGENT_DRAFT_NODE_ADDED', agentId, session);
@@ -396,6 +444,11 @@ export class AgentService {
       );
       const apiKey = generateApiKey(agentId);
       await this.graph.applyDraftCoverage(agent.draftCoverage, session);
+      for (const [nodeId, freeFlowSpeed] of Object.entries(
+        agent.draftFreeFlowSpeeds ?? {},
+      )) {
+        await this.graph.updateRoadMetadata(nodeId, { freeFlowSpeed }, session);
+      }
       await this.agents.activateDraft(agentId, hashApiKey(apiKey), session);
       await this.auditDraft(actor, 'AGENT_PROVISIONED', agentId, session);
       return {
@@ -550,8 +603,10 @@ export class AgentService {
   async registerPaths(
     agentId: string,
     actor: HumanPrincipal,
-    payload: RegisterDto,
+    routes: RegisterAgentRoutesDto,
   ) {
+    const paths = routes.map(({ path }) => path);
+    const payload = { paths };
     const cells = await this.planner.prepare(payload);
     return this.graph.mutateGraph(async (session) => {
       await this.users.requireCurrentRole(
@@ -572,6 +627,26 @@ export class AgentService {
         );
       }
       const plan = await this.planner.match(payload, cells, session);
+      const newNodes = new Map(plan.newNodes.map((node) => [node._id, node]));
+      const aliases = agent.nodeAliases ?? [];
+      let namesChanged = false;
+      for (const [index, { nodeName, freeFlowSpeed }] of routes.entries()) {
+        const nodeId = plan.pathNodeIds[index];
+        if (nodeName !== undefined) {
+          setNodeName(aliases, nodeId, nodeName, agent.managedNodes.length);
+          namesChanged = true;
+        }
+        if (freeFlowSpeed !== undefined) {
+          const node = newNodes.get(nodeId);
+          if (node) node.freeFlowSpeed = freeFlowSpeed;
+          else
+            await this.graph.updateRoadMetadata(
+              nodeId,
+              { freeFlowSpeed },
+              session,
+            );
+        }
+      }
       const apiKey =
         agent.managedNodes.length === 0 ? generateApiKey(agentId) : undefined;
       const managedNodes = await this.graph.saveRegistration(
@@ -583,6 +658,8 @@ export class AgentService {
           previousNodes: agent.managedNodes,
         },
       );
+      if (namesChanged)
+        await this.agents.setNodeAliases(agentId, aliases, session);
       await this.audit.append(
         {
           actorId: actor.userId,

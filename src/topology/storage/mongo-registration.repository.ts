@@ -186,6 +186,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
               status: { $in: activeAgentStatuses },
             }),
           })
+          .select(includeCoverage ? '' : '+draftFreeFlowSpeeds')
           .session(session)
           .lean()
           .populate<{ managedNodes: NodeEntity[] }>({
@@ -203,6 +204,9 @@ export class MongoRegistrationRepository implements OnModuleInit {
           nodes: agent.managedNodes,
           ...(agent.connections?.length && { connections: agent.connections }),
           ...(agent.nodeAliases?.length && { nodeAliases: agent.nodeAliases }),
+          ...(agent.draftFreeFlowSpeeds && {
+            draftFreeFlowSpeeds: agent.draftFreeFlowSpeeds,
+          }),
         };
       },
       { readPreference: 'primary', readConcern: { level: 'snapshot' } },
@@ -225,6 +229,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
         nodeAliases: 1,
         connections: 1,
         draftCoverage: 1,
+        draftFreeFlowSpeeds: 1,
       })
       .session(session)
       .lean()
@@ -246,14 +251,26 @@ export class MongoRegistrationRepository implements OnModuleInit {
       .exec();
   }
 
-  updateRoadMetadata(
+  async updateRoadMetadata(
     nodeId: string,
     metadata: Partial<
       Pick<NodeEntity, 'freeFlowSpeed' | 'speedLimit' | 'roadClass' | 'lengthM'>
     >,
     session: ClientSession,
+    segment?: {
+      agentId: string;
+      coordinates: NonNullable<NodeEntity['coordinates']>;
+      h3Cells: string[];
+    },
   ) {
-    return this.nodes
+    if (!segment && !Object.keys(metadata).length)
+      return this.nodes.findById(nodeId).session(session).lean().exec();
+    const shared =
+      segment &&
+      (await this.agents
+        .exists({ _id: { $ne: segment.agentId }, managedNodes: nodeId })
+        .session(session));
+    const node = await this.nodes
       .findOneAndUpdate(
         { _id: nodeId },
         [
@@ -265,6 +282,24 @@ export class MongoRegistrationRepository implements OnModuleInit {
                   { $literal: value },
                 ]),
               ),
+              ...(segment && {
+                coordinates: { $literal: segment.coordinates },
+                h3Cells: shared
+                  ? {
+                      $concatArrays: [
+                        { $literal: segment.h3Cells },
+                        {
+                          $filter: {
+                            input: '$h3Cells',
+                            cond: {
+                              $not: [{ $in: ['$$this', segment.h3Cells] }],
+                            },
+                          },
+                        },
+                      ],
+                    }
+                  : { $literal: segment.h3Cells },
+              }),
               ...(metadata.freeFlowSpeed !== undefined && {
                 freeFlowNeedsReview: false,
                 freeFlowVersion: {
@@ -287,6 +322,19 @@ export class MongoRegistrationRepository implements OnModuleInit {
       )
       .lean()
       .exec();
+    if (node && segment) {
+      await this.agents.updateOne(
+        {
+          _id: segment.agentId,
+          nodeAliases: {
+            $elemMatch: { nodeId, coordinates: { $exists: true } },
+          },
+        },
+        { $set: { 'nodeAliases.$.coordinates': segment.coordinates } },
+        { session },
+      );
+    }
+    return node;
   }
 
   async setManagedNodes(
@@ -301,6 +349,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
         [`lastSubmissions.${id}`, 1] as const,
         [`nodeMonitoringSince.${id}`, 1] as const,
         [`draftCoverage.${id}`, 1] as const,
+        [`draftFreeFlowSpeeds.${id}`, 1] as const,
       ]),
     );
     if (!nodeIds.length) unset.apiKeyHash = 1;

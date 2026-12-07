@@ -97,6 +97,9 @@ export class AgentEntity {
   @Prop({ type: MongooseSchema.Types.Mixed, select: false })
   draftCoverage?: Record<string, string[]>;
 
+  @Prop({ type: MongooseSchema.Types.Mixed, select: false })
+  draftFreeFlowSpeeds?: Record<string, number>;
+
   @Prop({ type: Number, select: false })
   submissionVersion?: number;
 

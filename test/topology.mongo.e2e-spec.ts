@@ -621,6 +621,22 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect((await patch(50).expect(200)).body.freeFlowVersion).toBe(
       firstVersion + 1,
     );
+    const saved = await nodes.findById(nodeId).lean().orFail();
+    const editedPath = [...firstPath, [10.7712, 106.6572]];
+    const edit = () =>
+      http().patch(`${route}/${nodeId}`).auth(collaborator, { type: 'bearer' });
+    await edit().send({ path: editedPath, freeFlowSpeed: 0 }).expect(400);
+    await edit()
+      .send({ path: editedPath, freeFlowSpeed: 54.5 })
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({
+          coordinates: editedPath,
+          freeFlowSpeed: 54.5,
+          freeFlowVersion: firstVersion + 2,
+        });
+        expect(body.h3Cells).toEqual(expect.arrayContaining(saved.h3Cells));
+      });
 
     const nodesFromMachine = (
       await http()
@@ -631,8 +647,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(nodesFromMachine).toContainEqual(
       expect.objectContaining({
         nodeId,
-        freeFlowSpeed: 50,
-        freeFlowVersion: firstVersion + 1,
+        freeFlowSpeed: 54.5,
+        freeFlowVersion: firstVersion + 2,
       }),
     );
     await http().get(route).set('x-api-key', another.apiKey).expect(403);
@@ -887,7 +903,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const first = await provision(collaborator, [firstPath]);
     const [source] = first.managedNodes;
     await owner(http().post(endpoint + '/nodes'))
-      .send({ name: 'Existing road', path: firstPath })
+      .send({ name: 'Existing road', path: firstPath, freeFlowSpeed: 42 })
       .expect(201, {
         name: 'Existing road',
         id: 'node_0',
@@ -895,7 +911,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         matched: true,
       });
     const { body: targetNode } = await owner(http().post(endpoint + '/nodes'))
-      .send({ name: 'New road', path: secondPath })
+      .send({ name: 'New road', path: secondPath, freeFlowSpeed: 55.5 })
       .expect(201);
     const target = targetNode.nodeId as string;
     expect(targetNode.matched).toBe(false);
@@ -920,13 +936,13 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           nodeId: source,
           matched: true,
           coordinates: firstPath,
-          freeFlowSpeed: null,
+          freeFlowSpeed: 42,
           freeFlowVersion: 1,
         },
         {
           ...targetNode,
           coordinates: secondPath,
-          freeFlowSpeed: null,
+          freeFlowSpeed: 55.5,
           freeFlowVersion: 1,
         },
       ],
@@ -935,7 +951,14 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         { source: target, target: source },
       ],
     });
+    expect(await nodes.findById(source).lean()).not.toHaveProperty(
+      'freeFlowSpeed',
+    );
     const { body: activated } = await activate().expect(200);
+    expect(await nodes.findById(source).lean()).toMatchObject({
+      freeFlowSpeed: 42,
+      freeFlowVersion: 2,
+    });
     expect(activated).toMatchObject({
       agentId,
       status: 'WAITING_FOR_DATA',
@@ -1065,6 +1088,33 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(
       (await topology(existing.agentId).expect(200)).body.nodeAliases,
     ).toBeUndefined();
+    const forecast = () =>
+      http().get('/map/forecast').query({ nodeIds: source });
+    await forecast()
+      .expect(200)
+      .expect(({ body: result }) => {
+        expect(result.data).toMatchObject([{ nodeName: 'North alternate' }]);
+      });
+    const rename = (id: string) =>
+      http().patch(`/agents/${id}/nodes/${source}`).auth(collaborator, bearer);
+    await rename(agentId).send({ nodeName: '   ' }).expect(400);
+    await rename(agentId)
+      .send({ nodeName: ' North entrance ' })
+      .expect(200)
+      .expect(({ body: result }) =>
+        expect(result.nodeName).toBe('North entrance'),
+      );
+    await rename(existing.agentId)
+      .send({ nodeName: 'Original road' })
+      .expect(200);
+    expect(
+      (await topology(agentId).expect(200)).body.nodeAliases,
+    ).toContainEqual({ id: 'node_3', name: 'North entrance', nodeId: source });
+    await forecast()
+      .expect(200)
+      .expect(({ body: result }) => {
+        expect(result.data).toMatchObject([{ nodeName: 'Original road' }]);
+      });
     await http()
       .delete(`/topology/agents/${agentId}/nodes/${source}`)
       .auth(collaborator, bearer)
@@ -1076,32 +1126,64 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(after.connections).toBeUndefined();
   });
 
+  it('registers uploaded paths and their names in one batch', async () => {
+    const first = await provision(collaborator, [firstPath]);
+    const thirdPath = [
+      [10.779, 106.661],
+      [10.7791, 106.6611],
+    ];
+    const { body } = await http()
+      .post(`/agents/${first.agentId}/routes`)
+      .auth(collaborator, { type: 'bearer' })
+      .send({
+        nodes: [
+          { nodeName: ' South ', path: secondPath },
+          { nodeName: 'West', path: thirdPath, freeFlowSpeed: 45.5 },
+        ],
+      })
+      .expect(200);
+    const [original, south, west] = (body as Registration).managedNodes;
+    const { body: saved } = await http()
+      .get(`/agents/${first.agentId}/nodes`)
+      .set('x-api-key', first.apiKey)
+      .expect(200);
+    expect(saved.nodes).toMatchObject([
+      { nodeId: original, name: original },
+      { nodeId: south, name: 'South', coordinates: secondPath },
+      {
+        nodeId: west,
+        name: 'West',
+        coordinates: thirdPath,
+        freeFlowSpeed: 45.5,
+      },
+    ]);
+  });
+
   it('allows signed-in users and admins to look up a road with valid coordinates', async () => {
     const bearer = { type: 'bearer' } as const;
     const lookup = (lat: number | string, lng: number) =>
       http().get('/topology/snap-to-road').query({ lat, lng });
-    const snap = vi
-      .spyOn(app.get(TomtomService), 'snapToNearestRoad')
-      .mockResolvedValue([
+    const segment = {
+      path: [
         [10.1, 106.1],
         [10.2, 106.2],
-      ]);
+      ] as [number, number][],
+      freeFlowSpeed: 60,
+    };
+    const snap = vi
+      .spyOn(app.get(TomtomService), 'snapToNearestRoad')
+      .mockResolvedValue(segment);
     await lookup(10.1, 106.1).expect(401);
     await lookup(91, 106.1).auth(collaborator, bearer).expect(400);
     await lookup('', 106.1).auth(admin, bearer).expect(400);
     expect(snap).not.toHaveBeenCalled();
     await lookup(10.1, 106.1)
       .auth(collaborator, bearer)
-      .expect(200, [
-        [10.1, 106.1],
-        [10.2, 106.2],
-      ]);
+      .expect(200, segment.path);
     await lookup(10.1, 106.1)
+      .query({ details: 'true' })
       .auth(admin, bearer)
-      .expect(200, [
-        [10.1, 106.1],
-        [10.2, 106.2],
-      ]);
+      .expect(200, segment);
     expect(snap).toHaveBeenCalledTimes(2);
     expect(snap).toHaveBeenCalledWith(10.1, 106.1);
   });
@@ -2456,11 +2538,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await http()
       .post(`/agents/${first.agentId}/routes`)
       .auth(collaborator, { type: 'bearer' })
-      .send({ path: ownerExtension })
+      .send({ path: ownerExtension, freeFlowSpeed: 48 })
       .expect(200, { agentId: first.agentId, managedNodes: [nodeId] });
     expect((await readNode()).h3Cells).toHaveLength(
       original.h3Cells.length + 1,
     );
+    expect(await readNode()).toMatchObject({ freeFlowSpeed: 48 });
 
     const other = await provision(collaborator, [provisionExtension]);
     expect(other.managedNodes).toEqual([nodeId]);

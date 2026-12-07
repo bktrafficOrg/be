@@ -11,6 +11,7 @@ import { applicationConfig } from '../config/application.config.js';
 
 const flowSegmentSchema = z.object({
   flowSegmentData: z.object({
+    freeFlowSpeed: z.number().positive().optional().catch(undefined),
     coordinates: z.object({
       coordinate: z
         .array(
@@ -45,7 +46,7 @@ export class TomtomService {
   async snapToNearestRoad(
     lat: number,
     lng: number,
-  ): Promise<Array<[number, number]>> {
+  ): Promise<{ path: [number, number][]; freeFlowSpeed?: number }> {
     const tomtom = this.config.tomtom;
     if (!tomtom) {
       throw new ServiceUnavailableException('TomTom is not configured.');
@@ -53,6 +54,7 @@ export class TomtomService {
     const url = new URL(tomtom.flowSegmentUrl);
     url.searchParams.set('point', `${lat},${lng}`);
     url.searchParams.set('key', tomtom.apiKey);
+    url.searchParams.set('unit', 'kmph');
 
     const body = await this.getJson(
       url,
@@ -65,9 +67,14 @@ export class TomtomService {
         'TomTom returned invalid road coordinates.',
       );
     }
-    return result.data.flowSegmentData.coordinates.coordinate.map(
-      ({ latitude, longitude }) => [latitude, longitude],
-    );
+    const { coordinates, freeFlowSpeed } = result.data.flowSegmentData;
+    return {
+      path: coordinates.coordinate.map(({ latitude, longitude }) => [
+        latitude,
+        longitude,
+      ]),
+      ...(freeFlowSpeed !== undefined && { freeFlowSpeed }),
+    };
   }
 
   async searchPlace(query: string) {

@@ -3,6 +3,11 @@ import type { ConfigType } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { applicationConfig } from '../config/application.config.js';
+import {
+  AgentEntity,
+  AgentStatus,
+  activeAgentStatuses,
+} from '../control-plane/agents/entities/agent.entity.js';
 import { NodeSubmissionEntity } from '../control-plane/submissions/entities/node-submission.entity.js';
 import { ForecastService } from '../forecast/forecast.service.js';
 import { classifyLevel } from '../forecast/traffic-level.js';
@@ -15,7 +20,7 @@ type Vote = Pick<
 type RoadForecast = Pick<
   NodeEntity,
   '_id' | 'coordinates' | 'freeFlowSpeed'
-> & { votes: Vote[] };
+> & { votes: Vote[]; names: { nodeName: string }[] };
 
 function recencyWeight(now: number, generatedAt: Date) {
   const ageMinutes = Math.max(0, now - generatedAt.getTime()) / 60_000;
@@ -52,6 +57,8 @@ export class MapService {
     private readonly nodes: Model<NodeEntity>,
     @Inject(applicationConfig.KEY)
     private readonly config: ConfigType<typeof applicationConfig>,
+    @InjectModel(AgentEntity.name)
+    private readonly agents: Model<AgentEntity>,
   ) {}
 
   async getTrafficForecast(targetTimeMs: number, nodeIds?: string[]) {
@@ -102,12 +109,45 @@ export class MapService {
             as: 'votes',
           },
         },
-        { $project: { coordinates: 1, freeFlowSpeed: 1, votes: 1 } },
+        {
+          $lookup: {
+            from: this.agents.collection.name,
+            localField: '_id',
+            foreignField: 'managedNodes',
+            let: { nodeId: '$_id' },
+            pipeline: [
+              {
+                $match: {
+                  status: { $in: [...activeAgentStatuses, AgentStatus.PAUSED] },
+                },
+              },
+              {
+                $set: {
+                  alias: {
+                    $last: {
+                      $filter: {
+                        input: { $ifNull: ['$nodeAliases', []] },
+                        cond: { $eq: ['$$this.nodeId', '$$nodeId'] },
+                      },
+                    },
+                  },
+                },
+              },
+              { $match: { 'alias.name': { $type: 'string', $ne: '' } } },
+              { $sort: { createdAt: 1, _id: 1 } },
+              { $limit: 1 },
+              { $project: { _id: 0, nodeName: '$alias.name' } },
+            ],
+            as: 'names',
+          },
+        },
+        { $project: { coordinates: 1, freeFlowSpeed: 1, votes: 1, names: 1 } },
       ])
       .exec();
 
     const data = roads.map(
-      ({ _id: nodeId, coordinates, freeFlowSpeed, votes }) => {
+      ({ _id: nodeId, coordinates, freeFlowSpeed, votes, names }) => {
+        const nodeName = names[0]?.nodeName;
         const fresh = votes.filter(
           ({ generatedAt }) =>
             now - generatedAt.getTime() <= staleMinutes * 60_000,
@@ -122,6 +162,7 @@ export class MapService {
           : null;
         return {
           nodeId,
+          ...(nodeName && { nodeName }),
           polyline: coordinates ?? null,
           speedRatio,
           speedKmh:

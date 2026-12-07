@@ -7,7 +7,7 @@ const pointSchema = z.union([
   z.tuple([latitude, longitude]).transform(([lat, lng]) => ({ lat, lng })),
 ]);
 
-const pathSchema = z
+export const pathSchema = z
   .array(pointSchema)
   .min(2)
   .refine(
@@ -26,6 +26,28 @@ export const registerSchema = z
   }));
 
 export type RegisterDto = z.output<typeof registerSchema>;
+
+const freeFlowSpeed = z.number().positive().optional();
+export const nodeNameSchema = z.string().trim().min(1).max(100);
+const namedRoute = singlePath.extend({
+  nodeName: nodeNameSchema,
+  freeFlowSpeed,
+});
+const singleAgentRoute = namedRoute.partial({ nodeName: true });
+
+export const registerAgentRoutesSchema = z
+  .union([
+    singleAgentRoute,
+    multiplePaths,
+    z.strictObject({ nodes: z.array(namedRoute).min(1) }),
+  ])
+  .transform((payload): z.output<typeof singleAgentRoute>[] => {
+    if ('nodes' in payload) return payload.nodes;
+    if ('paths' in payload) return payload.paths.map((path) => ({ path }));
+    return [payload];
+  });
+
+export type RegisterAgentRoutesDto = z.output<typeof registerAgentRoutesSchema>;
 
 const agentFields = {
   name: z.string().trim().min(1).max(100).optional(),
@@ -46,7 +68,7 @@ const namedNode = z.strictObject({
     .string()
     .max(32)
     .regex(/^node_\d+$/),
-  name: z.string().trim().min(1).max(100),
+  name: nodeNameSchema,
   path: pathSchema,
 });
 
@@ -54,7 +76,9 @@ export const draftAgentSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   description: agentFields.description,
 });
-export const draftNodeSchema = namedNode.pick({ name: true, path: true });
+export const draftNodeSchema = namedNode
+  .pick({ name: true, path: true })
+  .extend({ freeFlowSpeed });
 export type DraftAgentDto = z.output<typeof draftAgentSchema>;
 export type DraftNodeDto = z.output<typeof draftNodeSchema>;
 

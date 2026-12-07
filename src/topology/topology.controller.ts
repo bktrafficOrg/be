@@ -49,15 +49,18 @@ export class TopologyController {
   @UseGuards(HumanAuthGuard)
   @Roles(UserRole.USER, UserRole.ADMIN)
   @UsePipes(StandardSchemaValidationPipe)
-  snapToRoad(
+  async snapToRoad(
     @Query('lat', { schema: coordinateQuery.pipe(z.number().min(-90).max(90)) })
     lat: number,
     @Query('lng', {
       schema: coordinateQuery.pipe(z.number().min(-180).max(180)),
     })
     lng: number,
+    @Query('details', { schema: z.literal('true').optional() })
+    details: 'true' | undefined,
   ) {
-    return this.tomtomService.snapToNearestRoad(lat, lng);
+    const segment = await this.tomtomService.snapToNearestRoad(lat, lng);
+    return details ? segment : segment.path;
   }
 
   @Post('register')

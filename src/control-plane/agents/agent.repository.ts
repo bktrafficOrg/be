@@ -266,17 +266,34 @@ export class AgentRepository {
   async addDraftNode(
     agentId: string,
     alias: AgentNodeAlias,
-    cells: Set<string> | undefined,
+    pending: { cells?: Set<string>; freeFlowSpeed?: number },
     session: ClientSession,
   ) {
     await this.agents.updateOne(
       { _id: agentId, status: AgentStatus.DRAFT },
       {
         $push: { managedNodes: alias.nodeId, nodeAliases: alias },
-        ...(cells?.size && {
-          $set: { [`draftCoverage.${alias.nodeId}`]: [...cells] },
-        }),
+        $set: {
+          ...(pending.cells?.size && {
+            [`draftCoverage.${alias.nodeId}`]: [...pending.cells],
+          }),
+          ...(pending.freeFlowSpeed !== undefined && {
+            [`draftFreeFlowSpeeds.${alias.nodeId}`]: pending.freeFlowSpeed,
+          }),
+        },
       },
+      { session },
+    );
+  }
+
+  async setNodeAliases(
+    agentId: string,
+    nodeAliases: AgentNodeAlias[],
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId },
+      { $set: { nodeAliases } },
       { session },
     );
   }
@@ -306,7 +323,7 @@ export class AgentRepository {
           apiKeyHash,
           monitoringSince: new Date(),
         },
-        $unset: { draftCoverage: 1 },
+        $unset: { draftCoverage: 1, draftFreeFlowSpeeds: 1 },
       },
       { session },
     );

@@ -23,12 +23,14 @@ import {
 import {
   draftAgentSchema,
   draftNodeSchema,
+  nodeNameSchema,
+  pathSchema,
   provisionAgentSchema,
-  registerSchema,
+  registerAgentRoutesSchema,
   type DraftAgentDto,
   type DraftNodeDto,
   type ProvisionAgentDto,
-  type RegisterDto,
+  type RegisterAgentRoutesDto,
 } from '../../topology/dto/register.dto.js';
 import { z } from 'zod';
 import { validateDto } from '../../common/validate-dto.pipe.js';
@@ -65,6 +67,8 @@ const roadMetadataSchema = z
     speedLimit: z.number().positive().optional(),
     roadClass: z.string().trim().min(1).max(100).optional(),
     lengthM: z.number().positive().optional(),
+    path: pathSchema.optional(),
+    nodeName: nodeNameSchema.optional(),
   })
   .refine(
     (metadata) => Object.keys(metadata).length > 0,
@@ -217,7 +221,8 @@ export class AgentsController {
   @Header('Cache-Control', 'no-store')
   registerPaths(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
-    @Body({ schema: registerSchema }) payload: RegisterDto,
+    @Body({ schema: registerAgentRoutesSchema })
+    payload: RegisterAgentRoutesDto,
     @Req() request: HumanRequest,
   ) {
     return this.agents.registerPaths(agentId, request.user, payload);

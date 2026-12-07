@@ -11,10 +11,11 @@ describe('TomtomService', () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
-  it('sends the point and returns the upstream geometry in latitude-longitude order', async () => {
+  it('requests km/h and returns the geometry and free-flow speed', async () => {
     const upstream = vi.fn().mockResolvedValue(
       Response.json({
         flowSegmentData: {
+          freeFlowSpeed: 52,
           coordinates: {
             coordinate: [
               { latitude: 10.1, longitude: 106.1 },
@@ -25,15 +26,48 @@ describe('TomtomService', () => {
       }),
     );
     vi.stubGlobal('fetch', upstream);
-    await expect(service.snapToNearestRoad(10.1, 106.1)).resolves.toEqual([
-      [10.1, 106.1],
-      [10.2, 106.2],
-    ]);
+    await expect(service.snapToNearestRoad(10.1, 106.1)).resolves.toEqual({
+      path: [
+        [10.1, 106.1],
+        [10.2, 106.2],
+      ],
+      freeFlowSpeed: 52,
+    });
     expect(upstream).toHaveBeenCalledExactlyOnceWith(
-      new URL('https://example.test/flow/json?point=10.1%2C106.1&key=test-key'),
+      new URL(
+        'https://example.test/flow/json?point=10.1%2C106.1&key=test-key&unit=kmph',
+      ),
       { redirect: 'error', signal: expect.any(AbortSignal) },
     );
   });
+
+  it.each([undefined, 0, -5, '52'])(
+    'keeps valid geometry when the free-flow speed is %s',
+    async (freeFlowSpeed) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          Response.json({
+            flowSegmentData: {
+              freeFlowSpeed,
+              coordinates: {
+                coordinate: [
+                  { latitude: 10.1, longitude: 106.1 },
+                  { latitude: 10.2, longitude: 106.2 },
+                ],
+              },
+            },
+          }),
+        ),
+      );
+      await expect(service.snapToNearestRoad(10.1, 106.1)).resolves.toEqual({
+        path: [
+          [10.1, 106.1],
+          [10.2, 106.2],
+        ],
+      });
+    },
+  );
 
   it('fails without sending an upstream request if the key is missing', async () => {
     const upstream = vi.fn();
