@@ -2,6 +2,10 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type HydratedDocument } from 'mongoose';
 import { UserEntity } from '../../identity/entities/user.entity.js';
 import { NodeEntity } from '../../../topology/entities/node.entity.js';
+import type { StoredAgentTopology } from '../agent-topology.js';
+
+export const flModes = ['PUBLIC', 'PRIVATE'] as const;
+export type FlMode = (typeof flModes)[number];
 
 export enum AgentStatus {
   DRAFT = 'DRAFT',
@@ -71,6 +75,9 @@ export class AgentEntity {
   @Prop({ type: Boolean, default: false, select: false })
   flTrainingAllowed?: boolean;
 
+  @Prop({ type: String, enum: flModes, default: 'PUBLIC' })
+  flMode?: FlMode;
+
   @Prop({
     type: String,
     enum: AgentStatus,
@@ -94,6 +101,9 @@ export class AgentEntity {
   @Prop({ type: [agentNodeAliasSchema], default: undefined })
   nodeAliases?: AgentNodeAlias[];
 
+  @Prop({ type: MongooseSchema.Types.Mixed })
+  topology?: StoredAgentTopology;
+
   @Prop({ type: MongooseSchema.Types.Mixed, select: false })
   draftCoverage?: Record<string, string[]>;
 
@@ -105,6 +115,12 @@ export class AgentEntity {
 
   @Prop({ type: Date })
   monitoringSince?: Date;
+
+  @Prop({ type: Date })
+  controlPlaneConnectedAt?: Date;
+
+  @Prop({ type: Date })
+  lastSeenAt?: Date;
 
   @Prop({ type: MongooseSchema.Types.Mixed })
   lastSubmissions?: Record<string, Date>;

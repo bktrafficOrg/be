@@ -1,9 +1,16 @@
 import type { INestApplication } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
 import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Test } from '@nestjs/testing';
 import { ThrottlerStorageService } from '@nestjs/throttler';
 import { hash } from 'argon2';
+import {
+  type Credentials,
+  type GetTokenOptions,
+  LoginTicket,
+  OAuth2Client,
+} from 'google-auth-library';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { Mongoose, type Connection, type Model } from 'mongoose';
 import request from 'supertest';
@@ -333,6 +340,38 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(disabled.body).toHaveProperty('quality_gate', { mode: 'DISABLED' });
   });
 
+  it('allows only admins to delete offline FL servers and revokes the server credential', async () => {
+    const { serverId, apiKey } = await registerFlServer('Retired server');
+    const url = `/admin/fl-servers/${serverId}`;
+    const remove = () => http().delete(url).auth(admin, { type: 'bearer' });
+    await http().delete(url).auth(collaborator, { type: 'bearer' }).expect(403);
+    await http()
+      .post(`/internal/fl/servers/${serverId}/heartbeat`)
+      .auth(apiKey, { type: 'bearer' })
+      .send({
+        appliedConfigVersion: 1,
+        roundId: '1',
+        roundStatus: 'COLLECTING',
+        validClientsCount: 1,
+        modelVersion: 'fl-r0000',
+      })
+      .expect(204);
+    await remove().expect(409);
+    await connection
+      .model<FlServerEntity>(FlServerEntity.name)
+      .updateOne({ _id: serverId }, { lastHeartbeat: new Date(0) });
+    await remove().expect(204);
+    await remove().expect(404);
+    await http()
+      .get('/admin/fl-servers')
+      .auth(admin, { type: 'bearer' })
+      .expect(200, []);
+    await http()
+      .get(`/internal/fl/servers/${serverId}/config`)
+      .auth(apiKey, { type: 'bearer' })
+      .expect(401);
+  });
+
   it('tracks FL round history and heartbeat independently of Edge Agent training access', async () => {
     const { serverId, apiKey } = await registerFlServer('HCMC');
     const internal = `/internal/fl/servers/${serverId}`;
@@ -411,8 +450,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     );
 
     const agent = await provision();
-    const verify = () =>
-      http().post(`${internal}/agents/verify`).auth(apiKey, { type: 'bearer' });
+    const verify = (key = apiKey) =>
+      http().post(`${internal}/agents/verify`).auth(key, { type: 'bearer' });
     const access = (token: string) =>
       http()
         .put(`/admin/fl-agents/${agent.agentId}/access`)
@@ -421,18 +460,178 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await verify().send({ apiKey: agent.apiKey }).expect(403);
     await access(collaborator).send({ enabled: true }).expect(403);
     await access(admin).send({ enabled: true }).expect(204);
+    await verify().send({ apiKey: agent.apiKey }).expect(403);
+    await http()
+      .patch(`/admin/fl-servers/${serverId}/config`)
+      .auth(admin, { type: 'bearer' })
+      .set('If-Match', `"fl-${serverId}-v1"`)
+      .send({ training_enabled: true })
+      .expect(200);
     await verify()
       .send({ apiKey: agent.apiKey })
       .expect(200, { agentId: agent.agentId, status: 'VALID' });
-    await access(admin).send({ enabled: false }).expect(204);
-    await verify().send({ apiKey: agent.apiKey }).expect(403);
-    await access(admin).send({ enabled: true }).expect(204);
+    const rotation = `/admin/fl-servers/${serverId}/rotate-key`;
+    await http()
+      .post(rotation)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(403);
+    const { body: rotated } = await http()
+      .post(rotation)
+      .auth(admin, { type: 'bearer' })
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
+    expect(rotated.apiKey).not.toBe(apiKey);
+    const newKey = rotated.apiKey as string;
+    const stored = await flServers
+      .findById(serverId)
+      .select('apiKeyHash')
+      .lean()
+      .orFail();
+    expect(stored.apiKeyHash).toBe(
+      `sha256:${createHash('sha256').update(newKey).digest('hex')}`,
+    );
+    await verify().send({ apiKey: agent.apiKey }).expect(401);
+    await verify(newKey).send({ apiKey: agent.apiKey }).expect(200);
+    const grants = `/admin/fl-servers/${serverId}/grants`;
+    await http()
+      .patch(`/admin/fl-servers/${serverId}/config`)
+      .auth(admin, { type: 'bearer' })
+      .set('If-Match', `"fl-${serverId}-v2"`)
+      .send({ admissionMode: 'MANUAL' })
+      .expect(200);
+    const verifyAgent = () => verify(newKey).send({ apiKey: agent.apiKey });
+    await verifyAgent().expect(403, {
+      code: 'FL_GRANT_PENDING',
+      message: 'Agent is awaiting manual admission by FL Server',
+    });
+    await http()
+      .get(`/agents/${agent.agentId}/nodes`)
+      .set('x-api-key', agent.apiKey)
+      .expect(200);
+    await http()
+      .get(`/agents/${agent.agentId}`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({
+          setupCompleted: true,
+          controlPlaneConnectedAt: expect.any(String),
+          health: { lastSubmissionAt: null },
+        });
+      });
+    await http()
+      .post(grants)
+      .auth(collaborator, { type: 'bearer' })
+      .send({ agentId: agent.agentId })
+      .expect(403);
+    await http()
+      .post(grants)
+      .auth(admin, { type: 'bearer' })
+      .send({ agentId: agent.agentId })
+      .expect(204);
+    await http()
+      .get(grants)
+      .auth(admin, { type: 'bearer' })
+      .expect(200, { agentIds: [agent.agentId] });
+    await verifyAgent().expect(200);
+    const setMode = (flMode: string) =>
+      http()
+        .patch(`/agents/${agent.agentId}/config`)
+        .auth(collaborator, { type: 'bearer' })
+        .send({ flMode })
+        .expect(200);
+    await setMode('PRIVATE');
+    await http()
+      .get(`/agents/${agent.agentId}/nodes`)
+      .set('x-api-key', agent.apiKey)
+      .expect(200)
+      .expect(({ body }) => expect(body.flMode).toBe('PRIVATE'));
+    await verifyAgent().expect(403, {
+      code: 'AGENT_PRIVATE_MODE',
+      message: 'Agent is configured in PRIVATE local-only mode',
+    });
+    await setMode('PUBLIC');
+    await verifyAgent().expect(200);
+    await http()
+      .delete(`${grants}/${agent.agentId}`)
+      .auth(admin, { type: 'bearer' })
+      .expect(204);
+    await verifyAgent().expect(403);
     await http()
       .put(`/users/${ownerId}/status`)
       .auth(admin, { type: 'bearer' })
       .send({ status: 'SUSPENDED' })
       .expect(200);
-    await verify().send({ apiKey: agent.apiKey }).expect(401);
+    await verify(newKey).send({ apiKey: agent.apiKey }).expect(401);
+  });
+
+  it('refreshes and expires the signal for a private agent polling its topology', async () => {
+    const { agentId, apiKey } = (
+      await http()
+        .post('/agents')
+        .auth(collaborator, { type: 'bearer' })
+        .send({ path: firstPath, flMode: 'PRIVATE' })
+        .expect(201)
+    ).body as Provisioned;
+    const endpoint = `/agents/${agentId}`;
+    const owner = () =>
+      http().get(endpoint).auth(collaborator, { type: 'bearer' });
+    await http()
+      .get(endpoint + '/nodes')
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200);
+    expect((await owner().expect(200)).body).toMatchObject({
+      flMode: 'PRIVATE',
+      setupCompleted: false,
+      controlPlaneConnectedAt: null,
+      signalStatus: 'WAITING',
+      lastSeenAt: null,
+    });
+
+    const readTopology = () =>
+      http().get(endpoint + '/nodes').set('x-api-key', apiKey);
+    await readTopology().expect(200);
+    const connected = (await owner().expect(200)).body as {
+      controlPlaneConnectedAt: string;
+    };
+    expect(connected).toMatchObject({
+      setupCompleted: true,
+      controlPlaneConnectedAt: expect.any(String),
+      signalStatus: 'CONNECTED',
+      lastSeenAt: expect.any(String),
+      health: { lastSubmissionAt: null },
+    });
+    const stale = new Date(
+      Date.now() - config.agentTimeoutMinutes * 60_000 - 1000,
+    );
+    await agents.updateOne(
+      { _id: agentId },
+      { $set: { lastSeenAt: stale, monitoringSince: stale } },
+    );
+    await http()
+      .get(endpoint + '/nodes')
+      .set('x-api-key', 'invalid')
+      .expect(401);
+    expect((await owner().expect(200)).body).toMatchObject({
+      signalStatus: 'DISCONNECTED',
+      lastSeenAt: stale.toISOString(),
+      setupCompleted: true,
+    });
+
+    await readTopology().expect(200);
+    const listed = await http()
+      .get('/agents')
+      .auth(admin, { type: 'bearer' })
+      .expect(200);
+    expect(listed.body.agents).toContainEqual(
+      expect.objectContaining({
+        agentId,
+        controlPlaneConnectedAt: connected.controlPlaneConnectedAt,
+        signalStatus: 'CONNECTED',
+        lastSeenAt: expect.any(String),
+        health: { status: 'DISCONNECTED', lastSubmissionAt: null },
+      }),
+    );
   });
 
   it('generates Swagger schemas and conditional responses for the FL API', () => {
@@ -927,8 +1126,20 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           ],
         });
     }
+    const indexedTopology = {
+      nodes: {
+        0: { id: source, name: 'Existing road' },
+        1: { id: target, name: 'New road' },
+      },
+      edge_index: [
+        [0, 1],
+        [1, 0],
+      ],
+    };
     await owner(http().get(endpoint + '/nodes')).expect(200, {
       agentId,
+      topology: indexedTopology,
+      flMode: 'PUBLIC',
       nodes: [
         {
           id: 'node_0',
@@ -961,6 +1172,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     });
     expect(activated).toMatchObject({
       agentId,
+      topology: indexedTopology,
       status: 'WAITING_FOR_DATA',
       managedNodes: [source, target],
       connections: [
@@ -974,6 +1186,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       agentId,
       status: 'WAITING_FOR_DATA',
     });
+    await owner(http().delete(endpoint + '/connections'))
+      .send({ source, target })
+      .expect(200, { connections: [{ source: target, target: source }] });
+    await owner(http().post(endpoint + '/connections'))
+      .send(edge)
+      .expect(201);
     await http()
       .post('/nodes/submissions')
       .set('x-api-key', activated.apiKey as string)
@@ -982,6 +1200,60 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await owner(http().get(endpoint + '/status')).expect(200, {
       agentId,
       status: 'ONLINE',
+    });
+    await owner(http().delete(endpoint + '/connections'))
+      .send({ source, target })
+      .expect(409);
+  });
+
+  it('normalizes a stored UUID-only topology while keeping its node indexes', async () => {
+    const {
+      agentId,
+      managedNodes: [first, second],
+    } = await provision(collaborator, [firstPath, secondPath]);
+    await agents.updateOne(
+      { _id: agentId },
+      {
+        $set: {
+          topology: { nodes: { 0: second, 1: first }, edge_index: [[1], [0]] },
+          nodeAliases: [{ id: 'node_0', nodeId: first, name: 'North Road' }],
+        },
+      },
+    );
+    const response = await http()
+      .get(`/topology/agents/${agentId}`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200);
+    expect(response.body.topology).toEqual({
+      nodes: {
+        0: { id: second, name: '' },
+        1: { id: first, name: 'North Road' },
+      },
+      edge_index: [[1], [0]],
+    });
+    const { body: registration } = await http()
+      .post(`/agents/${agentId}/routes`)
+      .auth(collaborator, { type: 'bearer' })
+      .send({
+        path: [
+          [10.779, 106.661],
+          [10.7791, 106.6611],
+        ],
+        nodeName: 'West Road',
+      })
+      .expect(200);
+    const third = (registration as Registration).managedNodes[2];
+    const updated = await http()
+      .get(`/topology/agents/${agentId}`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200);
+    expect(updated.body.topology).toEqual({
+      nodes: {
+        0: { id: second, name: '' },
+        1: { id: first, name: 'North Road' },
+        2: { id: third, name: 'West Road' },
+      },
+      edge_index: [[1], [0]],
     });
   });
 
@@ -1517,8 +1789,13 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         {
           agentId: entry.agentId,
           ownerId,
+          flMode: 'PUBLIC',
           status: 'ONLINE',
           nodeCount: 1,
+          setupCompleted: false,
+          controlPlaneConnectedAt: null,
+          signalStatus: 'WAITING',
+          lastSeenAt: null,
           health: { status: 'WAITING', lastSubmissionAt: null },
         },
       ],
@@ -2151,19 +2428,65 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   }
 
   it('returns browser Google logins to the same-origin map without a URL token', async () => {
-    const callback = await googleCallback('google-new-code')
-      .set('Cookie', 'google_oauth_flow=test-flow; google_oauth_flow_console=1')
-      .expect(303)
-      .expect('Location', '/');
-    const refresh = await http()
-      .post('/auth/refresh')
-      .set('Cookie', refreshCookie(callback.headers))
-      .set('x-bktraffic-csrf', '1')
-      .expect(200);
-    await http()
-      .get('/users/me')
-      .auth(refresh.body.access_token as string, { type: 'bearer' })
-      .expect(200);
+    const oauthConfig = parseApplicationConfig({
+      GOOGLE_CLIENT_ID: 'test-client',
+      GOOGLE_CLIENT_SECRET: 'test-secret',
+      GOOGLE_REDIRECT_URI: 'http://localhost:3000/auth/google/callback',
+    });
+    const oauth = new GoogleOAuthService(
+      oauthConfig,
+      new JwtService({ secret: oauthConfig.auth.jwtSecret }),
+    );
+    const { url, flow } = await oauth.begin();
+    const params = new URL(url).searchParams;
+    const client: {
+      getToken(options: GetTokenOptions): Promise<{ tokens: Credentials }>;
+    } = OAuth2Client.prototype;
+    const exchange = vi.spyOn(client, 'getToken').mockResolvedValue({
+      tokens: { id_token: 'google-id-token' },
+    });
+    const verify = vi
+      .spyOn(OAuth2Client.prototype, 'verifyIdToken')
+      .mockResolvedValue(
+        new LoginTicket('header', {
+          sub: '555555555',
+          iss: 'https://accounts.google.com',
+          aud: 'test-client',
+          nonce: params.get('nonce')!,
+          email: 'new-google@example.com',
+          email_verified: true,
+          iat: 0,
+          exp: 0,
+        }),
+      );
+    const complete = vi
+      .spyOn(app.get(GoogleOAuthService), 'complete')
+      .mockImplementationOnce((...args) => oauth.complete(...args));
+    try {
+      const callback = await http()
+        .get('/auth/google/callback')
+        .query({ code: 'google-new-code', state: params.get('state')! })
+        .set('Cookie', `google_oauth_flow=${flow}; google_oauth_flow_console=1`)
+        .expect(303)
+        .expect('Location', '/');
+      expect(exchange).toHaveBeenCalledExactlyOnceWith({
+        code: 'google-new-code',
+        codeVerifier: expect.any(String),
+      });
+      const refresh = await http()
+        .post('/auth/refresh')
+        .set('Cookie', refreshCookie(callback.headers))
+        .set('x-bktraffic-csrf', '1')
+        .expect(200);
+      await http()
+        .get('/users/me')
+        .auth(refresh.body.access_token as string, { type: 'bearer' })
+        .expect(200);
+    } finally {
+      complete.mockRestore();
+      exchange.mockRestore();
+      verify.mockRestore();
+    }
   });
 
   it('registers one zero-quota user on concurrent Google callbacks', async () => {

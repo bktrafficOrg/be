@@ -139,9 +139,14 @@ export const flConfigSchema = z.strictObject({
   quality_gate: qualityGateFields.superRefine(requireLossThresholds),
 });
 
+export const admissionModes = ['ACCEPT_ALL', 'MANUAL'] as const;
+export const admissionModeSchema = z.enum(admissionModes);
+export type AdmissionMode = z.infer<typeof admissionModeSchema>;
+
 export const flConfigPatchSchema = z
   .strictObject({
     training_enabled: z.boolean().optional(),
+    admissionMode: admissionModeSchema.optional(),
     round: roundSchema.partial().optional(),
     fedprox: fedproxSchema.partial().optional(),
     quality_gate: qualityGateFields
@@ -153,8 +158,9 @@ export const flConfigPatchSchema = z
       ),
   })
   .refine(
-    ({ training_enabled, ...groups }) =>
+    ({ training_enabled, admissionMode, ...groups }) =>
       training_enabled !== undefined ||
+      admissionMode !== undefined ||
       Object.values(groups).some((group) => group && Object.keys(group).length),
     'Provide at least one configuration field.',
   );
@@ -186,4 +192,5 @@ export const defaultFlConfig: FlConfig = {
 export type FlConfigSnapshot = FlConfig & {
   configVersion: number;
   training_enabled: boolean;
+  admissionMode: AdmissionMode;
 };

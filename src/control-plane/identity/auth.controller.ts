@@ -123,11 +123,15 @@ export class AuthController {
     @Req() request: Request,
     @Res() response: Response,
   ) {
-    const cookies = parseCookie(request.headers.cookie ?? '');
     response.clearCookie(this.googleFlowCookieName, this.googleFlowCookie);
     response.clearCookie(this.googleConsoleCookieName, this.googleFlowCookie);
+    if (payload.error !== undefined || !payload.code) {
+      response.redirect(302, '/');
+      return;
+    }
+    const cookies = parseCookie(request.headers.cookie ?? '');
     const identity = await this.google.complete(
-      payload,
+      { code: payload.code, state: payload.state },
       cookies[this.googleFlowCookieName],
     );
     const tokens = this.sendTokens(

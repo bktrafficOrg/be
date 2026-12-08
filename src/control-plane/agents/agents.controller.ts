@@ -22,6 +22,7 @@ import {
 } from '@nestjs/common';
 import {
   draftAgentSchema,
+  flModeSchema,
   draftNodeSchema,
   nodeNameSchema,
   pathSchema,
@@ -143,6 +144,17 @@ export class AgentsController {
     return this.agents.cancelDraft(agentId, request.user);
   }
 
+  @Patch(':agentId/config')
+  @UsePipes(StandardSchemaValidationPipe)
+  setFlMode(
+    @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Body({ schema: z.strictObject({ flMode: flModeSchema }) })
+    body: { flMode: z.infer<typeof flModeSchema> },
+    @Req() request: HumanRequest,
+  ) {
+    return this.agents.setFlMode(agentId, body.flMode, request.user);
+  }
+
   @Patch(':agentId/nodes/:nodeId')
   @UsePipes(StandardSchemaValidationPipe)
   updateRoadMetadata(
@@ -190,7 +202,7 @@ export class AgentsController {
     @Body({ schema: edgeSchema }) body: z.output<typeof edgeSchema>,
     @Req() request: HumanRequest,
   ) {
-    return this.agents.changeDraftConnection(agentId, request.user, body);
+    return this.agents.changeSetupConnection(agentId, request.user, body);
   }
 
   @Delete(':agentId/connections')
@@ -201,7 +213,7 @@ export class AgentsController {
     @Body({ schema: edgeSchema }) body: z.output<typeof edgeSchema>,
     @Req() request: HumanRequest,
   ) {
-    return this.agents.changeDraftConnection(agentId, request.user, body, true);
+    return this.agents.changeSetupConnection(agentId, request.user, body, true);
   }
 
   @Post(':agentId/rotate-key')

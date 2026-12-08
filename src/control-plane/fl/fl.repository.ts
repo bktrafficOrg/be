@@ -63,7 +63,10 @@ export class FlRepository implements OnModuleInit {
   }
 
   async createServer(
-    server: Pick<FlServerEntity, '_id' | 'name' | 'apiKeyHash' | 'config'>,
+    server: Pick<
+      FlServerEntity,
+      '_id' | 'name' | 'apiKeyHash' | 'config' | 'admissionMode'
+    >,
     session: ClientSession,
   ) {
     const saved = await new this.servers(server).save({ session });
@@ -76,6 +79,23 @@ export class FlRepository implements OnModuleInit {
       .session(session ?? null)
       .lean()
       .exec();
+  }
+
+  async deleteServer(serverId: string, session: ClientSession) {
+    await this.servers.deleteOne({ _id: serverId }, { session });
+  }
+
+  async replaceServerKey(
+    serverId: string,
+    apiKeyHash: string,
+    session: ClientSession,
+  ) {
+    const result = await this.servers.updateOne(
+      { _id: serverId },
+      { $set: { apiKeyHash } },
+      { session },
+    );
+    return result.matchedCount === 1;
   }
 
   async exists(serverId: string) {
@@ -91,17 +111,33 @@ export class FlRepository implements OnModuleInit {
     configVersion: number,
     config: FlConfig,
     trainingEnabled: boolean,
+    admissionMode: FlServerEntity['admissionMode'],
     session: ClientSession,
   ) {
     const result = await this.servers.updateOne(
       { _id: serverId, configVersion },
       {
-        $set: { config, training_enabled: trainingEnabled },
+        $set: { config, training_enabled: trainingEnabled, admissionMode },
         $inc: { configVersion: 1 },
       },
       { session, runValidators: true },
     );
     return result.matchedCount === 1;
+  }
+
+  async setGrant(
+    serverId: string,
+    agentId: string,
+    granted: boolean,
+    session: ClientSession,
+  ) {
+    await this.servers.updateOne(
+      { _id: serverId },
+      granted
+        ? { $addToSet: { grantedAgentIds: agentId } }
+        : { $pull: { grantedAgentIds: agentId } },
+      { session },
+    );
   }
 
   async saveHeartbeat(

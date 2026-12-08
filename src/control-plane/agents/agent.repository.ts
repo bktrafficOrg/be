@@ -100,9 +100,12 @@ export class AgentRepository {
         ownerId: 1,
         name: 1,
         description: 1,
+        flMode: 1,
         status: 1,
         managedNodes: 1,
         monitoringSince: 1,
+        controlPlaneConnectedAt: 1,
+        lastSeenAt: 1,
         lastSubmissions: 1,
         nodeMonitoringSince: 1,
         createdAt: 1,
@@ -125,9 +128,12 @@ export class AgentRepository {
           name: 1,
           description: 1,
           status: 1,
+          flMode: 1,
           managedNodes: 1,
           createdAt: 1,
           monitoringSince: 1,
+          controlPlaneConnectedAt: 1,
+          lastSeenAt: 1,
           lastSubmissions: 1,
           nodeMonitoringSince: 1,
         },
@@ -158,6 +164,10 @@ export class AgentRepository {
     );
   }
 
+  exists(agentId: string, session: ClientSession) {
+    return this.agents.exists({ _id: agentId }).session(session).exec();
+  }
+
   findCredentials(agentId: string) {
     return this.agents
       .findOne({
@@ -171,6 +181,7 @@ export class AgentRepository {
         apiKeyHash: 1,
         managedNodes: 1,
         flTrainingAllowed: 1,
+        flMode: 1,
       })
       .lean()
       .exec();
@@ -234,7 +245,10 @@ export class AgentRepository {
     agent: Required<
       Pick<AgentEntity, '_id' | 'ownerId' | 'apiKeyHash' | 'managedNodes'>
     > &
-      Pick<AgentEntity, 'name' | 'description' | 'connections' | 'nodeAliases'>,
+      Pick<
+        AgentEntity,
+        'name' | 'description' | 'connections' | 'nodeAliases' | 'flMode'
+      >,
     session: ClientSession,
   ) {
     await new this.agents({
@@ -252,8 +266,23 @@ export class AgentRepository {
       .exec();
   }
 
+  async setFlMode(
+    agentId: string,
+    flMode: AgentEntity['flMode'],
+    session: ClientSession,
+  ) {
+    await this.agents.updateOne(
+      { _id: agentId },
+      { $set: { flMode } },
+      { session },
+    );
+  }
+
   async createDraft(
-    agent: Pick<AgentEntity, '_id' | 'ownerId' | 'name' | 'description'>,
+    agent: Pick<
+      AgentEntity,
+      '_id' | 'ownerId' | 'name' | 'description' | 'flMode'
+    >,
     session: ClientSession,
   ) {
     await new this.agents({
@@ -298,13 +327,13 @@ export class AgentRepository {
     );
   }
 
-  async setDraftConnections(
+  async setSetupConnections(
     agentId: string,
     connections: NonNullable<AgentEntity['connections']>,
     session: ClientSession,
   ) {
     await this.agents.updateOne(
-      { _id: agentId, status: AgentStatus.DRAFT },
+      { _id: agentId },
       { $set: { connections } },
       { session },
     );
@@ -382,9 +411,12 @@ export class AgentRepository {
       },
       {
         $inc: { submissionVersion: 1 },
-        $max: Object.fromEntries(
-          nodeIds.map((nodeId) => [`lastSubmissions.${nodeId}`, receivedAt]),
-        ),
+        $max: {
+          lastSeenAt: receivedAt,
+          ...Object.fromEntries(
+            nodeIds.map((nodeId) => [`lastSubmissions.${nodeId}`, receivedAt]),
+          ),
+        },
       },
       { session, timestamps: false },
     );

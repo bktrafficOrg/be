@@ -35,6 +35,7 @@ import {
   UserRole,
 } from '../src/control-plane/identity/entities/user.entity.js';
 import { IdentityRepository } from '../src/control-plane/identity/identity.repository.js';
+import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
 import type { NodeEntity } from '../src/topology/entities/node.entity.js';
 import {
   MongoRegistrationRepository,
@@ -148,6 +149,43 @@ describe('Topology HTTP API', () => {
     const fixture = await builder.compile();
     app = fixture.createNestApplication();
     await app.init();
+  });
+
+  it.each([
+    { error: 'access_denied' },
+    {
+      error: 'access_denied',
+      error_description: 'Consent cancelled',
+      state: 'old-state',
+    },
+    { error: 'access_denied', code: 'unused-code' },
+    { code: '' },
+    {},
+  ])('redirects incomplete Google callbacks to the map (%j)', async (query) => {
+    const complete = vi.spyOn(app.get(GoogleOAuthService), 'complete');
+    try {
+      const response = await request(app.getHttpServer())
+        .get('/auth/google/callback')
+        .query(query)
+        .expect(302)
+        .expect('Location', '/')
+        .expect('Cache-Control', 'no-store');
+
+      expect(response.headers['set-cookie']).toEqual([
+        expect.stringMatching(/^(?:__Host-)?google_oauth_flow=;/),
+        expect.stringMatching(/^(?:__Host-)?google_oauth_flow_console=;/),
+      ]);
+      expect(complete).not.toHaveBeenCalled();
+    } finally {
+      complete.mockRestore();
+    }
+  });
+
+  it('still requires OAuth state when a Google callback supplies a code', async () => {
+    await request(app.getHttpServer())
+      .get('/auth/google/callback')
+      .query({ code: 'example-code' })
+      .expect(400);
   });
 
   it('exposes only the runtime browser key through the public map config', async () => {

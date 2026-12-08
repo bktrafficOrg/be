@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { flModes } from '../../control-plane/agents/entities/agent.entity.js';
+
+export const flModeSchema = z.enum(flModes);
 
 const latitude = z.number().min(-90).max(90);
 const longitude = z.number().min(-180).max(180);
@@ -50,6 +53,7 @@ export const registerAgentRoutesSchema = z
 export type RegisterAgentRoutesDto = z.output<typeof registerAgentRoutesSchema>;
 
 const agentFields = {
+  flMode: flModeSchema.optional(),
   name: z.string().trim().min(1).max(100).optional(),
   description: z.string().trim().max(500).optional(),
   connections: z
@@ -75,6 +79,7 @@ const namedNode = z.strictObject({
 export const draftAgentSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   description: agentFields.description,
+  flMode: agentFields.flMode,
 });
 export const draftNodeSchema = namedNode
   .pick({ name: true, path: true })
@@ -88,7 +93,7 @@ export const provisionAgentSchema = z
     multiplePaths.extend(agentFields),
     z.strictObject({ ...agentFields, nodes: z.array(namedNode).min(1) }),
   ])
-  .transform(({ name, description, connections, ...payload }) => {
+  .transform(({ name, description, connections, flMode, ...payload }) => {
     const aliases =
       'nodes' in payload
         ? payload.nodes.map(({ id, name }) => ({ id, name }))
@@ -99,7 +104,7 @@ export const provisionAgentSchema = z
         : 'paths' in payload
           ? payload.paths
           : [payload.path];
-    return { name, description, connections, paths, aliases };
+    return { name, description, connections, paths, aliases, flMode };
   })
   .refine(
     ({ aliases }) =>

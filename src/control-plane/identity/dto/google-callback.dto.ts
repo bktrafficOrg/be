@@ -1,11 +1,31 @@
-import { IsString, Length } from 'class-validator';
+import {
+  IsOptional,
+  IsString,
+  Length,
+  MaxLength,
+  ValidateIf,
+} from 'class-validator';
 
 export class GoogleCallbackDto {
+  @ValidateIf((query: GoogleCallbackDto) => query.error === undefined)
+  @IsOptional()
   @IsString()
-  @Length(1, 2048)
-  code: string;
+  @MaxLength(2048)
+  code?: string;
 
+  @ValidateIf(
+    (query: GoogleCallbackDto) =>
+      query.error === undefined && Boolean(query.code),
+  )
   @IsString()
   @Length(43, 43)
-  state: string;
+  state?: string;
+
+  @IsOptional()
+  @IsString()
+  error?: string;
+
+  @IsOptional()
+  @IsString()
+  error_description?: string;
 }

@@ -1,9 +1,15 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { z } from 'zod';
-import { QualityGateMode } from './fl-config.js';
+import {
+  admissionModeSchema,
+  admissionModes,
+  type AdmissionMode,
+  QualityGateMode,
+} from './fl-config.js';
 
 export const createFlServerSchema = z.strictObject({
   name: z.string().trim().min(1).max(120),
+  admissionMode: admissionModeSchema.optional(),
 });
 
 export const flHeartbeatSchema = z.strictObject({
@@ -15,13 +21,11 @@ export const flHeartbeatSchema = z.strictObject({
 });
 
 export const verifyFlAgentSchema = z.strictObject({
-  apiKey: z
-    .string()
-    .meta({
-      writeOnly: true,
-      format: 'password',
-      description: 'Edge agent API key.',
-    }),
+  apiKey: z.string().meta({
+    writeOnly: true,
+    format: 'password',
+    description: 'Edge agent API key.',
+  }),
 });
 export const setFlAgentAccessSchema = z.strictObject({ enabled: z.boolean() });
 export const flHistoryQuerySchema = z.strictObject({
@@ -34,6 +38,8 @@ export const flHistoryQuerySchema = z.strictObject({
 export class CreateFlServerDto implements z.infer<typeof createFlServerSchema> {
   @ApiProperty({ minLength: 1, maxLength: 120, example: 'HCMC FL server' })
   name: string;
+  @ApiPropertyOptional({ enum: admissionModes })
+  admissionMode?: AdmissionMode;
 }
 
 export class FlHeartbeatDto implements z.infer<typeof flHeartbeatSchema> {
@@ -148,6 +154,8 @@ class FlQualityGatePatchDto extends PartialType(FlQualityGateDto) {}
 export class FlConfigPatchDto {
   @ApiPropertyOptional({ example: true })
   training_enabled?: boolean;
+  @ApiPropertyOptional({ enum: admissionModes })
+  admissionMode?: AdmissionMode;
 
   @ApiPropertyOptional({ type: FlRoundConfigPatchDto })
   round?: FlRoundConfigPatchDto;
@@ -169,6 +177,8 @@ export class FlConfigSnapshotDto {
 
   @ApiProperty({ example: false })
   training_enabled: boolean;
+  @ApiProperty({ enum: admissionModes })
+  admissionMode: AdmissionMode;
 
   @ApiProperty({ type: FlRoundConfigDto })
   round: FlRoundConfigDto;
@@ -204,6 +214,8 @@ export class FlServerSummaryDto {
 
   @ApiProperty({ example: true })
   training_enabled: boolean;
+  @ApiProperty({ enum: admissionModes })
+  admissionMode: AdmissionMode;
 
   @ApiProperty({ type: 'integer', minimum: 1 })
   configVersion: number;

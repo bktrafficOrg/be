@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   HttpException,
   HttpStatus,
@@ -23,12 +24,17 @@ import { UsersService } from '../identity/users.service.js';
 import {
   defaultFlConfig,
   flConfigSchema,
+  type AdmissionMode,
   type FlConfigPatch,
   type FlConfigSnapshot,
 } from './fl-config.js';
 import type { FlHeartbeatDto } from './fl.dto.js';
 import type { FlServerEntity } from './fl.entities.js';
 import { FlRepository } from './fl.repository.js';
+
+function generateServerKey() {
+  return `bktraffic_fl_${randomBytes(32).toString('base64url')}`;
+}
 
 export function flConfigEtag(serverId: string, version: number) {
   return `"fl-${serverId}-v${version}"`;
@@ -38,6 +44,7 @@ function snapshot(server: FlServerEntity): FlConfigSnapshot {
   return {
     configVersion: server.configVersion,
     training_enabled: server.training_enabled,
+    admissionMode: server.admissionMode ?? 'ACCEPT_ALL',
     ...server.config,
   };
 }
@@ -65,6 +72,7 @@ export class FlService {
           ? ('ONLINE' as const)
           : ('OFFLINE' as const),
       training_enabled: server.training_enabled,
+      admissionMode: server.admissionMode ?? 'ACCEPT_ALL',
       configVersion: server.configVersion,
       appliedConfigVersion: server.appliedConfigVersion,
       lastHeartbeat: server.lastHeartbeat,
@@ -75,9 +83,13 @@ export class FlService {
     }));
   }
 
-  async registerServer(name: string, actor: HumanPrincipal) {
+  async registerServer(
+    name: string,
+    actor: HumanPrincipal,
+    admissionMode: AdmissionMode = 'ACCEPT_ALL',
+  ) {
     const serverId = randomUUID();
-    const apiKey = `bktraffic_fl_${randomBytes(32).toString('base64url')}`;
+    const apiKey = generateServerKey();
     const apiKeyHash = hashApiKey(apiKey);
     const server = await this.repository.transact(async (session) => {
       await this.users.requireCurrentRole(
@@ -87,7 +99,13 @@ export class FlService {
         actor.authVersion,
       );
       return this.repository.createServer(
-        { _id: serverId, name, apiKeyHash, config: defaultFlConfig },
+        {
+          _id: serverId,
+          name,
+          apiKeyHash,
+          admissionMode,
+          config: defaultFlConfig,
+        },
         session,
       );
     });
@@ -98,6 +116,67 @@ export class FlService {
     const server = await this.repository.findServer(serverId);
     if (!server) throw new NotFoundException('FL server not found.');
     return { serverId, ...snapshot(server) };
+  }
+
+  async remove(serverId: string, actor: HumanPrincipal) {
+    await this.repository.transact(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      const server = await this.repository.findServer(serverId, session);
+      if (!server) throw new NotFoundException('FL server not found.');
+      const cutoff = Date.now() - this.config.flHeartbeatTimeoutSeconds * 1000;
+      if (server.lastHeartbeat && server.lastHeartbeat.getTime() >= cutoff) {
+        throw new ConflictException(
+          'Stop the FL server and wait for it to go offline before deleting it.',
+        );
+      }
+      await this.repository.deleteServer(serverId, session);
+      await this.audit.append(
+        {
+          actorId: actor.userId,
+          actorType: ActorType.HUMAN,
+          action: 'FL_SERVER_DELETED',
+          targetId: serverId,
+          metadata: { name: server.name },
+        },
+        session,
+      );
+    });
+  }
+
+  async rotateKey(serverId: string, actor: HumanPrincipal) {
+    const apiKey = generateServerKey();
+    await this.repository.transact(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      if (
+        !(await this.repository.replaceServerKey(
+          serverId,
+          hashApiKey(apiKey),
+          session,
+        ))
+      ) {
+        throw new NotFoundException('FL server not found.');
+      }
+      await this.audit.append(
+        {
+          actorId: actor.userId,
+          actorType: ActorType.HUMAN,
+          action: 'FL_SERVER_KEY_ROTATED',
+          targetId: serverId,
+        },
+        session,
+      );
+    });
+    return { serverId, apiKey };
   }
 
   async updateConfig(
@@ -145,11 +224,14 @@ export class FlService {
         );
       }
       const trainingEnabled = patch.training_enabled ?? server.training_enabled;
+      const admissionMode =
+        patch.admissionMode ?? server.admissionMode ?? 'ACCEPT_ALL';
       const updated = await this.repository.replaceConfig(
         serverId,
         server.configVersion,
         parsed.data,
         trainingEnabled,
+        admissionMode,
         session,
       );
       if (!updated)
@@ -158,6 +240,7 @@ export class FlService {
       const newValues = {
         configVersion: server.configVersion + 1,
         training_enabled: trainingEnabled,
+        admissionMode,
         ...parsed.data,
       };
       await this.repository.appendAudit(
@@ -258,14 +341,63 @@ export class FlService {
     return page;
   }
 
-  async verifyAgent(apiKey: string) {
+  async verifyAgent(serverId: string, apiKey: string) {
     const agent = await this.agentAuth.authenticate(apiKey);
-    if (!agent.flTrainingAllowed) {
-      throw new ForbiddenException(
-        'Agent is not authorized for federated learning.',
-      );
+    const server = await this.repository.findServer(serverId);
+    if (!server) throw new NotFoundException('FL server not found.');
+    if (!server.training_enabled) {
+      throw new ForbiddenException({
+        code: 'FL_SERVER_PAUSED',
+        message: 'FL Server is currently paused',
+      });
+    }
+    if (agent.flMode === 'PRIVATE') {
+      throw new ForbiddenException({
+        code: 'AGENT_PRIVATE_MODE',
+        message: 'Agent is configured in PRIVATE local-only mode',
+      });
+    }
+    if (
+      server.admissionMode === 'MANUAL' &&
+      !server.grantedAgentIds?.includes(agent.agentId)
+    ) {
+      throw new ForbiddenException({
+        code: 'FL_GRANT_PENDING',
+        message: 'Agent is awaiting manual admission by FL Server',
+      });
     }
     return { agentId: agent.agentId, status: 'VALID' as const };
+  }
+
+  async listGrants(serverId: string) {
+    const server = await this.repository.findServer(serverId);
+    if (!server) throw new NotFoundException('FL server not found.');
+    return { agentIds: server.grantedAgentIds ?? [] };
+  }
+
+  async updateGrant(
+    serverId: string,
+    agentId: string,
+    granted: boolean,
+    actor: HumanPrincipal,
+  ) {
+    await this.repository.transact(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      const server = await this.repository.findServer(serverId, session);
+      if (!server) throw new NotFoundException('FL server not found.');
+      if (server.admissionMode !== 'MANUAL')
+        throw new ConflictException(
+          'Set the server admission mode to MANUAL first.',
+        );
+      if (granted && !(await this.agents.exists(agentId, session)))
+        throw new NotFoundException('Agent not found.');
+      await this.repository.setGrant(serverId, agentId, granted, session);
+    });
   }
 
   async setAgentAccess(

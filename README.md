@@ -202,7 +202,11 @@ Admin routes use `Authorization: Bearer <human JWT>` and require the `ADMIN` rol
 | `PATCH /admin/fl-servers/:serverId/config` | Send the current strong ETag in `If-Match` and the fields to change in JSON. A successful write increments `configVersion` and returns the updated config and ETag. A missing header returns `428`. A stale, weak or wildcard validator returns `412`. |
 | `GET /admin/fl-servers/:serverId/history` | Returns `{items,nextCursor}` with up to 50 observations, most recent first. Send `nextCursor` as `before` to get older entries. |
 | `GET /admin/fl-servers/:serverId/audit-logs` | Returns `{items,nextCursor}` with `serverId`, `changedBy`, `timestamp`, `oldValues` and `newValues` for each committed configuration update. |
-| `PUT /admin/fl-agents/:agentId/access` | Send `{"enabled":true}` to grant an Edge Agent FL access or `{"enabled":false}` to revoke the grant. Returns `204`. Agents require an explicit grant, including existing agents. |
+| `PATCH /agents/:agentId/config` | The owner or an administrator sets `flMode` to `PUBLIC` or `PRIVATE`. Creation accepts the same field. The default is `PUBLIC`, and `GET /agents/:agentId/nodes` includes the effective mode. |
+| `GET /admin/fl-servers/:serverId/grants` | Returns `{agentIds}` for the server. |
+| `POST /admin/fl-servers/:serverId/grants`, `DELETE /admin/fl-servers/:serverId/grants/:agentId` | Add a grant with `{"agentId":"<uuid>"}` or revoke it in `MANUAL` mode. Both return `204`. |
+
+Set `admissionMode` when registering a server or patch it with the current config ETag. `ACCEPT_ALL` is the default and admits any authenticated `PUBLIC` agent while training is enabled. `MANUAL` requires a grant on that server. Earlier global grants from `PUT /admin/fl-agents/:agentId/access` do not determine admission under either policy.
 
 Updates merge supplied `round` and `fedprox` fields with the stored configuration. To replace the quality gate, send `quality_gate.mode` and the thresholds required by it. `ABSOLUTE` requires `max_abs_loss`, `RATIO` requires `max_loss_ratio_vs_baseline`, `BOTH` requires both thresholds, and `DISABLED` requires neither. To change a threshold while keeping the current mode, omit `mode`.
 
@@ -214,7 +218,7 @@ The internal routes use `Authorization: Bearer <FL server apiKey>` with the cred
 | --- | --- |
 | `GET /config` | Send the last response's `ETag` as `If-None-Match`. A match returns `304` without a body. A new version returns `200` with the full desired config and its ETag. |
 | `POST /heartbeat` | Send `appliedConfigVersion`, `roundStatus`, `validClientsCount` and `modelVersion`. Send an optional string `roundId` to identify a specific round. Returns `204`. The backend records the first observation and changes to round ID, round status or model version in history. Heartbeats with the same values refresh current telemetry. |
-| `POST /agents/verify` | Send `{"apiKey":"<Edge Agent API key>"}`. An authorized agent receives `200` with `{ "agentId": "<uuid>", "status": "VALID" }`. An invalid key or unavailable agent receives `401`, and a valid agent without FL access receives `403`. |
+| `POST /agents/verify` | Send `{"apiKey":"<Edge Agent API key>"}`. An authorized agent receives `200` with `{ "agentId": "<uuid>", "status": "VALID" }`. An invalid key or unavailable agent receives `401`, and a policy denial returns `403` with `code` and `message`. The codes are `FL_SERVER_PAUSED`, `AGENT_PRIVATE_MODE`, and `FL_GRANT_PENDING`. |
 
 The FL controllers and DTOs include Swagger metadata. When generating an OpenAPI document for `FlModule`, register the default human bearer scheme and a second HTTP bearer scheme named `fl-server`.
 

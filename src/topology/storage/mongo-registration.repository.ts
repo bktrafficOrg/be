@@ -11,6 +11,7 @@ import {
   activeAgentStatuses,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../entities/node.entity.js';
+import { buildAgentTopology } from '../../control-plane/agents/agent-topology.js';
 
 export interface TopologyRegistrationPlan {
   nodeIds: string[];
@@ -198,10 +199,32 @@ export class MongoRegistrationRepository implements OnModuleInit {
 
         if (!agent) return null;
 
+        if (apiKeyHash) {
+          const seenAt = new Date();
+          await this.agents.updateOne(
+            { _id: agentId },
+            {
+              $max: { lastSeenAt: seenAt },
+              ...(!agent.controlPlaneConnectedAt && {
+                $set: { controlPlaneConnectedAt: seenAt },
+              }),
+            },
+            { session, timestamps: false },
+          );
+        }
+
+        const managedNodes = agent.managedNodes.map((node) => node._id);
         return {
           agentId: agent._id,
-          managedNodes: agent.managedNodes.map((node) => node._id),
+          flMode: agent.flMode ?? 'PUBLIC',
+          managedNodes,
           nodes: agent.managedNodes,
+          topology: buildAgentTopology(
+            managedNodes,
+            agent.nodeAliases,
+            agent.connections,
+            agent.topology,
+          ),
           ...(agent.connections?.length && { connections: agent.connections }),
           ...(agent.nodeAliases?.length && { nodeAliases: agent.nodeAliases }),
           ...(agent.draftFreeFlowSpeeds && {
@@ -228,6 +251,8 @@ export class MongoRegistrationRepository implements OnModuleInit {
         status: 1,
         nodeAliases: 1,
         connections: 1,
+        topology: 1,
+        lastSubmissions: 1,
         draftCoverage: 1,
         draftFreeFlowSpeeds: 1,
       })

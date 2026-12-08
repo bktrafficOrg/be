@@ -10,7 +10,6 @@ import { JwtService } from '@nestjs/jwt';
 import { CodeChallengeMethod, OAuth2Client } from 'google-auth-library';
 import { z } from 'zod';
 import { applicationConfig } from '../../config/application.config.js';
-import type { GoogleCallbackDto } from './dto/google-callback.dto.js';
 import { emailAddress } from './dto/identity.schemas.js';
 
 const GOOGLE_FLOW_AUDIENCE = 'bktraffic-google-sign-in';
@@ -66,12 +65,12 @@ export class GoogleOAuthService {
   }
 
   async complete(
-    { code, state }: GoogleCallbackDto,
+    { code, state }: { code: string; state?: string },
     flowCookie: string | undefined,
   ): Promise<GoogleIdentity> {
     const client = this.getClient();
     try {
-      if (!flowCookie) throw new Error('OAuth flow cookie missing.');
+      if (!flowCookie || !state) throw new Error('OAuth flow was not started.');
       const flow = flowSchema.parse(
         await this.jwt.verifyAsync(flowCookie, {
           algorithms: ['HS256'],

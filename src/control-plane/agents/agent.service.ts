@@ -18,6 +18,7 @@ import type {
 import { TopologyPlanner } from '../../topology/topology-planner.js';
 import type { NodeEntity } from '../../topology/entities/node.entity.js';
 import { agentHealth } from './agent-health.js';
+import { buildAgentTopology } from './agent-topology.js';
 import { OnEvent } from '@nestjs/event-emitter';
 import type { ClientSession } from 'mongoose';
 import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
@@ -75,7 +76,8 @@ export class AgentService {
   ) {}
 
   private summary(agent: AgentEntity, now: number, includeNodes = false) {
-    const { status, lastSubmissionAt, nodes } = this.health(agent, now);
+    const { status, signalStatus, lastSeenAt, lastSubmissionAt, nodes } =
+      this.health(agent, now);
     return {
       agentId: agent._id,
       ownerId: agent.ownerId ?? null,
@@ -83,6 +85,11 @@ export class AgentService {
       ...(agent.description && { description: agent.description }),
       status: agent.status ?? AgentStatus.REVOKED,
       nodeCount: agent.managedNodes.length,
+      flMode: agent.flMode ?? 'PUBLIC',
+      setupCompleted: Boolean(agent.controlPlaneConnectedAt || lastSubmissionAt),
+      controlPlaneConnectedAt: agent.controlPlaneConnectedAt ?? null,
+      signalStatus,
+      lastSeenAt,
       health: { status, lastSubmissionAt, ...(includeNodes && { nodes }) },
     };
   }
@@ -181,8 +188,12 @@ export class AgentService {
     const aliases = new Map(
       topology.nodeAliases?.map((node) => [node.nodeId, node]),
     );
+    const names = new Map(
+      Object.values(topology.topology.nodes).map(({ id, name }) => [id, name]),
+    );
     return {
       agentId,
+      flMode: topology.flMode,
       nodes: topology.nodes.map(
         ({
           _id: nodeId,
@@ -198,7 +209,7 @@ export class AgentService {
           return {
             nodeId,
             id: alias?.id ?? nodeId,
-            name: alias?.name ?? nodeId,
+            name: alias?.name ?? (names.get(nodeId) || nodeId),
             matched: alias?.matched,
             coordinates: alias?.coordinates ?? coordinates,
             freeFlowSpeed:
@@ -211,7 +222,14 @@ export class AgentService {
           };
         },
       ),
-      connections: topology.connections ?? [],
+      connections:
+        topology.connections ??
+        topology.topology.edge_index[0].map((source, index) => ({
+          source: topology.topology.nodes[source].id,
+          target:
+            topology.topology.nodes[topology.topology.edge_index[1][index]].id,
+        })),
+      topology: topology.topology,
     };
   }
 
@@ -279,6 +297,26 @@ export class AgentService {
         session,
       );
       return nodeName === undefined ? node : Object.assign(node, { nodeName });
+    });
+  }
+
+  async setFlMode(
+    agentId: string,
+    flMode: NonNullable<AgentEntity['flMode']>,
+    actor: HumanPrincipal,
+  ) {
+    return this.graph.mutateGraph(async (session) => {
+      const user = await this.identities.findActiveUser(actor.userId, session);
+      if (!user || user.authVersion !== actor.authVersion)
+        throw new UnauthorizedException();
+      const agent = await this.graph.findAgentForAssignment(
+        agentId,
+        user.role === UserRole.ADMIN ? undefined : user._id,
+        session,
+      );
+      if (!agent) throw new NotFoundException('Agent not found.');
+      await this.agents.setFlMode(agentId, flMode, session);
+      return { agentId, flMode };
     });
   }
 
@@ -382,21 +420,21 @@ export class AgentService {
     });
   }
 
-  changeDraftConnection(
+  changeSetupConnection(
     agentId: string,
     actor: HumanPrincipal,
     edge: { source: string; target: string; twoWay?: boolean },
     remove = false,
   ) {
     return this.graph.mutateGraph(async (session) => {
-      const agent = await this.requireDraft(agentId, actor, session);
+      const agent = await this.requireSetupAgent(agentId, actor, session);
       const { source, target, twoWay } = edge;
       if (
         !agent.managedNodes.includes(source) ||
         !agent.managedNodes.includes(target)
       ) {
         throw new NotFoundException(
-          'Both connection endpoints must belong to the draft.',
+          'Both connection endpoints must belong to the agent.',
         );
       }
       const matches = (
@@ -404,7 +442,18 @@ export class AgentService {
         from: string,
         to: string,
       ) => entry.source === from && entry.target === to;
-      const current = agent.connections ?? [];
+      const topology = buildAgentTopology(
+        agent.managedNodes,
+        agent.nodeAliases,
+        agent.connections,
+        agent.topology,
+      );
+      const current =
+        agent.connections ??
+        topology.edge_index[0].map((source, index) => ({
+          source: topology.nodes[source].id,
+          target: topology.nodes[topology.edge_index[1][index]].id,
+        }));
       const next = remove
         ? current.filter((entry) => !matches(entry, source, target))
         : [...current];
@@ -417,10 +466,12 @@ export class AgentService {
           throw new ConflictException('Connection limit reached.');
       }
       if (next.length !== current.length) {
-        await this.agents.setDraftConnections(agentId, next, session);
+        await this.agents.setSetupConnections(agentId, next, session);
         await this.auditDraft(
           actor,
-          'AGENT_DRAFT_CONNECTIONS_UPDATED',
+          agent.status === AgentStatus.DRAFT
+            ? 'AGENT_DRAFT_CONNECTIONS_UPDATED'
+            : 'AGENT_SETUP_CONNECTIONS_UPDATED',
           agentId,
           session,
         );
@@ -456,6 +507,12 @@ export class AgentService {
         apiKey,
         managedNodes: agent.managedNodes,
         connections: agent.connections ?? [],
+        topology: buildAgentTopology(
+          agent.managedNodes,
+          agent.nodeAliases,
+          agent.connections,
+          agent.topology,
+        ),
         status: 'WAITING_FOR_DATA',
       };
     });
@@ -474,6 +531,33 @@ export class AgentService {
     actor: HumanPrincipal,
     session: ClientSession,
   ) {
+    const agent = await this.requireOwnedAgent(agentId, actor, session);
+    if (agent.status !== AgentStatus.DRAFT)
+      throw new ConflictException('This agent is no longer a draft.');
+    return agent;
+  }
+
+  private async requireSetupAgent(
+    agentId: string,
+    actor: HumanPrincipal,
+    session: ClientSession,
+  ) {
+    const agent = await this.requireOwnedAgent(agentId, actor, session);
+    if (
+      agent.status !== AgentStatus.DRAFT &&
+      (!activeAgentStatuses.includes(agent.status) ||
+        this.health(agent, Date.now()).lastSubmissionAt)
+    ) {
+      throw new ConflictException('This agent is no longer in setup.');
+    }
+    return agent;
+  }
+
+  private async requireOwnedAgent(
+    agentId: string,
+    actor: HumanPrincipal,
+    session: ClientSession,
+  ) {
     await this.users.requireCurrentRole(
       actor.userId,
       UserRole.USER,
@@ -486,8 +570,6 @@ export class AgentService {
       session,
     );
     if (!agent) throw new NotFoundException('Agent not found.');
-    if (agent.status !== AgentStatus.DRAFT)
-      throw new ConflictException('This agent is no longer a draft.');
     return agent;
   }
 
@@ -577,6 +659,7 @@ export class AgentService {
           managedNodes: nodeIds,
           name: payload.name,
           description: payload.description,
+          flMode: payload.flMode,
           ...(connections.size && { connections: [...connections.values()] }),
           ...(nodeAliases.length && { nodeAliases }),
         },

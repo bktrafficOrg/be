@@ -40,7 +40,7 @@ export class AgentAuthService {
       apiKeyHash: digest,
       agentId: agent._id,
       managedNodeIds: agent.managedNodes,
-      flTrainingAllowed: agent.flTrainingAllowed === true,
+      flMode: agent.flMode ?? 'PUBLIC',
     };
   }
 }

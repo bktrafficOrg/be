@@ -1,6 +1,9 @@
+import { z } from 'zod';
+import { uuid } from '../../common/uuid.schema.js';
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   Headers,
@@ -64,6 +67,7 @@ import {
 } from './fl.dto.js';
 import { FlService, flConfigEtag } from './fl.service.js';
 
+const flGrantSchema = z.strictObject({ agentId: uuid });
 const serverIdParam = {
   name: 'serverId',
   schema: { type: 'string', format: 'uuid' },
@@ -106,10 +110,35 @@ export class AdminFlServerController {
   @ApiBadRequestResponse({ description: 'Invalid server name.' })
   create(
     @Body({ schema: createFlServerSchema })
-    { name }: CreateFlServerDto,
+    { name, admissionMode }: CreateFlServerDto,
     @Req() request: HumanRequest,
   ) {
-    return this.service.registerServer(name, request.user);
+    return this.service.registerServer(name, request.user, admissionMode);
+  }
+
+  @Delete(':serverId')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiParam(serverIdParam)
+  @ApiNoContentResponse({ description: 'FL server deleted.' })
+  @ApiNotFoundResponse({ description: 'FL server not found.' })
+  @ApiResponse({ status: 409, description: 'The FL server is still online.' })
+  remove(
+    @Param('serverId', parseUuid) serverId: string,
+    @Req() request: HumanRequest,
+  ) {
+    return this.service.remove(serverId, request.user);
+  }
+
+  @Post(':serverId/rotate-key')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'no-store')
+  @ApiParam(serverIdParam)
+  @ApiNotFoundResponse({ description: 'FL server not found.' })
+  rotateKey(
+    @Param('serverId', parseUuid) serverId: string,
+    @Req() request: HumanRequest,
+  ) {
+    return this.service.rotateKey(serverId, request.user);
   }
 
   @Get(':serverId/config')
@@ -161,6 +190,32 @@ export class AdminFlServerController {
     );
     response.set('ETag', flConfigEtag(serverId, config.configVersion));
     return config;
+  }
+
+  @Get(':serverId/grants')
+  @Header('Cache-Control', 'no-store')
+  grants(@Param('serverId', parseUuid) serverId: string) {
+    return this.service.listGrants(serverId);
+  }
+
+  @Post(':serverId/grants')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  grant(
+    @Param('serverId', parseUuid) serverId: string,
+    @Body({ schema: flGrantSchema }) body: { agentId: string },
+    @Req() request: HumanRequest,
+  ) {
+    return this.service.updateGrant(serverId, body.agentId, true, request.user);
+  }
+
+  @Delete(':serverId/grants/:agentId')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  revoke(
+    @Param('serverId', parseUuid) serverId: string,
+    @Param('agentId', parseUuid) agentId: string,
+    @Req() request: HumanRequest,
+  ) {
+    return this.service.updateGrant(serverId, agentId, false, request.user);
   }
 
   @Get(':serverId/history')
@@ -271,10 +326,11 @@ export class InternalFlServerController {
     description: 'The request must contain an API key string.',
   })
   verify(
+    @Param('serverId') serverId: string,
     @Body({ schema: verifyFlAgentSchema })
     { apiKey }: VerifyFlAgentDto,
   ) {
-    return this.service.verifyAgent(apiKey);
+    return this.service.verifyAgent(serverId, apiKey);
   }
 }
 

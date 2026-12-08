@@ -37,6 +37,30 @@ it('requires fresh submissions after resuming and keeps paused agents inactive',
   ).toBe('INACTIVE');
 });
 
+it('expires the Control Plane signal independently of prediction health', () => {
+  const seen = { ...agent, lastSeenAt: new Date(start + timeout) };
+  expect(agentHealth(seen, start + timeout * 2, timeout)).toMatchObject({
+    signalStatus: 'CONNECTED',
+    status: 'DISCONNECTED',
+    nodes: [{ status: 'NO_SIGNAL' }],
+    lastSubmissionAt: null,
+  });
+  expect(agentHealth(seen, start + timeout * 2 + 1, timeout).signalStatus).toBe(
+    'DISCONNECTED',
+  );
+  expect(
+    agentHealth(
+      { ...seen, monitoringSince: new Date(start + timeout + 1) },
+      start + timeout + 1,
+      timeout,
+    ).signalStatus,
+  ).toBe('WAITING');
+  expect(
+    agentHealth({ ...seen, status: AgentStatus.PAUSED }, start + timeout, timeout)
+      .signalStatus,
+  ).toBe('INACTIVE');
+});
+
 it('gives a newly assigned node one interval without borrowing another node’s signal', () => {
   const now = start + timeout + 1;
   const extended = {

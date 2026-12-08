@@ -40,6 +40,16 @@ export function agentHealth(
     (latest, node) => Math.max(latest, node.lastSubmissionAt?.getTime() ?? 0),
     0,
   );
+  const lastSeen = Math.max(agent.lastSeenAt?.getTime() ?? 0, last);
+  const signalStatus = inactive
+    ? 'INACTIVE'
+    : nodes.length === 0
+      ? 'UNCONFIGURED'
+      : lastSeen > 0 && lastSeen >= Math.max(agentStartedAt, now - timeoutMs)
+        ? 'CONNECTED'
+        : now - agentStartedAt <= timeoutMs
+          ? 'WAITING'
+          : 'DISCONNECTED';
   const status = inactive
     ? 'INACTIVE'
     : nodes.length === 0
@@ -54,6 +64,8 @@ export function agentHealth(
 
   return {
     status,
+    signalStatus,
+    lastSeenAt: lastSeen > 0 ? new Date(lastSeen) : null,
     lastSubmissionAt: last > 0 ? new Date(last) : null,
     nodes,
   } as const;

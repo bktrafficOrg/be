@@ -2,6 +2,8 @@ import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type Types } from 'mongoose';
 import {
   QualityGateMode,
+  admissionModes,
+  type AdmissionMode,
   type FlConfig,
   type FlConfigSnapshot,
 } from './fl-config.js';
@@ -43,6 +45,10 @@ export class FlServerEntity {
 
   @Prop({ type: Boolean, required: true, default: false })
   training_enabled: boolean;
+  @Prop({ type: String, enum: admissionModes, default: 'ACCEPT_ALL' })
+  admissionMode?: AdmissionMode;
+  @Prop({ type: [String], default: [] })
+  grantedAgentIds?: string[];
 
   @Prop({
     type: Number,
