@@ -8,6 +8,7 @@ import {
   AdminFlAgentAccessController,
   AdminFlServerController,
   InternalFlServerController,
+  FlStatusController,
 } from './fl.controller.js';
 import {
   FlConfigAuditEntity,
@@ -32,6 +33,7 @@ import { FlService } from './fl.service.js';
     ]),
   ],
   controllers: [
+    FlStatusController,
     AdminFlServerController,
     InternalFlServerController,
     AdminFlAgentAccessController,

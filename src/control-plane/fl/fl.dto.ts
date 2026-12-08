@@ -1,3 +1,4 @@
+import { schemaVersionSchema } from '../../common/schema-version.js';
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
@@ -13,6 +14,7 @@ export const createFlServerSchema = z.strictObject({
 });
 
 export const flHeartbeatSchema = z.strictObject({
+  schemaVersion: schemaVersionSchema.optional(),
   appliedConfigVersion: z.int().nonnegative(),
   roundStatus: z.string().trim().min(1).max(64),
   validClientsCount: z.int().nonnegative(),
@@ -43,6 +45,9 @@ export class CreateFlServerDto implements z.infer<typeof createFlServerSchema> {
 }
 
 export class FlHeartbeatDto implements z.infer<typeof flHeartbeatSchema> {
+  @ApiPropertyOptional({ example: 'v1' })
+  schemaVersion?: string;
+
   @ApiProperty({ type: 'integer', minimum: 0, example: 1 })
   appliedConfigVersion: number;
 
@@ -206,6 +211,9 @@ export class RegisteredFlServerDto extends FlConfigDto {
 }
 
 export class FlServerSummaryDto {
+  @ApiProperty({ example: 'v1' })
+  schemaVersion: string;
+
   @ApiProperty({ format: 'uuid' })
   serverId: string;
 

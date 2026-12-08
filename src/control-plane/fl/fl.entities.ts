@@ -1,3 +1,4 @@
+import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type Types } from 'mongoose';
 import {
@@ -34,6 +35,9 @@ const flConfigStorageSchema = new MongooseSchema<FlConfig>(
 
 @Schema({ collection: 'fl_servers', versionKey: false })
 export class FlServerEntity {
+  @Prop({ type: String, default: DEFAULT_SCHEMA_VERSION })
+  schemaVersion?: string;
+
   @Prop({ type: String, required: true })
   _id: string;
 

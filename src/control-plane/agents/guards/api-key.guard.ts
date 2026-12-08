@@ -35,7 +35,10 @@ export class ApiKeyGuard implements CanActivate {
   async canActivate(context: ExecutionContext) {
     const request = context.switchToHttp().getRequest<MachineRequest>();
     const { apiKeyHash, agentId, managedNodeIds } =
-      await this.auth.authenticate(request.headers['x-api-key']);
+      await this.auth.authenticate(
+        request.headers['x-api-key'],
+        request.headers['x-schema-version'],
+      );
     Object.assign(request, { apiKeyHash, agentId, managedNodeIds });
     return true;
   }

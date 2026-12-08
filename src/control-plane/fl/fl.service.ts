@@ -1,3 +1,4 @@
+import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   BadRequestException,
@@ -67,6 +68,7 @@ export class FlService {
     return servers.map((server) => ({
       serverId: server._id,
       name: server.name,
+      schemaVersion: server.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       status:
         server.lastHeartbeat && server.lastHeartbeat.getTime() >= cutoff
           ? ('ONLINE' as const)
@@ -81,6 +83,22 @@ export class FlService {
       currentModelVersion: server.currentModelVersion,
       validClientsCount: server.validClientsCount,
     }));
+  }
+
+  async activeSchemas() {
+    const cutoff = new Date(
+      Date.now() - this.config.flHeartbeatTimeoutSeconds * 1000,
+    );
+    const servers = await this.repository.activeSchemaVersions(cutoff);
+    return {
+      schemaVersions: [
+        ...new Set(
+          servers.map(
+            (server) => server.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
+          ),
+        ),
+      ].sort(),
+    };
   }
 
   async registerServer(
@@ -279,6 +297,7 @@ export class FlService {
       validClientsCount,
       modelVersion,
       roundId = null,
+      schemaVersion,
     } = heartbeat;
     await this.repository.transact(async (session) => {
       const server = await this.repository.findServer(serverId, session);
@@ -294,6 +313,7 @@ export class FlService {
         serverId,
         {
           lastHeartbeat: timestamp,
+          ...(schemaVersion !== undefined && { schemaVersion }),
           appliedConfigVersion,
           currentRoundStatus: roundStatus,
           currentRoundId: roundId,
@@ -345,6 +365,7 @@ export class FlService {
     const agent = await this.agentAuth.authenticate(apiKey);
     const server = await this.repository.findServer(serverId);
     if (!server) throw new NotFoundException('FL server not found.');
+    await this.agents.recordConnection(agent.agentId, agent.apiKeyHash);
     if (!server.training_enabled) {
       throw new ForbiddenException({
         code: 'FL_SERVER_PAUSED',

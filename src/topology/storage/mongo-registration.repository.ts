@@ -1,3 +1,4 @@
+import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import {
   Injectable,
   UnauthorizedException,
@@ -217,6 +218,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
         return {
           agentId: agent._id,
           flMode: agent.flMode ?? 'PUBLIC',
+          schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
           managedNodes,
           nodes: agent.managedNodes,
           topology: buildAgentTopology(

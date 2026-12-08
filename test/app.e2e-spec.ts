@@ -12,6 +12,9 @@ import {
   applicationConfig,
   parseApplicationConfig,
 } from '../src/config/application.config.js';
+import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
+import { AgentService } from '../src/control-plane/agents/agent.service.js';
+import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import {
   ApiKeyGuard,
@@ -77,6 +80,7 @@ describe('Topology HTTP API', () => {
         canActivate: (context: ExecutionContext) => {
           const req = context.switchToHttp().getRequest<MachineRequest>();
           req.agentId = String(req.headers['x-api-key'] ?? firstAgentId);
+          req.apiKeyHash = 'test-key-hash';
           return true;
         },
       })
@@ -179,6 +183,94 @@ describe('Topology HTTP API', () => {
     } finally {
       complete.mockRestore();
     }
+  });
+
+  it('exposes only the active FL schema versions and defaults legacy servers to v1', async () => {
+    const active = vi
+      .spyOn(app.get(FlRepository), 'activeSchemaVersions')
+      .mockResolvedValue([
+        { schemaVersion: 'v2' },
+        {},
+        { schemaVersion: 'v2' },
+      ]);
+    await request(app.getHttpServer())
+      .get('/fl/status')
+      .expect(200, {
+        schemaVersions: ['v1', 'v2'],
+      });
+    expect(active).toHaveBeenCalledWith(expect.any(Date));
+    active.mockResolvedValue([]);
+    await request(app.getHttpServer()).get('/fl/status').expect(200, {
+      schemaVersions: [],
+    });
+  });
+
+  it('returns the authenticated topology and revalidates its ETag', async () => {
+    const topology: Awaited<ReturnType<AgentService['pullTopology']>> = {
+      agentId: firstAgentId,
+      schemaVersion: 'v1',
+      flMode: 'PUBLIC',
+      flServerAddr: 'fl.example:50051',
+      nodes: {
+        0: {
+          id: secondAgentId,
+          name: 'Road',
+          coordinates: [],
+          freeFlowSpeed: 45,
+          freeFlowVersion: 1,
+        },
+      },
+      edge_index: [[], []],
+    };
+    const pull = vi
+      .spyOn(app.get(AgentService), 'pullTopology')
+      .mockResolvedValue(topology);
+    const get = () =>
+      request(app.getHttpServer()).get('/api/agents/me/topology');
+    const initial = await get().expect(200, topology);
+    expect(pull).toHaveBeenCalledWith(firstAgentId, 'test-key-hash');
+    expect(initial.headers.etag).toMatch(/^".+"$/);
+    await get()
+      .set('If-None-Match', `W/${initial.headers.etag}`)
+      .expect(304, '');
+    topology.nodes[0].freeFlowSpeed = 50;
+    const updated = await get()
+      .set('If-None-Match', initial.headers.etag)
+      .expect(200, topology);
+    expect(updated.headers.etag).not.toBe(initial.headers.etag);
+  });
+
+  it('accepts training metrics only for the authenticated agent', async () => {
+    const save = vi
+      .spyOn(app.get(AgentRepository), 'saveTrainingMetrics')
+      .mockResolvedValue(undefined);
+    const report = {
+      roundId: 1,
+      schemaVersion: 'v1',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      trainLoss: 0.03,
+      baselineLoss: 0.05,
+      mae: 0.15,
+      rmse: 0.22,
+    };
+    const post = () =>
+      request(app.getHttpServer()).post(
+        `/agents/${firstAgentId}/training-metrics`,
+      );
+    await post().set('x-api-key', secondAgentId).send(report).expect(403);
+    await post()
+      .send({ ...report, trainLoss: -1 })
+      .expect(400);
+    expect(save).not.toHaveBeenCalled();
+    await post().send(report).expect(204);
+    expect(save).toHaveBeenCalledExactlyOnceWith(
+      firstAgentId,
+      'test-key-hash',
+      {
+        ...report,
+        timestamp: new Date(report.timestamp),
+      },
+    );
   });
 
   it('still requires OAuth state when a Google callback supplies a code', async () => {

@@ -8,6 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
+import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { applicationConfig } from '../../config/application.config.js';
 import type {
   DraftAgentDto,
@@ -40,6 +41,8 @@ import {
   USER_SUSPENDED,
   type UserSuspended,
 } from '../identity/user-suspended.event.js';
+
+import type { TrainingMetricsReport } from './training-metrics.js';
 
 function nextNodeAliasId(aliases: AgentNodeAlias[], start: number) {
   const ids = new Set(aliases.map(({ id }) => id));
@@ -85,11 +88,17 @@ export class AgentService {
       ...(agent.description && { description: agent.description }),
       status: agent.status ?? AgentStatus.REVOKED,
       nodeCount: agent.managedNodes.length,
+      schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       flMode: agent.flMode ?? 'PUBLIC',
-      setupCompleted: Boolean(agent.controlPlaneConnectedAt || lastSubmissionAt),
+      setupCompleted: Boolean(
+        agent.controlPlaneConnectedAt || lastSubmissionAt,
+      ),
       controlPlaneConnectedAt: agent.controlPlaneConnectedAt ?? null,
       signalStatus,
       lastSeenAt,
+      ...(includeNodes && {
+        latestTrainingMetrics: agent.latestTrainingMetrics ?? null,
+      }),
       health: { status, lastSubmissionAt, ...(includeNodes && { nodes }) },
     };
   }
@@ -161,9 +170,7 @@ export class AgentService {
 
   async getStatus(agentId: string, actor: HumanPrincipal) {
     const agent = await this.getSummary(agentId, actor);
-    const online = agent.health.nodes?.some(
-      (node) => node.status === 'HEALTHY',
-    );
+    const online = agent.signalStatus === 'CONNECTED';
     return {
       agentId,
       status: activeAgentStatuses.includes(agent.status)
@@ -171,6 +178,44 @@ export class AgentService {
           ? AgentStatus.ONLINE
           : 'WAITING_FOR_DATA'
         : agent.status,
+    };
+  }
+
+  async reportTrainingMetrics(
+    agentId: string,
+    apiKeyHash: string,
+    report: TrainingMetricsReport,
+  ) {
+    await this.agents.saveTrainingMetrics(agentId, apiKeyHash, {
+      ...report,
+      timestamp: new Date(report.timestamp),
+    });
+  }
+
+  async pullTopology(agentId: string, apiKeyHash: string) {
+    const graph = await this.getTopology(agentId, { apiKeyHash });
+    const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
+    const nodes = Object.fromEntries(
+      Object.entries(graph.topology.nodes).map(([index, node]) => {
+        const details = metadata.get(node.id);
+        return [
+          index,
+          {
+            ...node,
+            coordinates: details?.coordinates ?? [],
+            freeFlowSpeed: details?.freeFlowSpeed ?? null,
+            freeFlowVersion: details?.freeFlowVersion ?? 1,
+          },
+        ];
+      }),
+    );
+    return {
+      agentId,
+      schemaVersion: DEFAULT_SCHEMA_VERSION,
+      flServerAddr: this.config.flServerAddr,
+      flMode: graph.flMode,
+      nodes,
+      edge_index: graph.topology.edge_index,
     };
   }
 
@@ -194,6 +239,7 @@ export class AgentService {
     return {
       agentId,
       flMode: topology.flMode,
+      schemaVersion: topology.schemaVersion,
       nodes: topology.nodes.map(
         ({
           _id: nodeId,

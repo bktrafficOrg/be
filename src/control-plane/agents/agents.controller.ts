@@ -8,6 +8,8 @@ import {
   Query,
   StandardSchemaValidationPipe,
   Header,
+  Headers,
+  Res,
   Inject,
   Post,
   Param,
@@ -34,6 +36,8 @@ import {
   type RegisterAgentRoutesDto,
 } from '../../topology/dto/register.dto.js';
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import type { Response } from 'express';
 import { validateDto } from '../../common/validate-dto.pipe.js';
 import { AfterCursorDto } from '../../common/after-cursor.dto.js';
 import { UserRole } from '../identity/entities/user.entity.js';
@@ -49,6 +53,12 @@ import {
   AgentNodesGuard,
 } from './guards/agent-nodes.guard.js';
 import { MACHINE_API } from '../rate-limit/rate-limit.metadata.js';
+
+import { MachineApi, type MachineRequest } from './guards/api-key.guard.js';
+import {
+  trainingMetricsSchema,
+  type TrainingMetricsReport,
+} from './training-metrics.js';
 
 const enabledSchema = z.strictObject({ enabled: z.boolean() });
 const activateSchema = z.strictObject({
@@ -259,6 +269,23 @@ export class AgentsController {
 export class AgentNodesController {
   constructor(@Inject(AgentService) private readonly agents: AgentService) {}
 
+  @Post(':agentId/training-metrics')
+  @MachineApi()
+  @UsePipes(StandardSchemaValidationPipe)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  reportTrainingMetrics(
+    @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Body({ schema: trainingMetricsSchema }) report: TrainingMetricsReport,
+    @Req() request: MachineRequest,
+  ) {
+    if (request.agentId !== agentId) throw new ForbiddenException();
+    return this.agents.reportTrainingMetrics(
+      agentId,
+      request.apiKeyHash,
+      report,
+    );
+  }
+
   @Get(':agentId/nodes')
   @UseGuards(AgentNodesGuard)
   @SetMetadata(MACHINE_API, true)
@@ -275,5 +302,37 @@ export class AgentNodesController {
       });
     }
     return this.agents.getTopology(agentId, request.user);
+  }
+}
+
+@Controller('api/agents/me')
+export class AgentTopologyPullController {
+  constructor(@Inject(AgentService) private readonly agents: AgentService) {}
+
+  @Get('topology')
+  @MachineApi()
+  async pull(
+    @Req() request: MachineRequest,
+    @Headers('if-none-match') ifNoneMatch: string | undefined,
+    @Res() response: Response,
+  ) {
+    const topology = await this.agents.pullTopology(
+      request.agentId,
+      request.apiKeyHash,
+    );
+    const body = JSON.stringify(topology);
+    const version = createHash('sha256').update(body).digest('base64url');
+    const etag = `"${version}"`;
+    response.set({ ETag: etag, 'Cache-Control': 'private, no-cache' });
+    response.vary('x-api-key');
+    const unchanged = ifNoneMatch?.split(',').some((tag) => {
+      const validator = tag.trim().replace(/^W\//, '');
+      return validator === '*' || validator === etag;
+    });
+    if (unchanged) {
+      response.status(HttpStatus.NOT_MODIFIED).end();
+      return;
+    }
+    response.status(HttpStatus.OK).type('json').send(body);
   }
 }

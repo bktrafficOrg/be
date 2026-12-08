@@ -9,6 +9,8 @@ import {
   quotaAgentStatuses,
 } from './entities/agent.entity.js';
 
+import type { TrainingMetrics } from './training-metrics.js';
+
 @Injectable()
 export class AgentRepository {
   constructor(
@@ -106,6 +108,8 @@ export class AgentRepository {
         monitoringSince: 1,
         controlPlaneConnectedAt: 1,
         lastSeenAt: 1,
+        schemaVersion: 1,
+        latestTrainingMetrics: 1,
         lastSubmissions: 1,
         nodeMonitoringSince: 1,
         createdAt: 1,
@@ -134,6 +138,7 @@ export class AgentRepository {
           monitoringSince: 1,
           controlPlaneConnectedAt: 1,
           lastSeenAt: 1,
+          schemaVersion: 1,
           lastSubmissions: 1,
           nodeMonitoringSince: 1,
         },
@@ -185,6 +190,55 @@ export class AgentRepository {
       })
       .lean()
       .exec();
+  }
+
+  async reportSchemaVersion(
+    agentId: string,
+    apiKeyHash: string,
+    schemaVersion: string,
+  ) {
+    await this.agents.updateOne(
+      {
+        _id: agentId,
+        apiKeyHash,
+        status: { $in: activeAgentStatuses },
+        schemaVersion: { $ne: schemaVersion },
+      },
+      { $set: { schemaVersion } },
+      { timestamps: false },
+    );
+  }
+
+  async recordConnection(agentId: string, apiKeyHash: string) {
+    await this.agents.updateOne(
+      { _id: agentId, apiKeyHash, status: { $in: activeAgentStatuses } },
+      { $max: { lastSeenAt: new Date() } },
+      { timestamps: false },
+    );
+  }
+
+  async saveTrainingMetrics(
+    agentId: string,
+    apiKeyHash: string,
+    report: TrainingMetrics,
+  ) {
+    await this.agents.updateOne(
+      {
+        _id: agentId,
+        apiKeyHash,
+        status: { $in: activeAgentStatuses },
+        flMode: { $ne: 'PRIVATE' },
+        $or: [
+          { latestTrainingMetrics: { $exists: false } },
+          { 'latestTrainingMetrics.timestamp': { $lt: report.timestamp } },
+        ],
+      },
+      {
+        $set: { latestTrainingMetrics: report },
+        $max: { lastSeenAt: new Date() },
+      },
+      { timestamps: false },
+    );
   }
 
   async replaceKey(

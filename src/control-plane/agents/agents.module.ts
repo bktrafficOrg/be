@@ -7,7 +7,11 @@ import { IdentityModule } from '../identity/identity.module.js';
 import { AgentAuthService } from './agent-auth.service.js';
 import { AgentRepository } from './agent.repository.js';
 import { AgentService } from './agent.service.js';
-import { AgentNodesController, AgentsController } from './agents.controller.js';
+import {
+  AgentNodesController,
+  AgentsController,
+  AgentTopologyPullController,
+} from './agents.controller.js';
 import { ApiKeyGuard } from './guards/api-key.guard.js';
 
 @Module({
@@ -17,7 +21,11 @@ import { ApiKeyGuard } from './guards/api-key.guard.js';
     AuditModule,
     IdentityModule,
   ],
-  controllers: [AgentsController, AgentNodesController],
+  controllers: [
+    AgentsController,
+    AgentNodesController,
+    AgentTopologyPullController,
+  ],
   providers: [
     AgentAuthService,
     AgentRepository,

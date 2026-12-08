@@ -388,6 +388,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       expect.objectContaining({
         serverId,
         status: 'OFFLINE',
+        schemaVersion: 'v1',
         lastHeartbeat: null,
       }),
     ]);
@@ -413,6 +414,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .send({
         ...heartbeat,
         roundStatus: 'COMMITTED',
+        schemaVersion: 'v2',
         validClientsCount: 2,
         modelVersion: 'fl-r0001',
       })
@@ -422,6 +424,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       expect.objectContaining({
         serverId,
         status: 'ONLINE',
+        schemaVersion: 'v2',
         currentRoundStatus: 'COMMITTED',
         currentModelVersion: 'fl-r0001',
         validClientsCount: 2,
@@ -432,6 +435,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(roundHistory.body).toMatchObject({
       items: [{ roundStatus: 'COMMITTED' }, { roundStatus: 'COLLECTING' }],
     });
+
+    await beat().send(heartbeat).expect(204);
+    expect((await list().expect(200)).body[0]).toHaveProperty(
+      'schemaVersion',
+      'v2',
+    );
 
     const flServers = app.get<Model<FlServerEntity>>(
       getModelToken(FlServerEntity.name),
@@ -492,6 +501,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     );
     await verify().send({ apiKey: agent.apiKey }).expect(401);
     await verify(newKey).send({ apiKey: agent.apiKey }).expect(200);
+    await http()
+      .get(`/agents/${agent.agentId}/status`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200, { agentId: agent.agentId, status: 'ONLINE' });
     const grants = `/admin/fl-servers/${serverId}/grants`;
     await http()
       .patch(`/admin/fl-servers/${serverId}/config`)
@@ -534,6 +547,35 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .auth(admin, { type: 'bearer' })
       .expect(200, { agentIds: [agent.agentId] });
     await verifyAgent().expect(200);
+    const report = {
+      roundId: 2,
+      schemaVersion: 'v1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      trainLoss: 0.04,
+      baselineLoss: 0.06,
+      mae: 0.2,
+      rmse: 0.28,
+    };
+    const reportPath = `/agents/${agent.agentId}/training-metrics`;
+    await http().post(reportPath).send(report).expect(401);
+    const sendReport = () =>
+      http().post(reportPath).set('x-api-key', agent.apiKey);
+    await sendReport()
+      .send({ ...report, mae: -1 })
+      .expect(400);
+    await sendReport().send(report).expect(204);
+    await sendReport()
+      .send({
+        ...report,
+        trainLoss: 0.08,
+        timestamp: '2026-01-01T00:00:00.000Z',
+      })
+      .expect(204);
+    await http()
+      .get(`/agents/${agent.agentId}`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200)
+      .expect(({ body }) => expect(body.latestTrainingMetrics).toEqual(report));
     const setMode = (flMode: string) =>
       http()
         .patch(`/agents/${agent.agentId}/config`)
@@ -589,8 +631,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     });
 
     const readTopology = () =>
-      http().get(endpoint + '/nodes').set('x-api-key', apiKey);
-    await readTopology().expect(200);
+      http()
+        .get(endpoint + '/nodes')
+        .set('x-api-key', apiKey);
+    await readTopology().set('x-schema-version', 'v2').expect(200);
     const connected = (await owner().expect(200)).body as {
       controlPlaneConnectedAt: string;
     };
@@ -598,6 +642,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       setupCompleted: true,
       controlPlaneConnectedAt: expect.any(String),
       signalStatus: 'CONNECTED',
+      schemaVersion: 'v2',
       lastSeenAt: expect.any(String),
       health: { lastSubmissionAt: null },
     });
@@ -628,6 +673,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         agentId,
         controlPlaneConnectedAt: connected.controlPlaneConnectedAt,
         signalStatus: 'CONNECTED',
+        schemaVersion: 'v2',
         lastSeenAt: expect.any(String),
         health: { status: 'DISCONNECTED', lastSubmissionAt: null },
       }),
@@ -1140,6 +1186,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       agentId,
       topology: indexedTopology,
       flMode: 'PUBLIC',
+      schemaVersion: 'v1',
       nodes: [
         {
           id: 'node_0',
@@ -1792,6 +1839,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           flMode: 'PUBLIC',
           status: 'ONLINE',
           nodeCount: 1,
+          schemaVersion: 'v1',
           setupCompleted: false,
           controlPlaneConnectedAt: null,
           signalStatus: 'WAITING',

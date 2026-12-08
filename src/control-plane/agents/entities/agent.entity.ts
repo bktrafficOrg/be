@@ -4,6 +4,10 @@ import { UserEntity } from '../../identity/entities/user.entity.js';
 import { NodeEntity } from '../../../topology/entities/node.entity.js';
 import type { StoredAgentTopology } from '../agent-topology.js';
 
+import type { TrainingMetrics } from '../training-metrics.js';
+
+import { DEFAULT_SCHEMA_VERSION } from '../../../common/schema-version.js';
+
 export const flModes = ['PUBLIC', 'PRIVATE'] as const;
 export type FlMode = (typeof flModes)[number];
 
@@ -122,11 +126,17 @@ export class AgentEntity {
   @Prop({ type: Date })
   lastSeenAt?: Date;
 
+  @Prop({ type: String, default: DEFAULT_SCHEMA_VERSION })
+  schemaVersion?: string;
+
   @Prop({ type: MongooseSchema.Types.Mixed })
   lastSubmissions?: Record<string, Date>;
 
   @Prop({ type: MongooseSchema.Types.Mixed })
   nodeMonitoringSince?: Record<string, Date>;
+
+  @Prop({ type: MongooseSchema.Types.Mixed })
+  latestTrainingMetrics?: TrainingMetrics;
 
   declare createdAt?: Date;
 }

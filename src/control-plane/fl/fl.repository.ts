@@ -17,6 +17,7 @@ const pageSize = 50;
 
 type FlTelemetry = Pick<
   FlServerEntity,
+  | 'schemaVersion'
   | 'lastHeartbeat'
   | 'appliedConfigVersion'
   | 'currentRoundStatus'
@@ -59,6 +60,14 @@ export class FlRepository implements OnModuleInit {
       .select('-config')
       .sort({ name: 1, _id: 1 })
       .lean()
+      .exec();
+  }
+
+  activeSchemaVersions(cutoff: Date) {
+    return this.servers
+      .find({ training_enabled: true, lastHeartbeat: { $gte: cutoff } })
+      .select({ schemaVersion: 1, _id: 0 })
+      .lean<Pick<FlServerEntity, 'schemaVersion'>[]>()
       .exec();
   }
 

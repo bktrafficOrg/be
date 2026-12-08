@@ -1,5 +1,6 @@
 import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import { verify } from 'argon2';
+import { schemaVersionSchema } from '../../common/schema-version.js';
 import { uuid } from '../../common/uuid.schema.js';
 import { AgentRepository } from './agent.repository.js';
 import { hashApiKey, matchesApiKeyHash } from './api-key.js';
@@ -10,7 +11,7 @@ export class AgentAuthService {
     @Inject(AgentRepository) private readonly agents: AgentRepository,
   ) {}
 
-  async authenticate(key: unknown) {
+  async authenticate(key: unknown, versionHeader?: unknown) {
     const invalidKey = () => new UnauthorizedException('Invalid API key.');
     if (typeof key !== 'string') throw invalidKey();
     const match = /^bktraffic_agent_([a-f0-9-]{36})\.([a-zA-Z0-9_-]{43})$/.exec(
@@ -34,6 +35,15 @@ export class AgentAuthService {
       !matchesApiKeyHash(digest, agent.apiKeyHash)
     ) {
       throw invalidKey();
+    }
+
+    const schemaVersion = schemaVersionSchema.safeParse(versionHeader);
+    if (schemaVersion.success) {
+      await this.agents.reportSchemaVersion(
+        agent._id,
+        digest,
+        schemaVersion.data,
+      );
     }
 
     return {

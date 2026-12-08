@@ -85,6 +85,18 @@ const etagHeaders = {
 };
 const parseUuid = new ParseUUIDPipe({ version: '4' });
 
+@Controller('fl')
+@UseGuards(HumanAuthGuard)
+export class FlStatusController {
+  constructor(@Inject(FlService) private readonly service: FlService) {}
+
+  @Get('status')
+  @Header('Cache-Control', 'no-store')
+  status() {
+    return this.service.activeSchemas();
+  }
+}
+
 @ApiTags('FL server administration')
 @ApiBearerAuth()
 @ApiUnauthorizedResponse({ description: 'A human access token is required.' })
