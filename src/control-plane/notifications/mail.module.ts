@@ -12,15 +12,20 @@ export class MailService {
     @Inject(applicationConfig.KEY) config: ConfigType<typeof applicationConfig>,
   ) {
     if (config.smtp) {
+      const { url, from, fromName } = config.smtp;
       this.transport = nodemailer.createTransport(
         {
-          url: config.smtp.url,
+          url,
           requireTLS: true,
           connectionTimeout: 5_000,
           greetingTimeout: 5_000,
           socketTimeout: 10_000,
         },
-        { from: config.smtp.from },
+        {
+          from: fromName
+            ? `"${fromName.replace(/["\\]/g, '\\$&')}" <${from}>`
+            : from,
+        },
       );
     }
   }

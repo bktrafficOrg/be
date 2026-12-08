@@ -112,6 +112,7 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
             }),
           ),
           from: read('SMTP_FROM', '', z.email()),
+          fromName: env.SMTP_FROM_NAME?.trim() || 'BKTraffic',
         }
       : undefined;
 

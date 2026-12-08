@@ -22,7 +22,7 @@ async function bootstrap() {
       [
         '/',
         /^\/admin\/?$/,
-        /^\/(?:map|about|console(?:\/.*)?|auth(?:\/(?:login|register|forgot-password|reset-password))?)\/?$/,
+        /^\/(?:map|guide|about(?:-us)?|console(?:\/.*)?|auth(?:\/(?:login|register|forgot-password|reset-password))?)\/?$/,
       ],
       (_request, response) => response.sendFile(indexFile),
     );

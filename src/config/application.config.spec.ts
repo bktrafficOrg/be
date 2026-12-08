@@ -47,17 +47,38 @@ describe('application configuration', () => {
     expect(config.redis.url).toBe('rediss://redis.example.com:6379');
   });
 
-  it('enables welcome emails when both SMTP settings are present', () => {
-    expect(parseApplicationConfig({}).smtp).toBeUndefined();
+  it('keeps SMTP disabled when only the sender name is set', () => {
+    expect(
+      parseApplicationConfig({ SMTP_FROM_NAME: 'BKTraffic' }).smtp,
+    ).toBeUndefined();
+  });
+
+  it.each([
+    [undefined, 'BKTraffic'],
+    ['', 'BKTraffic'],
+    ['   ', 'BKTraffic'],
+    [' BKTraffic Notifications ', 'BKTraffic Notifications'],
+  ])('reads the SMTP display name %s', (name, fromName) => {
     expect(
       parseApplicationConfig({
         SMTP_URL: 'smtps://smtp.example.com:465',
         SMTP_FROM: 'welcome@example.com',
+        SMTP_FROM_NAME: name,
       }).smtp,
     ).toEqual({
       url: 'smtps://smtp.example.com:465',
       from: 'welcome@example.com',
+      fromName,
     });
+  });
+
+  it('requires SMTP_FROM to be a bare email address', () => {
+    expect(() =>
+      parseApplicationConfig({
+        SMTP_URL: 'smtps://smtp.example.com:465',
+        SMTP_FROM: '"BKTraffic" <welcome@example.com>',
+      }),
+    ).toThrow('Invalid configuration for SMTP_FROM.');
   });
 
   it('loads bootstrap admin credentials and preserves password whitespace', () => {
