@@ -14,7 +14,6 @@ import type {
   DraftAgentDto,
   DraftNodeDto,
   ProvisionAgentDto,
-  AgentConfigDto,
   RegisterAgentRoutesDto,
 } from '../../topology/dto/register.dto.js';
 import { TopologyPlanner } from '../../topology/topology-planner.js';
@@ -28,10 +27,14 @@ import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
   DEFAULT_LOCAL_TRAINING_CRON,
+  DEFAULT_LOCAL_TRAINING_BUCKETS,
   type AgentEntity,
   type AgentNodeAlias,
   AgentStatus,
 } from './entities/agent.entity.js';
+import type { AgentConfigDto } from './agent-config.dto.js';
+import { AgentCommandRepository } from './agent-command.repository.js';
+import type { AgentCommand, CommandAckDto } from './agent-command.dto.js';
 import { AgentRepository } from './agent.repository.js';
 import { AuditService } from '../audit/audit.service.js';
 import { FlRepository } from '../fl/fl.repository.js';
@@ -46,7 +49,7 @@ import {
   type UserSuspended,
 } from '../identity/user-suspended.event.js';
 
-import type { TrainingMetricsReport } from './training-metrics.js';
+import type { LocalTrainingMetricsReport, TrainingMetricsReport } from './training-metrics.js';
 
 function nextNodeAliasId(aliases: AgentNodeAlias[], start: number) {
   const ids = new Set(aliases.map(({ id }) => id));
@@ -81,6 +84,7 @@ export class AgentService {
     @Inject(UsersService) private readonly users: UsersService,
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(FlRepository) private readonly flServers: FlRepository,
+    @Inject(AgentCommandRepository) private readonly commands: AgentCommandRepository,
   ) {}
 
   private summary(agent: AgentEntity, now: number, includeNodes = false) {
@@ -98,6 +102,8 @@ export class AgentService {
       localTrainingEpochs:
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
+      autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
+      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS, ...agent.localTraining },
       setupCompleted: Boolean(
         agent.controlPlaneConnectedAt || lastSubmissionAt,
       ),
@@ -106,6 +112,9 @@ export class AgentService {
       lastSeenAt,
       ...(includeNodes && {
         latestTrainingMetrics: agent.latestTrainingMetrics ?? null,
+        latestFederatedTraining: agent.latestTrainingMetrics ?? null,
+        latestLocalTraining: agent.localTrainingHistory?.[0] ?? null,
+        localTrainingHistory: agent.localTrainingHistory ?? [],
       }),
       health: { status, lastSubmissionAt, ...(includeNodes && { nodes }) },
     };
@@ -200,6 +209,33 @@ export class AgentService {
     });
   }
 
+  async reportLocalTrainingMetrics(
+    agentId: string,
+    apiKeyHash: string,
+    report: LocalTrainingMetricsReport,
+  ) {
+    await this.agents.saveLocalTrainingMetrics(agentId, apiKeyHash, {
+      ...report,
+      trainedAt: new Date(report.trainedAt),
+    });
+  }
+
+  async enqueueCommand(agentId: string, command: AgentCommand, actor: HumanPrincipal) {
+    const agent = await this.getSummary(agentId, actor);
+    if (agent.signalStatus !== 'CONNECTED')
+      throw new ConflictException('Agent must be connected to receive commands.');
+    return this.commands.enqueue(agentId, command);
+  }
+
+  acknowledgeCommand(agentId: string, commandId: string, status: CommandAckDto['status']) {
+    return this.commands.acknowledge(agentId, commandId, status);
+  }
+
+  async pullMetadata(agentId: string, apiKeyHash: string) {
+    const topology = await this.getTopology(agentId, { apiKeyHash });
+    return { ...topology, pendingCommands: await this.commands.pending(agentId) };
+  }
+
   async pullTopology(agentId: string, apiKeyHash: string) {
     const servers = await this.flServers.eligibleServers(agentId);
     const graph = await this.getTopology(agentId, { apiKeyHash });
@@ -225,6 +261,8 @@ export class AgentService {
         flMode: graph.flMode,
         localTrainingEpochs: graph.localTrainingEpochs,
         localTrainingCron: graph.localTrainingCron,
+        autoLocalTrainEnabled: graph.autoLocalTrainEnabled,
+        localTraining: graph.localTraining,
         nodes,
         edge_index: graph.topology.edge_index,
         fl_servers: servers.flatMap(({ _id, name, grpcAddr }) =>
@@ -264,6 +302,8 @@ export class AgentService {
       flMode: topology.flMode,
       localTrainingEpochs: topology.localTrainingEpochs,
       localTrainingCron: topology.localTrainingCron,
+      autoLocalTrainEnabled: topology.autoLocalTrainEnabled ?? true,
+      localTraining: topology.localTraining,
       schemaVersion: topology.schemaVersion,
       nodes: topology.nodes.map(
         ({
@@ -390,10 +430,22 @@ export class AgentService {
       return {
         agentId,
         flMode: patch.flMode ?? agent.flMode ?? 'PUBLIC',
+        autoLocalTrainEnabled:
+          patch.autoLocalTrainEnabled ?? agent.autoLocalTrainEnabled ?? true,
         localTrainingEpochs:
           patch.localTrainingEpochs ??
           agent.localTrainingEpochs ??
           DEFAULT_LOCAL_TRAINING_EPOCHS,
+        localTraining: {
+          enforceMinBuckets:
+            patch.localTraining?.enforceMinBuckets ??
+            agent.localTraining?.enforceMinBuckets ??
+            DEFAULT_LOCAL_TRAINING_BUCKETS.enforceMinBuckets,
+          minTrainingBuckets:
+            patch.localTraining?.minTrainingBuckets ??
+            agent.localTraining?.minTrainingBuckets ??
+            DEFAULT_LOCAL_TRAINING_BUCKETS.minTrainingBuckets,
+        },
         localTrainingCron:
           patch.localTrainingCron ??
           agent.localTrainingCron ??

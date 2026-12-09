@@ -9,7 +9,7 @@ import {
   quotaAgentStatuses,
 } from './entities/agent.entity.js';
 
-import type { TrainingMetrics } from './training-metrics.js';
+import type { LocalTrainingMetrics, TrainingMetrics } from './training-metrics.js';
 
 @Injectable()
 export class AgentRepository {
@@ -105,6 +105,8 @@ export class AgentRepository {
         flMode: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
+        autoLocalTrainEnabled: 1,
+        localTraining: 1,
         status: 1,
         managedNodes: 1,
         monitoringSince: 1,
@@ -112,6 +114,7 @@ export class AgentRepository {
         lastSeenAt: 1,
         schemaVersion: 1,
         latestTrainingMetrics: 1,
+        localTrainingHistory: 1,
         lastSubmissions: 1,
         nodeMonitoringSince: 1,
         createdAt: 1,
@@ -137,6 +140,8 @@ export class AgentRepository {
           flMode: 1,
           localTrainingEpochs: 1,
           localTrainingCron: 1,
+          autoLocalTrainEnabled: 1,
+          localTraining: 1,
           managedNodes: 1,
           createdAt: 1,
           monitoringSince: 1,
@@ -245,6 +250,32 @@ export class AgentRepository {
     );
   }
 
+  async saveLocalTrainingMetrics(
+    agentId: string,
+    apiKeyHash: string,
+    report: LocalTrainingMetrics,
+  ) {
+    await this.agents.updateOne(
+      {
+        _id: agentId,
+        apiKeyHash,
+        status: { $in: activeAgentStatuses },
+        'localTrainingHistory.trainedAt': { $ne: report.trainedAt },
+      },
+      {
+        $push: {
+          localTrainingHistory: {
+            $each: [report],
+            $sort: { trainedAt: -1 },
+            $slice: 50,
+          },
+        },
+        $max: { lastSeenAt: new Date() },
+      },
+      { timestamps: false },
+    );
+  }
+
   async replaceKey(
     agentId: string,
     ownerId: string | undefined,
@@ -334,13 +365,26 @@ export class AgentRepository {
     agentId: string,
     patch: Pick<
       AgentEntity,
-      'flMode' | 'localTrainingEpochs' | 'localTrainingCron'
+      | 'flMode'
+      | 'localTrainingEpochs'
+      | 'localTrainingCron'
+      | 'autoLocalTrainEnabled'
+      | 'localTraining'
     >,
     session: ClientSession,
   ) {
+    const { localTraining, ...settings } = patch;
     await this.agents.updateOne(
       { _id: agentId },
-      { $set: patch },
+      { $set: {
+        ...settings,
+        ...(localTraining?.enforceMinBuckets !== undefined && {
+          'localTraining.enforceMinBuckets': localTraining.enforceMinBuckets,
+        }),
+        ...(localTraining?.minTrainingBuckets !== undefined && {
+          'localTraining.minTrainingBuckets': localTraining.minTrainingBuckets,
+        }),
+      } },
       { session, runValidators: true },
     );
   }

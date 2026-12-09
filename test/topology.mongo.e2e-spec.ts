@@ -212,6 +212,45 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await app.close();
   });
 
+  it('syncs bucket settings and delivers commands only to the addressed agent', async () => {
+    const first = await provision();
+    const second = await provision();
+    const path = `/agents/${first.agentId}`;
+    const poll = () => http().get('/api/agents/me/topology').set('x-api-key', first.apiKey);
+    const metadata = (agent: Provisioned) =>
+      http().get('/api/agents/me/metadata').set('x-api-key', agent.apiKey);
+    const enqueue = () => http().post(`${path}/commands`).auth(collaborator, { type: 'bearer' });
+    const payload = { command: 'FORCE_TRAIN' };
+    await enqueue().send(payload).expect(409);
+    const initial = await poll().expect(200);
+    expect(initial.body.localTraining).toEqual({ enforceMinBuckets: true, minTrainingBuckets: 96 });
+
+    const localTraining = { enforceMinBuckets: false, minTrainingBuckets: 16 };
+    const patch = () => http().patch(`${path}/config`).auth(collaborator, { type: 'bearer' });
+    await patch().send({ localTraining: { minTrainingBuckets: 16 } }).expect(200);
+    const saved = await patch().send({ localTraining: { enforceMinBuckets: false } }).expect(200);
+    expect(saved.body.localTraining).toEqual(localTraining);
+    const updated = await poll().set('If-None-Match', initial.headers.etag).expect(200);
+    expect(updated.body.localTraining).toEqual(localTraining);
+    await poll().set('If-None-Match', updated.headers.etag).expect(304);
+
+    await enqueue().send({ command: 'INVALID_COMMAND' }).expect(400);
+    const queued = await enqueue().send(payload).expect(202);
+    const { commandId, expiresAt } = queued.body;
+    expect(queued.body.status).toBe('PENDING');
+    expect((await metadata(first).expect(200)).body.pendingCommands).toEqual([
+      { ...payload, commandId, expiresAt },
+    ]);
+    expect((await metadata(second).expect(200)).body.pendingCommands).toEqual([]);
+
+    const ack = (agent: Provisioned) => http().post(`${path}/commands/${commandId}/ack`)
+      .set('x-api-key', agent.apiKey).send({ status: 'COMPLETED' });
+    await ack(second).expect(403);
+    await ack(first).expect(204);
+    await ack(first).expect(204);
+    expect((await metadata(first).expect(200)).body.pendingCommands).toEqual([]);
+  });
+
   it('advertises FL servers only to eligible agents and revalidates connection changes', async () => {
     const first = await provision();
     const second = await provision();
@@ -665,6 +704,41 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         .send({ flMode })
         .expect(200);
     await setMode('PRIVATE');
+    const localReportsPath = '/api/agents/me/local-training-metrics';
+    const localCompleted = {
+      status: 'completed',
+      epochs: 5,
+      samplesCount: 96,
+      trainLoss: 0.05,
+      mae: 2,
+      rmse: 3,
+      baseModelVersion: 'fl-r2',
+      trainedAt: '2026-01-01T02:00:00.000Z',
+    };
+    const localSkipped = {
+      status: 'skipped',
+      epochs: 0,
+      samplesCount: 0,
+      baseModelVersion: 'fl-r2',
+      trainedAt: '2026-01-02T02:00:00.000Z',
+    };
+    await http().post(localReportsPath).send(localSkipped).expect(401);
+    for (const run of [localSkipped, localCompleted, localSkipped]) {
+      await http()
+        .post(localReportsPath)
+        .set('x-api-key', agent.apiKey)
+        .send(run)
+        .expect(204);
+    }
+    await http()
+      .get(`/agents/${agent.agentId}`)
+      .auth(collaborator, { type: 'bearer' })
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body.latestFederatedTraining).toEqual(report);
+        expect(body.latestLocalTraining).toEqual(localSkipped);
+        expect(body.localTrainingHistory).toEqual([localSkipped, localCompleted]);
+      });
     await http()
       .get(`/agents/${agent.agentId}/nodes`)
       .set('x-api-key', agent.apiKey)

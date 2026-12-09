@@ -12,6 +12,7 @@ import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
   DEFAULT_LOCAL_TRAINING_CRON,
+  DEFAULT_LOCAL_TRAINING_BUCKETS,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../entities/node.entity.js';
 import { buildAgentTopology } from '../../control-plane/agents/agent-topology.js';
@@ -224,6 +225,8 @@ export class MongoRegistrationRepository implements OnModuleInit {
             agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
           localTrainingCron:
             agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
+          autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
+          localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS, ...agent.localTraining },
           schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
           managedNodes,
           nodes: agent.managedNodes,
@@ -260,6 +263,8 @@ export class MongoRegistrationRepository implements OnModuleInit {
         flMode: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
+        autoLocalTrainEnabled: 1,
+        localTraining: 1,
         nodeAliases: 1,
         connections: 1,
         topology: 1,

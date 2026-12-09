@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -25,8 +26,6 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import {
   draftAgentSchema,
-  agentConfigSchema,
-  type AgentConfigDto,
   draftNodeSchema,
   nodeNameSchema,
   pathSchema,
@@ -48,6 +47,8 @@ import {
   Roles,
   type HumanRequest,
 } from '../identity/guards/human-auth.guard.js';
+import { AgentConfigDto } from './agent-config.dto.js';
+import { CommandAckDto, CreateAgentCommandDto } from './agent-command.dto.js';
 import { AgentService } from './agent.service.js';
 import { uuid } from '../../common/uuid.schema.js';
 import {
@@ -58,6 +59,8 @@ import { MACHINE_API } from '../rate-limit/rate-limit.metadata.js';
 
 import { MachineApi, type MachineRequest } from './guards/api-key.guard.js';
 import {
+  localTrainingMetricsSchema,
+  type LocalTrainingMetricsReport,
   trainingMetricsSchema,
   type TrainingMetricsReport,
 } from './training-metrics.js';
@@ -158,13 +161,28 @@ export class AgentsController {
     return this.agents.cancelDraft(agentId, request.user);
   }
 
-  @Patch(':agentId/config')
-  @UsePipes(StandardSchemaValidationPipe)
-  updateConfig(
+  @Post(':agentId/commands')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.ACCEPTED)
+  enqueueCommand(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
-    @Body({ schema: agentConfigSchema }) body: AgentConfigDto,
+    @Body(validateDto(CreateAgentCommandDto)) body: CreateAgentCommandDto,
     @Req() request: HumanRequest,
   ) {
+    return this.agents.enqueueCommand(agentId, body.command, request.user);
+  }
+
+  @Patch(':agentId/config')
+  updateConfig(
+    @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Body(validateDto(AgentConfigDto)) body: AgentConfigDto,
+    @Req() request: HumanRequest,
+  ) {
+    const { localTraining, ...settings } = body;
+    if (localTraining && Object.values(localTraining).every((value) => value === undefined))
+      throw new BadRequestException('Provide at least one local training setting.');
+    if (!localTraining && Object.values(settings).every((value) => value === undefined))
+      throw new BadRequestException('Provide at least one agent setting.');
     return this.agents.updateConfig(agentId, body, request.user);
   }
 
@@ -275,6 +293,19 @@ export class AgentsController {
 export class AgentNodesController {
   constructor(@Inject(AgentService) private readonly agents: AgentService) {}
 
+  @Post(':agentId/commands/:commandId/ack')
+  @MachineApi()
+  @HttpCode(HttpStatus.NO_CONTENT)
+  acknowledgeCommand(
+    @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
+    @Param('commandId', new ParseUUIDPipe({ version: '4' })) commandId: string,
+    @Body(validateDto(CommandAckDto)) body: CommandAckDto,
+    @Req() request: MachineRequest,
+  ) {
+    if (request.agentId !== agentId) throw new ForbiddenException();
+    return this.agents.acknowledgeCommand(agentId, commandId, body.status);
+  }
+
   @Post(':agentId/training-metrics')
   @MachineApi()
   @UsePipes(StandardSchemaValidationPipe)
@@ -315,13 +346,26 @@ export class AgentNodesController {
 export class AgentTopologyPullController {
   constructor(@Inject(AgentService) private readonly agents: AgentService) {}
 
+  @Post('local-training-metrics')
+  @MachineApi()
+  @UsePipes(StandardSchemaValidationPipe)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  reportLocalTrainingMetrics(
+    @Body({ schema: localTrainingMetricsSchema }) report: LocalTrainingMetricsReport,
+    @Req() request: MachineRequest,
+  ) {
+    return this.agents.reportLocalTrainingMetrics(
+      request.agentId,
+      request.apiKeyHash,
+      report,
+    );
+  }
+
   @Get('metadata')
   @MachineApi()
   @Header('Cache-Control', 'no-store')
   metadata(@Req() request: MachineRequest) {
-    return this.agents.getTopology(request.agentId, {
-      apiKeyHash: request.apiKeyHash,
-    });
+    return this.agents.pullMetadata(request.agentId, request.apiKeyHash);
   }
 
   @Get('topology')

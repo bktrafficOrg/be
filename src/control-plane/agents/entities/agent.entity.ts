@@ -1,15 +1,20 @@
-import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { Prop, raw, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type HydratedDocument } from 'mongoose';
 import { UserEntity } from '../../identity/entities/user.entity.js';
 import { NodeEntity } from '../../../topology/entities/node.entity.js';
 import type { StoredAgentTopology } from '../agent-topology.js';
 
-import type { TrainingMetrics } from '../training-metrics.js';
+import type { LocalTrainingMetrics, TrainingMetrics } from '../training-metrics.js';
 
 import { DEFAULT_SCHEMA_VERSION } from '../../../common/schema-version.js';
 
 export const DEFAULT_LOCAL_TRAINING_EPOCHS = 5;
 export const DEFAULT_LOCAL_TRAINING_CRON = '0 3 * * *';
+
+export const DEFAULT_LOCAL_TRAINING_BUCKETS = {
+  enforceMinBuckets: true,
+  minTrainingBuckets: 96,
+};
 
 export const flModes = ['PUBLIC', 'PRIVATE'] as const;
 export type FlMode = (typeof flModes)[number];
@@ -96,6 +101,17 @@ export class AgentEntity {
   @Prop({ type: String, default: DEFAULT_LOCAL_TRAINING_CRON })
   localTrainingCron?: string;
 
+  @Prop({ type: Boolean, default: true })
+  autoLocalTrainEnabled?: boolean;
+
+  @Prop(raw({
+    enforceMinBuckets: { type: Boolean, default: true },
+    minTrainingBuckets: {
+      type: Number, default: 96, min: 1, max: 10000, validate: Number.isInteger,
+    },
+  }))
+  localTraining?: Partial<typeof DEFAULT_LOCAL_TRAINING_BUCKETS>;
+
   @Prop({
     type: String,
     enum: AgentStatus,
@@ -151,6 +167,9 @@ export class AgentEntity {
 
   @Prop({ type: MongooseSchema.Types.Mixed })
   latestTrainingMetrics?: TrainingMetrics;
+
+  @Prop({ type: [MongooseSchema.Types.Mixed], default: undefined })
+  localTrainingHistory?: LocalTrainingMetrics[];
 
   declare createdAt?: Date;
 }

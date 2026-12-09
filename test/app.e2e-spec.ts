@@ -18,6 +18,9 @@ import {
   AccessPolicy,
   defaultFlConfig,
 } from '../src/control-plane/fl/fl-config.js';
+import { AgentCommandRepository } from '../src/control-plane/agents/agent-command.repository.js';
+import { DEFAULT_LOCAL_TRAINING_BUCKETS } from '../src/control-plane/agents/entities/agent.entity.js';
+import { AgentCommand, CommandResult } from '../src/control-plane/agents/agent-command.dto.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
@@ -137,6 +140,8 @@ describe('Topology HTTP API', () => {
         },
         unregister: async (agentId: string) => agents.delete(agentId),
       })
+      .overrideProvider(AgentCommandRepository)
+      .useValue({ pending: vi.fn().mockResolvedValue([]) })
       .overrideProvider(RedisCoverageCache)
       .useValue({ get: async () => undefined, set: async () => undefined });
     for (const entity of [
@@ -219,6 +224,8 @@ describe('Topology HTTP API', () => {
       flMode: 'PUBLIC',
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
+      autoLocalTrainEnabled: true,
+      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS },
       nodes: {
         0: {
           id: secondAgentId,
@@ -270,11 +277,13 @@ describe('Topology HTTP API', () => {
       roadClass: undefined,
       lengthM: undefined,
     };
-    const graph = {
+    const graph: Awaited<ReturnType<AgentService['getTopology']>> = {
       agentId: firstAgentId,
       flMode: 'PUBLIC',
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
+      autoLocalTrainEnabled: true,
+      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS },
       schemaVersion: 'v1',
       nodes: [details],
       connections: [],
@@ -282,7 +291,7 @@ describe('Topology HTTP API', () => {
         nodes: { 0: { id: node.id, name: node.name } },
         edge_index: [[], []],
       },
-    } satisfies Awaited<ReturnType<AgentService['getTopology']>>;
+    };
     const getTopology = vi
       .spyOn(app.get(AgentService), 'getTopology')
       .mockResolvedValue(graph);
@@ -310,13 +319,21 @@ describe('Topology HTTP API', () => {
       .expect(200, topology);
     graph.localTrainingEpochs = topology.localTrainingEpochs = 7;
     graph.localTrainingCron = topology.localTrainingCron = '15 4 * * *';
+    graph.autoLocalTrainEnabled = topology.autoLocalTrainEnabled = false;
     const configChanged = await get()
       .set('If-None-Match', nodeChanged.headers.etag)
       .expect(200, topology);
     expect(configChanged.headers.etag).not.toBe(nodeChanged.headers.etag);
     await request(app.getHttpServer())
       .get('/api/agents/me/metadata')
-      .expect(200, JSON.parse(JSON.stringify(graph)));
+      .expect(200, JSON.parse(JSON.stringify({ ...graph, pendingCommands: [] })));
+    graph.localTraining = topology.localTraining = {
+      enforceMinBuckets: false, minTrainingBuckets: 24,
+    };
+    const bucketConfigChanged = await get()
+      .set('If-None-Match', configChanged.headers.etag)
+      .expect(200, topology);
+    expect(bucketConfigChanged.headers.etag).not.toBe(configChanged.headers.etag);
     server.grpcAddr = 'fl.example:50051';
     topology.fl_servers[0].grpc_addr = server.grpcAddr;
     await get()
@@ -334,6 +351,8 @@ describe('Topology HTTP API', () => {
         localTrainingEpochs: agentId === firstAgentId ? 3 : 9,
         localTrainingCron:
           agentId === firstAgentId ? '0 3 * * *' : '15 4 * * *',
+        autoLocalTrainEnabled: agentId === firstAgentId,
+        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
         schemaVersion: 'v1',
         managedNodes: [],
         nodes: [],
@@ -356,6 +375,7 @@ describe('Topology HTTP API', () => {
         flMode: 'PRIVATE',
         localTrainingEpochs,
         localTrainingCron,
+        autoLocalTrainEnabled: agentId === firstAgentId,
       });
     }
     expect(servers).not.toHaveBeenCalled();
@@ -385,16 +405,20 @@ describe('Topology HTTP API', () => {
         flMode: 'PUBLIC',
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
+        autoLocalTrainEnabled: false,
+        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
       });
     const patch = () =>
       request(app.getHttpServer()).patch(`/agents/${firstAgentId}/config`);
     await patch()
-      .send({ localTrainingEpochs: 7, localTrainingCron: '15 4 * * *' })
+      .send({ localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false })
       .expect(200, {
         agentId: firstAgentId,
         flMode: 'PUBLIC',
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
+        autoLocalTrainEnabled: false,
+        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
       });
     for (const value of [0, -1, 1.5, '7', null]) {
       await patch().send({ localTrainingEpochs: value }).expect(400);
@@ -403,8 +427,33 @@ describe('Topology HTTP API', () => {
     await patch().send({}).expect(400);
     expect(update).toHaveBeenCalledExactlyOnceWith(
       firstAgentId,
-      { localTrainingEpochs: 7, localTrainingCron: '15 4 * * *' },
+      { localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false },
       expect.any(Object),
+    );
+  });
+
+  it('validates commands and restricts acknowledgements to the addressed agent', async () => {
+    const commandId = randomUUID();
+    const service = app.get(AgentService);
+    const enqueue = vi.spyOn(service, 'enqueueCommand').mockResolvedValue({
+      commandId, command: AgentCommand.FORCE_AGGREGATE, status: 'PENDING', expiresAt: new Date(),
+    });
+    const acknowledge = vi.spyOn(service, 'acknowledgeCommand').mockResolvedValue();
+    const path = `/agents/${firstAgentId}/commands`;
+    const http = request(app.getHttpServer());
+
+    await http.post(path).send({ command: 'UNKNOWN' }).expect(400);
+    await http.post(path).send({ command: 'FORCE_AGGREGATE' }).expect(202);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith(
+      firstAgentId, AgentCommand.FORCE_AGGREGATE, expect.any(Object),
+    );
+    const ack = (agentId: string, status: string) =>
+      http.post(`${path}/${commandId}/ack`).set('x-api-key', agentId).send({ status });
+    await ack(firstAgentId, 'PENDING').expect(400);
+    await ack(secondAgentId, 'FAILED').expect(403);
+    await ack(firstAgentId, 'COMPLETED').expect(204);
+    expect(acknowledge).toHaveBeenCalledExactlyOnceWith(
+      firstAgentId, commandId, CommandResult.COMPLETED,
     );
   });
 
@@ -504,6 +553,31 @@ describe('Topology HTTP API', () => {
         ...report,
         timestamp: new Date(report.timestamp),
       },
+    );
+  });
+
+  it('validates local reports and saves them for the agent identified by the API key', async () => {
+    const save = vi
+      .spyOn(app.get(AgentRepository), 'saveLocalTrainingMetrics')
+      .mockResolvedValue(undefined);
+    const report = {
+      status: 'skipped',
+      epochs: 0,
+      samplesCount: 0,
+      baseModelVersion: 'scratch',
+      trainedAt: '2026-12-10T03:00:00.000Z',
+    };
+    const post = () =>
+      request(app.getHttpServer())
+        .post('/api/agents/me/local-training-metrics')
+        .set('x-api-key', secondAgentId);
+    await post().send({ ...report, agentId: firstAgentId }).expect(400);
+    expect(save).not.toHaveBeenCalled();
+    await post().send(report).expect(204);
+    expect(save).toHaveBeenCalledExactlyOnceWith(
+      secondAgentId,
+      'test-key-hash',
+      { ...report, trainedAt: new Date(report.trainedAt) },
     );
   });
 

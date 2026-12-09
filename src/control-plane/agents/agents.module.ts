@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { MongooseModule } from '@nestjs/mongoose';
+import { AgentCommandEntity, AgentCommandRepository, AgentCommandSchema } from './agent-command.repository.js';
 import { TopologyStorageModule } from '../../topology/storage/topology-storage.module.js';
 import { TopologyPlanningModule } from '../../topology/topology-planning.module.js';
 import { AuditModule } from '../audit/audit.module.js';
@@ -16,6 +18,7 @@ import { ApiKeyGuard } from './guards/api-key.guard.js';
 
 @Module({
   imports: [
+    MongooseModule.forFeature([{ name: AgentCommandEntity.name, schema: AgentCommandSchema }]),
     TopologyStorageModule,
     TopologyPlanningModule,
     AuditModule,
@@ -30,6 +33,7 @@ import { ApiKeyGuard } from './guards/api-key.guard.js';
   providers: [
     AgentAuthService,
     AgentRepository,
+    AgentCommandRepository,
     AgentService,
     ApiKeyGuard,
   ],

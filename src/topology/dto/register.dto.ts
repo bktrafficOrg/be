@@ -1,23 +1,9 @@
 import { z } from 'zod';
-import { cronSchema } from '../../common/cron.schema.js';
 import { flModes } from '../../control-plane/agents/entities/agent.entity.js';
 
 export const flModeSchema = z.enum(flModes);
 
 const localTrainingEpochsSchema = z.int().positive();
-export const agentConfigSchema = z
-  .strictObject({
-    flMode: flModeSchema.optional(),
-    localTrainingEpochs: localTrainingEpochsSchema.optional(),
-    localTrainingCron: cronSchema.optional(),
-  })
-  .refine(
-    ({ flMode, localTrainingEpochs, localTrainingCron }) =>
-      flMode !== undefined ||
-      localTrainingEpochs !== undefined ||
-      localTrainingCron !== undefined,
-  );
-export type AgentConfigDto = z.output<typeof agentConfigSchema>;
 
 const latitude = z.number().min(-90).max(90);
 const longitude = z.number().min(-180).max(180);
