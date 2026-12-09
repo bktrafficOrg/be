@@ -8,7 +8,6 @@ import {
   SetMetadata,
   UseGuards,
 } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import type { Request } from 'express';
 import { MACHINE_API } from '../../rate-limit/rate-limit.metadata.js';
 import { AgentAuthService } from '../agent-auth.service.js';
@@ -22,7 +21,7 @@ export type MachineRequest = Request & {
 export function MachineApi(...guards: Type<CanActivate>[]) {
   return applyDecorators(
     SetMetadata(MACHINE_API, true),
-    UseGuards(ThrottlerGuard, ApiKeyGuard, ...guards),
+    UseGuards(ApiKeyGuard, ...guards),
   );
 }
 

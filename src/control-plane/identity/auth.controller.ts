@@ -12,11 +12,10 @@ import {
   Req,
   Res,
   StandardSchemaValidationPipe,
-  UseGuards,
   UsePipes,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
-import { SkipThrottle, ThrottlerGuard } from '@nestjs/throttler';
+import { Throttle } from '@nestjs/throttler';
 import { parseCookie } from 'cookie';
 import type { CookieOptions, Request, Response } from 'express';
 import type { z } from 'zod';
@@ -32,7 +31,7 @@ import { UsersService } from './users.service.js';
 const REFRESH_COOKIE = 'refresh_token';
 
 @Controller('auth')
-@UseGuards(ThrottlerGuard)
+@Throttle({ default: { limit: 10, ttl: 60_000 } })
 export class AuthController {
   private readonly googleEnabled: boolean;
   private readonly refreshCookie: CookieOptions;
@@ -67,7 +66,6 @@ export class AuthController {
   }
 
   @Get('providers')
-  @SkipThrottle()
   providers() {
     return { google: this.googleEnabled };
   }

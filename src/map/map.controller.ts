@@ -5,11 +5,9 @@ import {
   Inject,
   Query,
   StandardSchemaValidationPipe,
-  UseGuards,
   UsePipes,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
-import { ThrottlerGuard } from '@nestjs/throttler';
 import { z } from 'zod';
 import { uuid } from '../common/uuid.schema.js';
 import { applicationConfig } from '../config/application.config.js';
@@ -50,7 +48,6 @@ export class MapController {
 
   @Get('search')
   @Header('Cache-Control', 'no-store')
-  @UseGuards(ThrottlerGuard)
   @UsePipes(StandardSchemaValidationPipe)
   search(
     @Query('q', { schema: z.string().trim().min(1).max(200) }) query: string,

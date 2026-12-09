@@ -2,7 +2,7 @@ import { Test } from '@nestjs/testing';
 import type { ExecutionContext, INestApplication } from '@nestjs/common';
 import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
 import { RedisRateLimitStorage } from '../src/control-plane/rate-limit/rate-limit.module.js';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerStorageService } from '@nestjs/throttler';
 import { Mongoose } from 'mongoose';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
@@ -13,6 +13,8 @@ import {
   parseApplicationConfig,
 } from '../src/config/application.config.js';
 import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
+import { FlService } from '../src/control-plane/fl/fl.service.js';
+import { AccessPolicy, defaultFlConfig } from '../src/control-plane/fl/fl-config.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
@@ -72,9 +74,7 @@ describe('Topology HTTP API', () => {
       .overrideProvider(getConnectionToken())
       .useValue(new Mongoose().createConnection())
       .overrideProvider(RedisRateLimitStorage)
-      .useValue({})
-      .overrideGuard(ThrottlerGuard)
-      .useValue({ canActivate: () => true })
+      .useValue(new ThrottlerStorageService())
       .overrideGuard(ApiKeyGuard)
       .useValue({
         canActivate: (context: ExecutionContext) => {
@@ -206,11 +206,12 @@ describe('Topology HTTP API', () => {
   });
 
   it('returns the authenticated topology and revalidates its ETag', async () => {
-    const topology: Awaited<ReturnType<AgentService['pullTopology']>> = {
+    const topology: Awaited<
+      ReturnType<AgentService['pullTopology']>
+    >['topology'] = {
       agentId: firstAgentId,
       schemaVersion: 'v1',
       flMode: 'PUBLIC',
-      flServerAddr: 'fl.example:50051',
       nodes: {
         0: {
           id: secondAgentId,
@@ -221,23 +222,147 @@ describe('Topology HTTP API', () => {
         },
       },
       edge_index: [[], []],
+      fl_servers: [
+        { id: secondAgentId, name: 'FL', grpc_addr: 'fl.example:443' },
+      ],
     };
-    const pull = vi
-      .spyOn(app.get(AgentService), 'pullTopology')
-      .mockResolvedValue(topology);
+    const server: Awaited<ReturnType<FlRepository['eligibleServers']>>[number] = {
+      __v: 0,
+      _id: secondAgentId,
+      name: 'FL',
+      grpcAddr: 'fl.example:443',
+      updatedAt: new Date(0),
+      accessPolicy: AccessPolicy.ACCEPT_ALL,
+      whitelistedAgentIds: [],
+      apiKeyHash: 'test-hash',
+      training_enabled: false,
+      configVersion: 1,
+      appliedConfigVersion: 0,
+      lastHeartbeat: null,
+      currentRoundStatus: null,
+      currentRoundId: null,
+      currentModelVersion: null,
+      validClientsCount: 0,
+      config: defaultFlConfig,
+    };
+    vi.spyOn(app.get(FlRepository), 'eligibleServers').mockResolvedValue([
+      server,
+    ]);
+    const node = topology.nodes[0];
+    const details = {
+      nodeId: node.id,
+      id: node.id,
+      name: node.name,
+      coordinates: [],
+      freeFlowSpeed: node.freeFlowSpeed,
+      freeFlowVersion: node.freeFlowVersion,
+      matched: undefined,
+      freeFlowNeedsReview: undefined,
+      speedLimit: undefined,
+      roadClass: undefined,
+      lengthM: undefined,
+    };
+    const getTopology = vi
+      .spyOn(app.get(AgentService), 'getTopology')
+      .mockResolvedValue({
+        agentId: firstAgentId,
+        flMode: 'PUBLIC',
+        schemaVersion: 'v1',
+        nodes: [details],
+        connections: [],
+        topology: {
+          nodes: { 0: { id: node.id, name: node.name } },
+          edge_index: [[], []],
+        },
+      });
     const get = () =>
       request(app.getHttpServer()).get('/api/agents/me/topology');
-    const initial = await get().expect(200, topology);
-    expect(pull).toHaveBeenCalledWith(firstAgentId, 'test-key-hash');
+    const initial = await get()
+      .expect('X-RateLimit-Limit', '120')
+      .expect(200, topology);
+    expect(getTopology).toHaveBeenCalledWith(firstAgentId, {
+      apiKeyHash: 'test-key-hash',
+    });
     expect(initial.headers.etag).toMatch(/^".+"$/);
     await get()
       .set('If-None-Match', `W/${initial.headers.etag}`)
       .expect(304, '');
-    topology.nodes[0].freeFlowSpeed = 50;
+    server.updatedAt = new Date(1);
     const updated = await get()
       .set('If-None-Match', initial.headers.etag)
       .expect(200, topology);
     expect(updated.headers.etag).not.toBe(initial.headers.etag);
+    details.freeFlowSpeed = 50;
+    node.freeFlowSpeed = 50;
+    const nodeChanged = await get()
+      .set('If-None-Match', updated.headers.etag)
+      .expect(200, topology);
+    server.grpcAddr = 'fl.example:50051';
+    topology.fl_servers[0].grpc_addr = server.grpcAddr;
+    await get()
+      .set('If-None-Match', nodeChanged.headers.etag)
+      .expect(200, topology);
+  });
+
+  it('applies distinct limits to dashboard requests, authentication, and key rotation', async () => {
+    const rotate = vi
+      .spyOn(app.get(AgentService), 'rotateKey')
+      .mockResolvedValue({ agentId: firstAgentId, apiKey: 'rotated-test-key' });
+    const http = request(app.getHttpServer());
+    for (let count = 0; count < 10; count++) {
+      await http
+        .post('/auth/login')
+        .send({})
+        .expect('X-RateLimit-Limit', '10')
+        .expect(400);
+      await http
+        .post(`/agents/${firstAgentId}/rotate-key`)
+        .expect('X-RateLimit-Limit', '10')
+        .expect(200);
+    }
+    await http.post('/auth/login').send({}).expect(429);
+    await http.post(`/agents/${firstAgentId}/rotate-key`).expect(429);
+    expect(rotate).toHaveBeenCalledTimes(10);
+    vi.spyOn(app.get(FlRepository), 'activeSchemaVersions').mockResolvedValue([]);
+    for (let count = 0; count < 120; count++) {
+      await http.get('/fl/status').expect('X-RateLimit-Limit', '120').expect(200);
+    }
+    await http.get('/fl/status').expect(429);
+  });
+
+  it('validates FL server connection patches before updating settings', async () => {
+    const details = {
+      serverId: secondAgentId,
+      name: 'FL',
+      grpcAddr: null,
+      accessPolicy: AccessPolicy.WHITELIST,
+      whitelistedAgentIds: [firstAgentId],
+    };
+    const update = vi
+      .spyOn(app.get(FlService), 'updateConnection')
+      .mockResolvedValue(details);
+    const patch = () =>
+      request(app.getHttpServer()).patch(
+        `/admin/fl-servers/${secondAgentId}/connection`,
+      );
+    for (const invalid of [
+      { grpcAddr: 123 },
+      { accessPolicy: 'MANUAL' },
+      { accessPolicy: null },
+      { whitelistedAgentIds: [123] },
+      { whitelistedAgentIds: null },
+      { training_enabled: true },
+    ]) {
+      await patch().send(invalid).expect(400);
+    }
+    expect(update).not.toHaveBeenCalled();
+    const settings = {
+      grpcAddr: null,
+      accessPolicy: AccessPolicy.WHITELIST,
+      whitelistedAgentIds: [firstAgentId],
+    };
+    await patch().send(settings).expect(200, details);
+    expect(update).toHaveBeenCalledWith(secondAgentId, settings, actor);
   });
 
   it('accepts training metrics only for the authenticated agent', async () => {

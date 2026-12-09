@@ -23,13 +23,14 @@ import { UserRole } from '../identity/entities/user.entity.js';
 import type { HumanPrincipal } from '../identity/guards/human-auth.guard.js';
 import { UsersService } from '../identity/users.service.js';
 import {
+  AccessPolicy,
   defaultFlConfig,
   flConfigSchema,
   type AdmissionMode,
   type FlConfigPatch,
   type FlConfigSnapshot,
 } from './fl-config.js';
-import type { FlHeartbeatDto } from './fl.dto.js';
+import type { FlConnectionPatchDto, FlHeartbeatDto } from './fl.dto.js';
 import type { FlServerEntity } from './fl.entities.js';
 import { FlRepository } from './fl.repository.js';
 
@@ -55,6 +56,16 @@ function snapshot(server: FlServerEntity): FlConfigSnapshot {
     training_enabled: server.training_enabled,
     admissionMode: server.admissionMode ?? 'ACCEPT_ALL',
     ...server.config,
+  };
+}
+
+function connectionDetails(server: FlServerEntity) {
+  return {
+    serverId: server._id,
+    name: server.name,
+    grpcAddr: server.grpcAddr ?? null,
+    accessPolicy: server.accessPolicy ?? AccessPolicy.ACCEPT_ALL,
+    whitelistedAgentIds: server.whitelistedAgentIds ?? [],
   };
 }
 
@@ -142,6 +153,55 @@ export class FlService {
     const server = await this.repository.findServer(serverId);
     if (!server) throw new NotFoundException('FL server not found.');
     return { serverId, ...snapshot(server) };
+  }
+
+  async getDetails(serverId: string) {
+    const server = await this.repository.findServer(serverId);
+    if (!server) throw new NotFoundException('FL server not found.');
+    return connectionDetails(server);
+  }
+
+  async updateConnection(
+    serverId: string,
+    patch: FlConnectionPatchDto,
+    actor: HumanPrincipal,
+  ) {
+    return this.repository.transact(async (session) => {
+      await this.users.requireCurrentRole(
+        actor.userId,
+        UserRole.ADMIN,
+        session,
+        actor.authVersion,
+      );
+      const settings: Partial<FlConnectionPatchDto> = {};
+      if (patch.grpcAddr !== undefined)
+        settings.grpcAddr = patch.grpcAddr?.trim() || null;
+      if (patch.accessPolicy !== undefined)
+        settings.accessPolicy = patch.accessPolicy;
+      if (patch.whitelistedAgentIds !== undefined)
+        settings.whitelistedAgentIds = [
+          ...new Set(patch.whitelistedAgentIds),
+        ].sort();
+
+      const hasChanges = Object.keys(settings).length > 0;
+      const server = hasChanges
+        ? await this.repository.updateConnection(serverId, settings, session)
+        : await this.repository.findServer(serverId, session);
+      if (!server) throw new NotFoundException('FL server not found.');
+      if (hasChanges) {
+        await this.audit.append(
+          {
+            actorId: actor.userId,
+            actorType: ActorType.HUMAN,
+            action: 'FL_SERVER_CONNECTION_UPDATED',
+            targetId: serverId,
+            metadata: settings,
+          },
+          session,
+        );
+      }
+      return connectionDetails(server);
+    });
   }
 
   async remove(serverId: string, actor: HumanPrincipal) {
@@ -387,6 +447,15 @@ export class FlService {
       throw new ForbiddenException({
         code: 'AGENT_PRIVATE_MODE',
         message: 'Agent is configured in PRIVATE local-only mode',
+      });
+    }
+    if (
+      server.accessPolicy === AccessPolicy.WHITELIST &&
+      !server.whitelistedAgentIds?.includes(agent.agentId)
+    ) {
+      throw new ForbiddenException({
+        code: 'FL_AGENT_NOT_WHITELISTED',
+        message: 'Agent is not on the FL server whitelist',
       });
     }
     if (

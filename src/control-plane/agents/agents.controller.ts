@@ -22,6 +22,7 @@ import {
   ForbiddenException,
   SetMetadata,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   draftAgentSchema,
   flModeSchema,
@@ -132,6 +133,7 @@ export class AgentsController {
   }
 
   @Put(':agentId/status')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @UsePipes(StandardSchemaValidationPipe)
   @Header('Cache-Control', 'no-store')
   setEnabled(
@@ -145,6 +147,7 @@ export class AgentsController {
   }
 
   @Delete(':agentId')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.USER)
   @HttpCode(HttpStatus.NO_CONTENT)
   cancelDraft(
@@ -227,6 +230,7 @@ export class AgentsController {
   }
 
   @Post(':agentId/rotate-key')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
   rotateKey(
@@ -237,6 +241,7 @@ export class AgentsController {
   }
 
   @Post(':agentId/routes')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.USER)
   @UsePipes(StandardSchemaValidationPipe)
   @HttpCode(HttpStatus.OK)
@@ -251,6 +256,7 @@ export class AgentsController {
   }
 
   @Post()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @UsePipes(StandardSchemaValidationPipe)
   @Roles(UserRole.USER)
   @Header('Cache-Control', 'no-store')
@@ -316,12 +322,15 @@ export class AgentTopologyPullController {
     @Headers('if-none-match') ifNoneMatch: string | undefined,
     @Res() response: Response,
   ) {
-    const topology = await this.agents.pullTopology(
+    const { topology, flServerRevisions } = await this.agents.pullTopology(
       request.agentId,
       request.apiKeyHash,
     );
     const body = JSON.stringify(topology);
-    const version = createHash('sha256').update(body).digest('base64url');
+    const version = createHash('sha256')
+      .update(body)
+      .update(JSON.stringify(flServerRevisions))
+      .digest('base64url');
     const etag = `"${version}"`;
     response.set({ ETag: etag, 'Cache-Control': 'private, no-cache' });
     response.vary('x-api-key');

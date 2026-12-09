@@ -18,6 +18,7 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { validateDto } from '../../common/validate-dto.pipe.js';
 import { AfterCursorDto } from '../../common/after-cursor.dto.js';
@@ -44,6 +45,7 @@ export class UsersController {
   }
 
   @Post()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.ADMIN)
   @UsePipes(StandardSchemaValidationPipe)
   createUser(
@@ -61,6 +63,7 @@ export class UsersController {
   }
 
   @Patch('me')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @UsePipes(StandardSchemaValidationPipe)
   @Header('Cache-Control', 'no-store')
   updateProfile(
@@ -76,6 +79,7 @@ export class UsersController {
   }
 
   @Delete('me')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.USER)
   @HttpCode(HttpStatus.NO_CONTENT)
   deleteOwnAccount(@Req() request: HumanRequest) {
@@ -87,6 +91,7 @@ export class UsersController {
   }
 
   @Delete(':userId')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
   deleteUser(
@@ -97,6 +102,7 @@ export class UsersController {
   }
 
   @Put(':userId/status')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Roles(UserRole.ADMIN)
   updateStatus(
     @Param('userId', new ParseUUIDPipe({ version: '4' })) userId: string,

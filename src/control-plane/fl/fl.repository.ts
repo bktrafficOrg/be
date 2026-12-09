@@ -6,7 +6,7 @@ import {
   type Connection,
   type Model,
 } from 'mongoose';
-import type { FlConfig } from './fl-config.js';
+import { AccessPolicy, type FlConfig } from './fl-config.js';
 import {
   FlConfigAuditEntity,
   FlRoundHistoryEntity,
@@ -86,6 +86,44 @@ export class FlRepository implements OnModuleInit {
     return this.servers
       .findById(serverId)
       .session(session ?? null)
+      .lean()
+      .exec();
+  }
+
+  eligibleServers(agentId: string) {
+    return this.servers
+      .find({
+        grpcAddr: /\S/,
+        $or: [
+          { accessPolicy: AccessPolicy.ACCEPT_ALL },
+          { accessPolicy: { $exists: false } },
+          {
+            accessPolicy: AccessPolicy.WHITELIST,
+            whitelistedAgentIds: agentId,
+          },
+        ],
+      })
+      .select('_id name grpcAddr accessPolicy whitelistedAgentIds updatedAt')
+      .sort({ _id: 1 })
+      .lean()
+      .exec();
+  }
+
+  updateConnection(
+    serverId: string,
+    settings: Pick<
+      FlServerEntity,
+      'grpcAddr' | 'accessPolicy' | 'whitelistedAgentIds'
+    >,
+    session: ClientSession,
+  ) {
+    // Heartbeats and training settings do not change the advertised connection.
+    return this.servers
+      .findByIdAndUpdate(
+        serverId,
+        { $set: settings, $currentDate: { updatedAt: true } },
+        { session, returnDocument: 'after', runValidators: true },
+      )
       .lean()
       .exec();
   }

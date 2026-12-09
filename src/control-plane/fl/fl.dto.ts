@@ -1,12 +1,59 @@
 import { schemaVersionSchema } from '../../common/schema-version.js';
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
+import {
+  IsArray,
+  IsEnum,
+  IsOptional,
+  IsString,
+  ValidateIf,
+} from 'class-validator';
 import { z } from 'zod';
 import {
+  AccessPolicy,
   admissionModeSchema,
   admissionModes,
   type AdmissionMode,
   QualityGateMode,
 } from './fl-config.js';
+
+export class FlConnectionPatchDto {
+  @ApiPropertyOptional({
+    type: String,
+    nullable: true,
+    example: 'fl-grpc.bktraffic.online:443',
+  })
+  @IsOptional()
+  @IsString()
+  grpcAddr?: string | null;
+
+  @ApiPropertyOptional({ enum: AccessPolicy })
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsEnum(AccessPolicy)
+  accessPolicy?: AccessPolicy;
+
+  @ApiPropertyOptional({ type: [String] })
+  @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsArray()
+  @IsString({ each: true })
+  whitelistedAgentIds?: string[];
+}
+
+export class FlServerDetailDto {
+  @ApiProperty({ format: 'uuid' })
+  serverId: string;
+
+  @ApiProperty()
+  name: string;
+
+  @ApiProperty({ type: String, nullable: true })
+  grpcAddr: string | null;
+
+  @ApiProperty({ enum: AccessPolicy })
+  accessPolicy: AccessPolicy;
+
+  @ApiProperty({ type: [String] })
+  whitelistedAgentIds: string[];
+}
 
 export const createFlServerSchema = z.strictObject({
   name: z.string().trim().min(1).max(120),

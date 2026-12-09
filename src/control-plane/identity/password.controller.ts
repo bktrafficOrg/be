@@ -11,7 +11,7 @@ import {
   UseGuards,
   UsePipes,
 } from '@nestjs/common';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import {
   HumanAuthGuard,
@@ -34,7 +34,7 @@ const resetSchema = z.union([
 ]);
 
 @Controller('auth/password')
-@UseGuards(ThrottlerGuard)
+@Throttle({ default: { limit: 10, ttl: 60_000 } })
 @UsePipes(StandardSchemaValidationPipe)
 export class PasswordController {
   constructor(

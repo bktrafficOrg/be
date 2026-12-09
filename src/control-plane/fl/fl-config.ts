@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+export enum AccessPolicy {
+  ACCEPT_ALL = 'ACCEPT_ALL',
+  WHITELIST = 'WHITELIST',
+}
+
 export enum QualityGateMode {
   ABSOLUTE = 'ABSOLUTE',
   RATIO = 'RATIO',

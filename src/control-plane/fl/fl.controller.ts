@@ -21,7 +21,9 @@ import {
   StandardSchemaValidationPipe,
   UseGuards,
   UsePipes,
+  ValidationPipe,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
@@ -49,12 +51,14 @@ import { FlServerGuard } from './fl-server.guard.js';
 import { flConfigPatchSchema, type FlConfigPatch } from './fl-config.js';
 import {
   CreateFlServerDto,
+  FlConnectionPatchDto,
   FlConfigAuditPageDto,
   FlConfigDto,
   FlConfigPatchDto,
   FlHeartbeatDto,
   FlRoundHistoryPageDto,
   FlServerSummaryDto,
+  FlServerDetailDto,
   RegisteredFlServerDto,
   SetFlAgentAccessDto,
   VerifiedFlAgentDto,
@@ -116,6 +120,7 @@ export class AdminFlServerController {
   }
 
   @Post()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Header('Cache-Control', 'no-store')
   @ApiBody({ type: CreateFlServerDto })
   @ApiCreatedResponse({ type: RegisteredFlServerDto })
@@ -128,7 +133,42 @@ export class AdminFlServerController {
     return this.service.registerServer(name, request.user, admissionMode);
   }
 
+  @Get(':serverId')
+  @Header('Cache-Control', 'no-store')
+  @ApiParam(serverIdParam)
+  @ApiOkResponse({ type: FlServerDetailDto })
+  @ApiNotFoundResponse({ description: 'FL server not found.' })
+  details(@Param('serverId', parseUuid) serverId: string) {
+    return this.service.getDetails(serverId);
+  }
+
+  @Patch(':serverId/connection')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Header('Cache-Control', 'no-store')
+  @ApiParam(serverIdParam)
+  @ApiBody({ type: FlConnectionPatchDto })
+  @ApiOkResponse({ type: FlServerDetailDto })
+  @ApiBadRequestResponse({
+    description: 'Invalid FL server connection settings.',
+  })
+  @ApiNotFoundResponse({ description: 'FL server not found.' })
+  updateConnection(
+    @Param('serverId', parseUuid) serverId: string,
+    @Body(
+      new ValidationPipe({
+        expectedType: FlConnectionPatchDto,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    )
+    patch: FlConnectionPatchDto,
+    @Req() request: HumanRequest,
+  ) {
+    return this.service.updateConnection(serverId, patch, request.user);
+  }
+
   @Delete(':serverId')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiParam(serverIdParam)
   @ApiNoContentResponse({ description: 'FL server deleted.' })
@@ -142,6 +182,7 @@ export class AdminFlServerController {
   }
 
   @Post(':serverId/rotate-key')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
   @ApiParam(serverIdParam)
@@ -168,6 +209,7 @@ export class AdminFlServerController {
   }
 
   @Patch(':serverId/config')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Header('Cache-Control', 'no-store')
   @ApiParam(serverIdParam)
   @ApiHeader({
@@ -211,6 +253,7 @@ export class AdminFlServerController {
   }
 
   @Post(':serverId/grants')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.NO_CONTENT)
   grant(
     @Param('serverId', parseUuid) serverId: string,
@@ -221,6 +264,7 @@ export class AdminFlServerController {
   }
 
   @Delete(':serverId/grants/:agentId')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.NO_CONTENT)
   revoke(
     @Param('serverId', parseUuid) serverId: string,
@@ -358,6 +402,7 @@ export class AdminFlAgentAccessController {
   constructor(@Inject(FlService) private readonly service: FlService) {}
 
   @Put(':agentId/access')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiParam({ name: 'agentId', schema: { type: 'string', format: 'uuid' } })
   @ApiBody({ type: SetFlAgentAccessDto })

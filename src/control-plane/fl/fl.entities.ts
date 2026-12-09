@@ -2,6 +2,7 @@ import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type Types } from 'mongoose';
 import {
+  AccessPolicy,
   QualityGateMode,
   admissionModes,
   type AdmissionMode,
@@ -43,6 +44,18 @@ export class FlServerEntity {
 
   @Prop({ type: String, required: true })
   name: string;
+
+  @Prop({ type: String, trim: true, default: null })
+  grpcAddr?: string | null;
+
+  @Prop({ type: String, enum: AccessPolicy, default: AccessPolicy.ACCEPT_ALL })
+  accessPolicy?: AccessPolicy;
+
+  @Prop({ type: [String], default: [] })
+  whitelistedAgentIds?: string[];
+
+  @Prop({ type: Date, default: Date.now })
+  updatedAt?: Date;
 
   @Prop({ type: String, required: true, select: false })
   apiKeyHash: string;

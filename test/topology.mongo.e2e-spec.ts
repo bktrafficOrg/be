@@ -8,6 +8,7 @@ import { hash } from 'argon2';
 import {
   type Credentials,
   type GetTokenOptions,
+  type VerifyIdTokenOptions,
   LoginTicket,
   OAuth2Client,
 } from 'google-auth-library';
@@ -209,6 +210,86 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     vi.unstubAllGlobals();
     await connection.dropDatabase();
     await app.close();
+  });
+
+  it('advertises FL servers only to eligible agents and revalidates connection changes', async () => {
+    const first = await provision();
+    const second = await provision();
+    const server = await registerFlServer('HCMC');
+    const path = `/admin/fl-servers/${server.serverId}`;
+    const patch = () =>
+      http().patch(`${path}/connection`).auth(admin, { type: 'bearer' });
+    const poll = (agent: Provisioned) =>
+      http().get('/api/agents/me/topology').set('x-api-key', agent.apiKey);
+    const endpoint = {
+      id: server.serverId,
+      name: 'HCMC',
+      grpc_addr: 'fl.example:443',
+    };
+
+    await http().get(path).auth(admin, { type: 'bearer' }).expect(200, {
+      serverId: server.serverId,
+      name: 'HCMC',
+      grpcAddr: null,
+      accessPolicy: 'ACCEPT_ALL',
+      whitelistedAgentIds: [],
+    });
+    const initial = await poll(first).expect(200);
+    expect(initial.body.fl_servers).toEqual([]);
+    expect(initial.body).not.toHaveProperty('flServerAddr');
+    expect(initial.body).not.toHaveProperty('flAddr');
+    await patch().send({ grpcAddr: '  fl.example:443  ' }).expect(200);
+    const publicTopology = await poll(first)
+      .set('If-None-Match', initial.get('ETag')!)
+      .expect(200);
+    expect(publicTopology.body.fl_servers).toEqual([endpoint]);
+    expect((await poll(second).expect(200)).body.fl_servers).toEqual([
+      endpoint,
+    ]);
+
+    await patch()
+      .send({ accessPolicy: 'WHITELIST', whitelistedAgentIds: [first.agentId] })
+      .expect(200);
+    const allowed = await poll(first)
+      .set('If-None-Match', publicTopology.get('ETag')!)
+      .expect(200);
+    expect(allowed.body.fl_servers).toEqual([endpoint]);
+    const excluded = await poll(second).expect(200);
+    expect(excluded.body.fl_servers).toEqual([]);
+    await poll(second).set('If-None-Match', excluded.get('ETag')!).expect(304);
+
+    await http()
+      .patch(`${path}/config`)
+      .auth(admin, { type: 'bearer' })
+      .set('If-Match', `"fl-${server.serverId}-v1"`)
+      .send({ training_enabled: true })
+      .expect(200);
+    const verify = (agent: Provisioned) =>
+      http()
+        .post(`/internal/fl/servers/${server.serverId}/agents/verify`)
+        .auth(server.apiKey, { type: 'bearer' })
+        .send({ apiKey: agent.apiKey });
+    await verify(first).expect(200);
+    const denied = await verify(second).expect(403);
+    expect(denied.body.code).toBe('FL_AGENT_NOT_WHITELISTED');
+
+    await patch()
+      .send({ whitelistedAgentIds: [second.agentId] })
+      .expect(200);
+    const added = await poll(second)
+      .set('If-None-Match', excluded.get('ETag')!)
+      .expect(200);
+    expect(added.body.fl_servers).toEqual([endpoint]);
+    const removed = await poll(first)
+      .set('If-None-Match', allowed.get('ETag')!)
+      .expect(200);
+    expect(removed.body.fl_servers).toEqual([]);
+
+    await patch().send({ grpcAddr: '' }).expect(200);
+    const cleared = await poll(second)
+      .set('If-None-Match', added.get('ETag')!)
+      .expect(200);
+    expect(cleared.body.fl_servers).toEqual([]);
   });
 
   it('uses per-server ETags, serializes competing FL config writes and rolls back a failed audit', async () => {
@@ -1946,7 +2027,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .get('/users/me')
       .auth(tokens.access_token as string, { type: 'bearer' })
       .expect(200);
-    expect(profile.body).toEqual({ ...body, hasLocalPassword: true });
+    expect(profile.body).toEqual({ ...expected, hasLocalPassword: true });
   });
 
   it('rotates the key, transfers a node and revokes submission access on removal', async () => {
@@ -2483,8 +2564,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const exchange = vi.spyOn(client, 'getToken').mockResolvedValue({
       tokens: { id_token: 'google-id-token' },
     });
+    const verifier: {
+      verifyIdToken(options: VerifyIdTokenOptions): Promise<LoginTicket>;
+    } = OAuth2Client.prototype;
     const verify = vi
-      .spyOn(OAuth2Client.prototype, 'verifyIdToken')
+      .spyOn(verifier, 'verifyIdToken')
       .mockResolvedValue(
         new LoginTicket('header', {
           sub: '555555555',
@@ -2674,7 +2758,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       await provision(token);
       await http()
         .post('/agents')
-        .auth(token, bearer)
+        .auth(token, { type: 'bearer' })
         .send({ paths: [firstPath] })
         .expect(403);
     } finally {
@@ -3046,7 +3130,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       `/nodes/${firstNode}/submissions`,
     ).expect(201);
     await submit(agent.apiKey, [prediction(firstNode)]).expect(201);
-    await register(agent).expect(429);
+    await register(agent).expect('X-RateLimit-Limit', '120').expect(409);
   });
 
   it('upgrades an existing Argon2 agent key on successful authentication and rejects it after revocation', async () => {

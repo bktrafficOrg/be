@@ -16,6 +16,7 @@ import {
   UseGuards,
   UsePipes,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import {
   MachineApi,
   type MachineRequest,
@@ -145,6 +146,7 @@ export class TopologyController {
   }
 
   @Delete('agents/:agentId')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @HttpCode(HttpStatus.NO_CONTENT)
   @UseGuards(HumanAuthGuard)
   unregister(

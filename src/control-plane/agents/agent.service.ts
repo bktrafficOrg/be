@@ -31,6 +31,7 @@ import {
 } from './entities/agent.entity.js';
 import { AgentRepository } from './agent.repository.js';
 import { AuditService } from '../audit/audit.service.js';
+import { FlRepository } from '../fl/fl.repository.js';
 import { generateApiKey, hashApiKey } from './api-key.js';
 import type { HumanPrincipal } from '../identity/guards/human-auth.guard.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
@@ -76,6 +77,7 @@ export class AgentService {
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(UsersService) private readonly users: UsersService,
     @Inject(AuditService) private readonly audit: AuditService,
+    @Inject(FlRepository) private readonly flServers: FlRepository,
   ) {}
 
   private summary(agent: AgentEntity, now: number, includeNodes = false) {
@@ -194,6 +196,7 @@ export class AgentService {
 
   async pullTopology(agentId: string, apiKeyHash: string) {
     const graph = await this.getTopology(agentId, { apiKeyHash });
+    const servers = await this.flServers.eligibleServers(agentId);
     const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
     const nodes = Object.fromEntries(
       Object.entries(graph.topology.nodes).map(([index, node]) => {
@@ -210,12 +213,24 @@ export class AgentService {
       }),
     );
     return {
-      agentId,
-      schemaVersion: DEFAULT_SCHEMA_VERSION,
-      flServerAddr: this.config.flServerAddr,
-      flMode: graph.flMode,
-      nodes,
-      edge_index: graph.topology.edge_index,
+      topology: {
+        agentId,
+        schemaVersion: DEFAULT_SCHEMA_VERSION,
+        flMode: graph.flMode,
+        nodes,
+        edge_index: graph.topology.edge_index,
+        fl_servers: servers.flatMap(({ _id, name, grpcAddr }) =>
+          grpcAddr ? [{ id: _id, name, grpc_addr: grpcAddr.trim() }] : [],
+        ),
+      },
+      flServerRevisions: servers.map(
+        ({ _id, updatedAt, accessPolicy, whitelistedAgentIds }) => ({
+          id: _id,
+          updatedAt,
+          accessPolicy,
+          whitelistedAgentIds,
+        }),
+      ),
     };
   }
 

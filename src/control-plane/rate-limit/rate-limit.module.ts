@@ -8,7 +8,12 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
-import { type ThrottlerStorage, ThrottlerModule } from '@nestjs/throttler';
+import { APP_GUARD } from '@nestjs/core';
+import {
+  ThrottlerGuard,
+  ThrottlerModule,
+  type ThrottlerStorage,
+} from '@nestjs/throttler';
 import { Redis } from 'ioredis';
 import { applicationConfig } from '../../config/application.config.js';
 import { MACHINE_API } from './rate-limit.metadata.js';
@@ -81,18 +86,19 @@ export class RedisRateLimitStorage
 class RedisRateLimitModule {}
 
 @Module({
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
   imports: [
     ThrottlerModule.forRootAsync({
       imports: [RedisRateLimitModule],
       inject: [RedisRateLimitStorage],
       useFactory: (storage: RedisRateLimitStorage) => ({
         storage,
-        throttlers: [{ ttl: 60_000, limit: 10 }],
+        throttlers: [{ ttl: 60_000, limit: 120 }],
         generateKey: (context, ip) => {
           const group =
             Reflect.getMetadata(MACHINE_API, context.getHandler()) === true
               ? 'machines'
-              : context.getClass().name;
+              : `${context.getClass().name}:${context.getHandler().name}`;
           return `${group}:${ip}`;
         },
       }),

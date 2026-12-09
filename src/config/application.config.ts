@@ -232,7 +232,6 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     tomtom,
     port: readInteger('PORT', '3000', z.int().min(1).max(65_535)),
     agentTimeoutMinutes: readInteger('AGENT_TIMEOUT_MINUTES', '5'),
-    flServerAddr: env.FL_SERVER_ADDR?.trim() || null,
     flHeartbeatTimeoutSeconds: readInteger(
       'FL_HEARTBEAT_TIMEOUT_SECONDS',
       '120',
