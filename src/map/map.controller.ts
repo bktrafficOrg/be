@@ -55,6 +55,13 @@ export class MapController {
     return this.tomtom.searchPlace(query);
   }
 
+  @Get('now')
+  @Header('Cache-Control', 'no-store')
+  @UsePipes(StandardSchemaValidationPipe)
+  getNow(@Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[]) {
+    return this.mapService.getTrafficNow(nodeIds);
+  }
+
   @Get('forecast')
   @UsePipes(StandardSchemaValidationPipe)
   getForecast(

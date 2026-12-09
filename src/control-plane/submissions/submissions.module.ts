@@ -11,6 +11,11 @@ import {
   NodeSubmissionEntity,
   NodeSubmissionSchema,
 } from './entities/node-submission.entity.js';
+import {
+  NodeObservationEntity,
+  NodeObservationSchema,
+} from './entities/node-observation.entity.js';
+import { ObservationService } from './observation.service.js';
 import { NodeAccessGuard } from './guards/node-access.guard.js';
 import { SubmissionController } from './submission.controller.js';
 import { SubmissionRepository } from './submission.repository.js';
@@ -22,6 +27,9 @@ import { SubmissionService } from './submission.service.js';
     AuditModule,
     TopologyStorageModule,
     ForecastModule,
+    MongooseModule.forFeature([
+      { name: NodeObservationEntity.name, schema: NodeObservationSchema },
+    ]),
     MongooseModule.forFeatureAsync([
       {
         name: NodeSubmissionEntity.name,
@@ -38,16 +46,23 @@ import { SubmissionService } from './submission.service.js';
     ]),
   ],
   controllers: [SubmissionController],
-  providers: [NodeAccessGuard, SubmissionRepository, SubmissionService],
+  providers: [
+    NodeAccessGuard,
+    SubmissionRepository,
+    SubmissionService,
+    ObservationService,
+  ],
   exports: [MongooseModule],
 })
 export class SubmissionsModule implements OnModuleInit {
   constructor(
     @InjectModel(NodeSubmissionEntity.name)
     private readonly submissions: Model<NodeSubmissionEntity>,
+    @InjectModel(NodeObservationEntity.name)
+    private readonly observations: Model<NodeObservationEntity>,
   ) {}
 
   async onModuleInit() {
-    await this.submissions.init();
+    await Promise.all([this.submissions.init(), this.observations.init()]);
   }
 }

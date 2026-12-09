@@ -473,6 +473,7 @@ export class AgentRepository {
     session: ClientSession,
     apiKeyHash?: string,
     receivedAt = new Date(),
+    publicOnly = false,
   ) {
     // Write the same agent document as suspension and deletion to serialize access changes.
     const result = await this.agents.updateOne(
@@ -480,15 +481,22 @@ export class AgentRepository {
         _id: agentId,
         status: { $in: activeAgentStatuses },
         managedNodes: { $all: nodeIds },
+        ...(publicOnly && {
+          $or: [{ flMode: 'PUBLIC' }, { flMode: { $exists: false } }],
+        }),
         ...(apiKeyHash && { apiKeyHash }),
       },
       {
         $inc: { submissionVersion: 1 },
         $max: {
           lastSeenAt: receivedAt,
-          ...Object.fromEntries(
-            nodeIds.map((nodeId) => [`lastSubmissions.${nodeId}`, receivedAt]),
-          ),
+          ...(!publicOnly &&
+            Object.fromEntries(
+              nodeIds.map((nodeId) => [
+                `lastSubmissions.${nodeId}`,
+                receivedAt,
+              ]),
+            )),
         },
       },
       { session, timestamps: false },

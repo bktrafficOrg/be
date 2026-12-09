@@ -279,6 +279,10 @@ Owners and admins can send `PATCH /agents/:agentId/nodes/:nodeId` with any of `f
 
 `GET /map/forecast` accepts a timestamp and optional comma-separated `nodeIds`. It returns one row per selected road node, including geometry and `level: "no_data"` for nodes without a valid prediction. It uses the latest run per agent, filters out mismatched free-flow versions, then combines fresh votes by recency-weighted mean for two agents or median for three or more. If every compatible vote is stale, the latest one is returned with `stale: true`. `speedKmh` is null until a free-flow speed is available. The response includes the configured ratio thresholds for the map legend.
 
+Agents in PUBLIC mode submit measured 15-minute averages to `POST /nodes/observations` using their API key. Each row contains `nodeId`, `observedSpeed` in km/h, `bucketStart`, and `validUntil`. MongoDB stores one row per agent, node, and bucket and expires it 24 hours after the bucket ends.
+
+`GET /map/now` returns observed speeds and accepts the same optional `nodeIds` filter. For each road, it uses the current bucket or marks the immediately preceding bucket with `stale: true`. The response reports each road’s actual observation window.
+
 ### Upgrading existing forecasts
 
 Back up MongoDB and stop all API writers before deploying this version. Build and run `npm run migrate:forecasts` against the configured replica set before starting the new API. The command uses the same `FORECAST_TIME_BUCKET_MS` as the API. It fills missing free-flow speeds with `FORECAST_DEFAULT_FREE_FLOW_SPEED` and marks them for review. It converts legacy km/h records using the node’s free-flow speed, preserves the original timestamp and uses the original receipt time as `generatedAt`.

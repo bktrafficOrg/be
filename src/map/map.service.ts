@@ -8,6 +8,8 @@ import {
   AgentStatus,
   activeAgentStatuses,
 } from '../control-plane/agents/entities/agent.entity.js';
+import { OBSERVATION_BUCKET_MS } from '../control-plane/submissions/dto/observation.dto.js';
+import { NodeObservationEntity } from '../control-plane/submissions/entities/node-observation.entity.js';
 import { NodeSubmissionEntity } from '../control-plane/submissions/entities/node-submission.entity.js';
 import { ForecastService } from '../forecast/forecast.service.js';
 import { classifyLevel } from '../forecast/traffic-level.js';
@@ -20,7 +22,11 @@ type Vote = Pick<
 type RoadForecast = Pick<
   NodeEntity,
   '_id' | 'coordinates' | 'freeFlowSpeed'
-> & { votes: Vote[]; names: { nodeName: string }[] };
+> & {
+  votes: Vote[];
+  observations: Pick<NodeObservationEntity, 'bucketStart' | 'observedSpeed'>[];
+  names: { nodeName: string }[];
+};
 
 function recencyWeight(now: number, generatedAt: Date) {
   const ageMinutes = Math.max(0, now - generatedAt.getTime()) / 60_000;
@@ -59,12 +65,29 @@ export class MapService {
     private readonly config: ConfigType<typeof applicationConfig>,
     @InjectModel(AgentEntity.name)
     private readonly agents: Model<AgentEntity>,
+    @InjectModel(NodeObservationEntity.name)
+    private readonly observations: Model<NodeObservationEntity>,
   ) {}
 
   async getTrafficForecast(targetTimeMs: number, nodeIds?: string[]) {
     const { targetTimestamp: resolvedTimestamp } =
       this.forecast.resolveTimeBucket(targetTimeMs);
-    const now = Date.now();
+    return this.getRoadTraffic(resolvedTimestamp, nodeIds, Date.now(), false);
+  }
+
+  async getTrafficNow(nodeIds?: string[], now = Date.now()) {
+    const currentBucket = new Date(
+      Math.floor(now / OBSERVATION_BUCKET_MS) * OBSERVATION_BUCKET_MS,
+    );
+    return this.getRoadTraffic(currentBucket, nodeIds, now, true);
+  }
+
+  private async getRoadTraffic(
+    resolvedTimestamp: Date,
+    nodeIds: string[] | undefined,
+    now: number,
+    observed: boolean,
+  ) {
     const {
       staleMinutes,
       disputeSpread,
@@ -74,41 +97,68 @@ export class MapService {
     const roads = await this.nodes
       .aggregate<RoadForecast>([
         ...(nodeIds ? [{ $match: { _id: { $in: nodeIds } } }] : []),
-        {
-          $lookup: {
-            from: this.submissions.collection.name,
-            localField: '_id',
-            foreignField: 'nodeId',
-            let: { currentVersion: { $ifNull: ['$freeFlowVersion', 1] } },
-            pipeline: [
-              {
-                $match: {
-                  timestamp: resolvedTimestamp,
-                  speedRatio: { $gte: 0 },
-                },
+        observed
+          ? {
+              $lookup: {
+                from: this.observations.collection.name,
+                localField: '_id',
+                foreignField: 'nodeId',
+                pipeline: [
+                  {
+                    $match: {
+                      bucketStart: {
+                        $in: [
+                          resolvedTimestamp,
+                          new Date(
+                            resolvedTimestamp.getTime() - OBSERVATION_BUCKET_MS,
+                          ),
+                        ],
+                      },
+                    },
+                  },
+                  { $sort: { bucketStart: -1 } },
+                  { $project: { _id: 0, bucketStart: 1, observedSpeed: 1 } },
+                ],
+                as: 'observations',
               },
-              { $sort: { generatedAt: -1, _id: -1 } },
-              { $group: { _id: '$agentId', vote: { $first: '$$ROOT' } } },
-              {
-                $match: {
-                  $expr: { $eq: ['$vote.freeFlowVersion', '$$currentVersion'] },
-                },
+            }
+          : {
+              $lookup: {
+                from: this.submissions.collection.name,
+                localField: '_id',
+                foreignField: 'nodeId',
+                let: { currentVersion: { $ifNull: ['$freeFlowVersion', 1] } },
+                pipeline: [
+                  {
+                    $match: {
+                      timestamp: resolvedTimestamp,
+                      speedRatio: { $gte: 0 },
+                    },
+                  },
+                  { $sort: { generatedAt: -1, _id: -1 } },
+                  { $group: { _id: '$agentId', vote: { $first: '$$ROOT' } } },
+                  {
+                    $match: {
+                      $expr: {
+                        $eq: ['$vote.freeFlowVersion', '$$currentVersion'],
+                      },
+                    },
+                  },
+                  { $sort: { 'vote.generatedAt': -1, 'vote._id': -1 } },
+                  { $replaceWith: '$vote' },
+                  {
+                    $project: {
+                      _id: 0,
+                      speedRatio: 1,
+                      confidence: 1,
+                      generatedAt: 1,
+                      horizonMinutes: 1,
+                    },
+                  },
+                ],
+                as: 'votes',
               },
-              { $sort: { 'vote.generatedAt': -1, 'vote._id': -1 } },
-              { $replaceWith: '$vote' },
-              {
-                $project: {
-                  _id: 0,
-                  speedRatio: 1,
-                  confidence: 1,
-                  generatedAt: 1,
-                  horizonMinutes: 1,
-                },
-              },
-            ],
-            as: 'votes',
-          },
-        },
+            },
         {
           $lookup: {
             from: this.agents.collection.name,
@@ -141,13 +191,66 @@ export class MapService {
             as: 'names',
           },
         },
-        { $project: { coordinates: 1, freeFlowSpeed: 1, votes: 1, names: 1 } },
+        {
+          $project: {
+            coordinates: 1,
+            freeFlowSpeed: 1,
+            votes: 1,
+            observations: 1,
+            names: 1,
+          },
+        },
       ])
       .exec();
 
     const data = roads.map(
-      ({ _id: nodeId, coordinates, freeFlowSpeed, votes, names }) => {
+      ({
+        _id: nodeId,
+        coordinates,
+        freeFlowSpeed,
+        votes,
+        names,
+        observations,
+      }) => {
         const nodeName = names[0]?.nodeName;
+        if (observed) {
+          const bucketStart = observations[0]?.bucketStart ?? null;
+          const current = observations.filter(
+            (row) => row.bucketStart.getTime() === bucketStart?.getTime(),
+          );
+          const agentCount = current.length;
+          const speedKmh = agentCount
+            ? current.reduce(
+                (mean, { observedSpeed }, index) =>
+                  mean + (observedSpeed - mean) / (index + 1),
+                0,
+              )
+            : null;
+          const speedRatio =
+            speedKmh !== null && freeFlowSpeed
+              ? speedKmh / freeFlowSpeed
+              : null;
+          return {
+            nodeId,
+            ...(nodeName && { nodeName }),
+            polyline: coordinates ?? null,
+            speedKmh,
+            speedRatio,
+            level: classifyLevel(speedRatio, thresholds),
+            confidence: null,
+            agentCount,
+            spread: null,
+            disputed: false,
+            stale: bucketStart !== null && bucketStart < resolvedTimestamp,
+            horizonMinutes: null,
+            generatedAt: null,
+            bucketStart,
+            validUntil:
+              bucketStart === null
+                ? null
+                : new Date(bucketStart.getTime() + OBSERVATION_BUCKET_MS),
+          };
+        }
         const fresh = votes.filter(
           ({ generatedAt }) =>
             now - generatedAt.getTime() <= staleMinutes * 60_000,
@@ -184,6 +287,11 @@ export class MapService {
       },
     );
 
-    return { resolvedTimestamp, thresholds, data };
+    return {
+      resolvedTimestamp,
+      thresholds,
+      data,
+      ...(observed && { type: 'real' as const }),
+    };
   }
 }

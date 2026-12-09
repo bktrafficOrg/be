@@ -36,6 +36,7 @@ import {
   FlServerEntity,
 } from '../src/control-plane/fl/fl.entities.js';
 import { SubscriptionEntity } from '../src/control-plane/subscriptions/entities/subscription.entity.js';
+import { NodeObservationEntity } from '../src/control-plane/submissions/entities/node-observation.entity.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
 import {
@@ -142,6 +143,7 @@ describe('Topology HTTP API', () => {
       UserEntity,
       AuditLogEntity,
       NodeSubmissionEntity,
+      NodeObservationEntity,
       RefreshSessionEntity,
       SubscriptionEntity,
       FlServerEntity,
