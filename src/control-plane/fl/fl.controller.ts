@@ -154,7 +154,7 @@ export class AdminFlServerController {
   }
 
   @Get(':serverId/config')
-  @Header('Cache-Control', 'private, no-cache')
+  @Header('Cache-Control', 'no-store')
   @ApiParam(serverIdParam)
   @ApiOkResponse({ type: FlConfigDto, headers: etagHeaders })
   @ApiNotFoundResponse({ description: 'FL server not found.' })
@@ -292,7 +292,7 @@ export class InternalFlServerController {
   ) {
     const config = await this.service.getConfig(serverId);
     const etag = flConfigEtag(serverId, config.configVersion);
-    response.set({ ETag: etag, 'Cache-Control': 'private, no-cache' });
+    response.set({ ETag: etag, 'Cache-Control': 'no-store' });
     const unchanged = ifNoneMatch?.split(',').some((tag) => {
       const validator = tag.trim();
       return (
