@@ -25,7 +25,8 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import {
   draftAgentSchema,
-  flModeSchema,
+  agentConfigSchema,
+  type AgentConfigDto,
   draftNodeSchema,
   nodeNameSchema,
   pathSchema,
@@ -159,13 +160,12 @@ export class AgentsController {
 
   @Patch(':agentId/config')
   @UsePipes(StandardSchemaValidationPipe)
-  setFlMode(
+  updateConfig(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
-    @Body({ schema: z.strictObject({ flMode: flModeSchema }) })
-    body: { flMode: z.infer<typeof flModeSchema> },
+    @Body({ schema: agentConfigSchema }) body: AgentConfigDto,
     @Req() request: HumanRequest,
   ) {
-    return this.agents.setFlMode(agentId, body.flMode, request.user);
+    return this.agents.updateConfig(agentId, body, request.user);
   }
 
   @Patch(':agentId/nodes/:nodeId')

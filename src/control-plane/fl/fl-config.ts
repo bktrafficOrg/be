@@ -51,28 +51,30 @@ function validCronExpression(
   return start >= 0 && end >= start;
 }
 
+const cronSchema = z
+  .string()
+  .trim()
+  .max(128)
+  .refine((cron) => {
+    const fields = cron.toLowerCase().split(/\s+/);
+    return (
+      fields.length === cronFields.length &&
+      fields.every((field, index) =>
+        field
+          .split(',')
+          .every((part) => validCronExpression(part, cronFields[index])),
+      )
+    );
+  }, 'Use a five-field APScheduler cron expression.')
+  .describe(
+    'Five-field APScheduler cron expression, with Monday as numeric weekday 0.',
+  );
+
 const roundSchema = z.strictObject({
   min_clients: z.int().positive(),
   max_clients: z.int().positive(),
   round_timeout_sec: z.int().positive(),
-  schedule_cron: z
-    .string()
-    .trim()
-    .max(128)
-    .refine((cron) => {
-      const fields = cron.toLowerCase().split(/\s+/);
-      return (
-        fields.length === cronFields.length &&
-        fields.every((field, index) =>
-          field
-            .split(',')
-            .every((part) => validCronExpression(part, cronFields[index])),
-        )
-      );
-    }, 'Use a five-field APScheduler cron expression.')
-    .describe(
-      'Five-field APScheduler cron expression, with Monday as numeric weekday 0.',
-    ),
+  schedule_cron: cronSchema,
   schedule_timezone: z
     .string()
     .trim()
@@ -140,6 +142,8 @@ export const flConfigSchema = z.strictObject({
       message: 'max_clients must be at least min_clients.',
     },
   ),
+  local_training_cron: cronSchema.optional(),
+  local_training_epochs: z.int().positive().optional(),
   fedprox: fedproxSchema,
   quality_gate: qualityGateFields.superRefine(requireLossThresholds),
 });
@@ -153,6 +157,8 @@ export const flConfigPatchSchema = z
     training_enabled: z.boolean().optional(),
     admissionMode: admissionModeSchema.optional(),
     round: roundSchema.partial().optional(),
+    local_training_cron: cronSchema.optional(),
+    local_training_epochs: z.int().positive().optional(),
     fedprox: fedproxSchema.partial().optional(),
     quality_gate: qualityGateFields
       .partial()
@@ -163,7 +169,15 @@ export const flConfigPatchSchema = z
       ),
   })
   .refine(
-    ({ training_enabled, admissionMode, ...groups }) =>
+    ({
+      training_enabled,
+      admissionMode,
+      local_training_cron,
+      local_training_epochs,
+      ...groups
+    }) =>
+      local_training_cron !== undefined ||
+      local_training_epochs !== undefined ||
       training_enabled !== undefined ||
       admissionMode !== undefined ||
       Object.values(groups).some((group) => group && Object.keys(group).length),

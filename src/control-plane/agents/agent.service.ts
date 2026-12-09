@@ -14,6 +14,7 @@ import type {
   DraftAgentDto,
   DraftNodeDto,
   ProvisionAgentDto,
+  AgentConfigDto,
   RegisterAgentRoutesDto,
 } from '../../topology/dto/register.dto.js';
 import { TopologyPlanner } from '../../topology/topology-planner.js';
@@ -25,6 +26,7 @@ import type { ClientSession } from 'mongoose';
 import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
 import {
   activeAgentStatuses,
+  DEFAULT_LOCAL_TRAINING_EPOCHS,
   type AgentEntity,
   type AgentNodeAlias,
   AgentStatus,
@@ -92,6 +94,8 @@ export class AgentService {
       nodeCount: agent.managedNodes.length,
       schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       flMode: agent.flMode ?? 'PUBLIC',
+      localTrainingEpochs:
+        agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       setupCompleted: Boolean(
         agent.controlPlaneConnectedAt || lastSubmissionAt,
       ),
@@ -195,8 +199,8 @@ export class AgentService {
   }
 
   async pullTopology(agentId: string, apiKeyHash: string) {
-    const graph = await this.getTopology(agentId, { apiKeyHash });
     const servers = await this.flServers.eligibleServers(agentId);
+    const graph = await this.getTopology(agentId, { apiKeyHash }, servers);
     const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
     const nodes = Object.fromEntries(
       Object.entries(graph.topology.nodes).map(([index, node]) => {
@@ -217,6 +221,8 @@ export class AgentService {
         agentId,
         schemaVersion: DEFAULT_SCHEMA_VERSION,
         flMode: graph.flMode,
+        localTrainingEpochs: graph.localTrainingEpochs,
+        localTrainingCron: graph.localTrainingCron,
         nodes,
         edge_index: graph.topology.edge_index,
         fl_servers: servers.flatMap(({ _id, name, grpcAddr }) =>
@@ -237,6 +243,7 @@ export class AgentService {
   async getTopology(
     agentId: string,
     auth: HumanPrincipal | { apiKeyHash: string },
+    eligibleServers?: Awaited<ReturnType<FlRepository['eligibleServers']>>,
   ) {
     const topology = await this.graph.findAgent(
       agentId,
@@ -245,6 +252,11 @@ export class AgentService {
       'apiKeyHash' in auth ? auth.apiKeyHash : undefined,
     );
     if (!topology) throw new NotFoundException('Agent not found.');
+    const primaryConfig =
+      'apiKeyHash' in auth
+        ? (eligibleServers ??
+            (await this.flServers.eligibleServers(agentId)))[0]?.config
+        : undefined;
     const aliases = new Map(
       topology.nodeAliases?.map((node) => [node.nodeId, node]),
     );
@@ -254,6 +266,11 @@ export class AgentService {
     return {
       agentId,
       flMode: topology.flMode,
+      localTrainingEpochs:
+        primaryConfig?.local_training_epochs ?? topology.localTrainingEpochs,
+      ...(primaryConfig?.local_training_cron !== undefined && {
+        localTrainingCron: primaryConfig.local_training_cron,
+      }),
       schemaVersion: topology.schemaVersion,
       nodes: topology.nodes.map(
         ({
@@ -361,9 +378,9 @@ export class AgentService {
     });
   }
 
-  async setFlMode(
+  async updateConfig(
     agentId: string,
-    flMode: NonNullable<AgentEntity['flMode']>,
+    patch: AgentConfigDto,
     actor: HumanPrincipal,
   ) {
     return this.graph.mutateGraph(async (session) => {
@@ -376,8 +393,15 @@ export class AgentService {
         session,
       );
       if (!agent) throw new NotFoundException('Agent not found.');
-      await this.agents.setFlMode(agentId, flMode, session);
-      return { agentId, flMode };
+      await this.agents.updateConfig(agentId, patch, session);
+      return {
+        agentId,
+        flMode: patch.flMode ?? agent.flMode ?? 'PUBLIC',
+        localTrainingEpochs:
+          patch.localTrainingEpochs ??
+          agent.localTrainingEpochs ??
+          DEFAULT_LOCAL_TRAINING_EPOCHS,
+      };
     });
   }
 
@@ -721,6 +745,7 @@ export class AgentService {
           name: payload.name,
           description: payload.description,
           flMode: payload.flMode,
+          localTrainingEpochs: payload.localTrainingEpochs,
           ...(connections.size && { connections: [...connections.values()] }),
           ...(nodeAliases.length && { nodeAliases }),
         },

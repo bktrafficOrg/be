@@ -3,6 +3,18 @@ import { flModes } from '../../control-plane/agents/entities/agent.entity.js';
 
 export const flModeSchema = z.enum(flModes);
 
+const localTrainingEpochsSchema = z.int().positive();
+export const agentConfigSchema = z
+  .strictObject({
+    flMode: flModeSchema.optional(),
+    localTrainingEpochs: localTrainingEpochsSchema.optional(),
+  })
+  .refine(
+    ({ flMode, localTrainingEpochs }) =>
+      flMode !== undefined || localTrainingEpochs !== undefined,
+  );
+export type AgentConfigDto = z.output<typeof agentConfigSchema>;
+
 const latitude = z.number().min(-90).max(90);
 const longitude = z.number().min(-180).max(180);
 const pointSchema = z.union([
@@ -54,6 +66,7 @@ export type RegisterAgentRoutesDto = z.output<typeof registerAgentRoutesSchema>;
 
 const agentFields = {
   flMode: flModeSchema.optional(),
+  localTrainingEpochs: localTrainingEpochsSchema.optional(),
   name: z.string().trim().min(1).max(100).optional(),
   description: z.string().trim().max(500).optional(),
   connections: z
@@ -80,6 +93,7 @@ export const draftAgentSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   description: agentFields.description,
   flMode: agentFields.flMode,
+  localTrainingEpochs: agentFields.localTrainingEpochs,
 });
 export const draftNodeSchema = namedNode
   .pick({ name: true, path: true })
@@ -93,19 +107,36 @@ export const provisionAgentSchema = z
     multiplePaths.extend(agentFields),
     z.strictObject({ ...agentFields, nodes: z.array(namedNode).min(1) }),
   ])
-  .transform(({ name, description, connections, flMode, ...payload }) => {
-    const aliases =
-      'nodes' in payload
-        ? payload.nodes.map(({ id, name }) => ({ id, name }))
-        : [];
-    const paths =
-      'nodes' in payload
-        ? payload.nodes.map(({ path }) => path)
-        : 'paths' in payload
-          ? payload.paths
-          : [payload.path];
-    return { name, description, connections, paths, aliases, flMode };
-  })
+  .transform(
+    ({
+      name,
+      description,
+      connections,
+      flMode,
+      localTrainingEpochs,
+      ...payload
+    }) => {
+      const aliases =
+        'nodes' in payload
+          ? payload.nodes.map(({ id, name }) => ({ id, name }))
+          : [];
+      const paths =
+        'nodes' in payload
+          ? payload.nodes.map(({ path }) => path)
+          : 'paths' in payload
+            ? payload.paths
+            : [payload.path];
+      return {
+        name,
+        description,
+        connections,
+        paths,
+        aliases,
+        flMode,
+        ...(localTrainingEpochs !== undefined && { localTrainingEpochs }),
+      };
+    },
+  )
   .refine(
     ({ aliases }) =>
       new Set(aliases.map(({ id }) => id)).size === aliases.length,

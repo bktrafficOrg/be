@@ -19,6 +19,8 @@ const flConfigStorageSchema = new MongooseSchema<FlConfig>(
       schedule_cron: { type: String, required: true },
       schedule_timezone: { type: String, required: true },
     },
+    local_training_cron: String,
+    local_training_epochs: Number,
     fedprox: {
       proximal_mu: { type: Number, required: true },
       learning_rate: { type: Number, required: true },

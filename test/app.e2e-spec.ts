@@ -14,7 +14,10 @@ import {
 } from '../src/config/application.config.js';
 import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
 import { FlService } from '../src/control-plane/fl/fl.service.js';
-import { AccessPolicy, defaultFlConfig } from '../src/control-plane/fl/fl-config.js';
+import {
+  AccessPolicy,
+  defaultFlConfig,
+} from '../src/control-plane/fl/fl-config.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
@@ -212,6 +215,7 @@ describe('Topology HTTP API', () => {
       agentId: firstAgentId,
       schemaVersion: 'v1',
       flMode: 'PUBLIC',
+      localTrainingEpochs: 5,
       nodes: {
         0: {
           id: secondAgentId,
@@ -226,25 +230,26 @@ describe('Topology HTTP API', () => {
         { id: secondAgentId, name: 'FL', grpc_addr: 'fl.example:443' },
       ],
     };
-    const server: Awaited<ReturnType<FlRepository['eligibleServers']>>[number] = {
-      __v: 0,
-      _id: secondAgentId,
-      name: 'FL',
-      grpcAddr: 'fl.example:443',
-      updatedAt: new Date(0),
-      accessPolicy: AccessPolicy.ACCEPT_ALL,
-      whitelistedAgentIds: [],
-      apiKeyHash: 'test-hash',
-      training_enabled: false,
-      configVersion: 1,
-      appliedConfigVersion: 0,
-      lastHeartbeat: null,
-      currentRoundStatus: null,
-      currentRoundId: null,
-      currentModelVersion: null,
-      validClientsCount: 0,
-      config: defaultFlConfig,
-    };
+    const server: Awaited<ReturnType<FlRepository['eligibleServers']>>[number] =
+      {
+        __v: 0,
+        _id: secondAgentId,
+        name: 'FL',
+        grpcAddr: 'fl.example:443',
+        updatedAt: new Date(0),
+        accessPolicy: AccessPolicy.ACCEPT_ALL,
+        whitelistedAgentIds: [],
+        apiKeyHash: 'test-hash',
+        training_enabled: false,
+        configVersion: 1,
+        appliedConfigVersion: 0,
+        lastHeartbeat: null,
+        currentRoundStatus: null,
+        currentRoundId: null,
+        currentModelVersion: null,
+        validClientsCount: 0,
+        config: defaultFlConfig,
+      };
     vi.spyOn(app.get(FlRepository), 'eligibleServers').mockResolvedValue([
       server,
     ]);
@@ -262,27 +267,31 @@ describe('Topology HTTP API', () => {
       roadClass: undefined,
       lengthM: undefined,
     };
+    const graph = {
+      agentId: firstAgentId,
+      flMode: 'PUBLIC',
+      localTrainingEpochs: 5,
+      schemaVersion: 'v1',
+      nodes: [details],
+      connections: [],
+      topology: {
+        nodes: { 0: { id: node.id, name: node.name } },
+        edge_index: [[], []],
+      },
+    } satisfies Awaited<ReturnType<AgentService['getTopology']>>;
     const getTopology = vi
       .spyOn(app.get(AgentService), 'getTopology')
-      .mockResolvedValue({
-        agentId: firstAgentId,
-        flMode: 'PUBLIC',
-        schemaVersion: 'v1',
-        nodes: [details],
-        connections: [],
-        topology: {
-          nodes: { 0: { id: node.id, name: node.name } },
-          edge_index: [[], []],
-        },
-      });
+      .mockResolvedValue(graph);
     const get = () =>
       request(app.getHttpServer()).get('/api/agents/me/topology');
     const initial = await get()
       .expect('X-RateLimit-Limit', '120')
       .expect(200, topology);
-    expect(getTopology).toHaveBeenCalledWith(firstAgentId, {
-      apiKeyHash: 'test-key-hash',
-    });
+    expect(getTopology).toHaveBeenCalledWith(
+      firstAgentId,
+      { apiKeyHash: 'test-key-hash' },
+      [server],
+    );
     expect(initial.headers.etag).toMatch(/^".+"$/);
     await get()
       .set('If-None-Match', `W/${initial.headers.etag}`)
@@ -297,11 +306,42 @@ describe('Topology HTTP API', () => {
     const nodeChanged = await get()
       .set('If-None-Match', updated.headers.etag)
       .expect(200, topology);
+    graph.localTrainingEpochs = topology.localTrainingEpochs = 7;
+    const configChanged = await get()
+      .set('If-None-Match', nodeChanged.headers.etag)
+      .expect(200, topology);
+    expect(configChanged.headers.etag).not.toBe(nodeChanged.headers.etag);
     server.grpcAddr = 'fl.example:50051';
     topology.fl_servers[0].grpc_addr = server.grpcAddr;
     await get()
-      .set('If-None-Match', nodeChanged.headers.etag)
+      .set('If-None-Match', configChanged.headers.etag)
       .expect(200, topology);
+  });
+
+  it('accepts an epochs-only agent configuration patch and rejects invalid epochs', async () => {
+    const update = vi
+      .spyOn(app.get(AgentService), 'updateConfig')
+      .mockResolvedValue({
+        agentId: firstAgentId,
+        flMode: 'PUBLIC',
+        localTrainingEpochs: 7,
+      });
+    const patch = () =>
+      request(app.getHttpServer()).patch(`/agents/${firstAgentId}/config`);
+    await patch().send({ localTrainingEpochs: 7 }).expect(200, {
+      agentId: firstAgentId,
+      flMode: 'PUBLIC',
+      localTrainingEpochs: 7,
+    });
+    for (const value of [0, -1, 1.5, '7', null]) {
+      await patch().send({ localTrainingEpochs: value }).expect(400);
+    }
+    await patch().send({}).expect(400);
+    expect(update).toHaveBeenCalledExactlyOnceWith(
+      firstAgentId,
+      { localTrainingEpochs: 7 },
+      expect.any(Object),
+    );
   });
 
   it('applies distinct limits to dashboard requests, authentication, and key rotation', async () => {
@@ -323,9 +363,14 @@ describe('Topology HTTP API', () => {
     await http.post('/auth/login').send({}).expect(429);
     await http.post(`/agents/${firstAgentId}/rotate-key`).expect(429);
     expect(rotate).toHaveBeenCalledTimes(10);
-    vi.spyOn(app.get(FlRepository), 'activeSchemaVersions').mockResolvedValue([]);
+    vi.spyOn(app.get(FlRepository), 'activeSchemaVersions').mockResolvedValue(
+      [],
+    );
     for (let count = 0; count < 120; count++) {
-      await http.get('/fl/status').expect('X-RateLimit-Limit', '120').expect(200);
+      await http
+        .get('/fl/status')
+        .expect('X-RateLimit-Limit', '120')
+        .expect(200);
     }
     await http.get('/fl/status').expect(429);
   });

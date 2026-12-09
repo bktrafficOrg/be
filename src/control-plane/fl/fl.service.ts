@@ -39,11 +39,7 @@ function generateServerKey() {
 }
 
 export function normalizeFlConfigEtag(etag: string): string {
-  return etag
-    .trim()
-    .replace(/^W\//i, '')
-    .trim()
-    .replace(/^"|"$/g, '');
+  return etag.trim().replace(/^W\//i, '').trim().replace(/^"|"$/g, '');
 }
 
 export function flConfigEtag(serverId: string, version: number) {
@@ -299,6 +295,10 @@ export class FlService {
 
       const parsed = flConfigSchema.safeParse({
         round: { ...server.config.round, ...patch.round },
+        local_training_cron:
+          patch.local_training_cron ?? server.config.local_training_cron,
+        local_training_epochs:
+          patch.local_training_epochs ?? server.config.local_training_epochs,
         fedprox: { ...server.config.fedprox, ...patch.fedprox },
         quality_gate:
           patch.quality_gate?.mode === undefined

@@ -103,6 +103,7 @@ export class AgentRepository {
         name: 1,
         description: 1,
         flMode: 1,
+        localTrainingEpochs: 1,
         status: 1,
         managedNodes: 1,
         monitoringSince: 1,
@@ -133,6 +134,7 @@ export class AgentRepository {
           description: 1,
           status: 1,
           flMode: 1,
+          localTrainingEpochs: 1,
           managedNodes: 1,
           createdAt: 1,
           monitoringSince: 1,
@@ -301,7 +303,12 @@ export class AgentRepository {
     > &
       Pick<
         AgentEntity,
-        'name' | 'description' | 'connections' | 'nodeAliases' | 'flMode'
+        | 'name'
+        | 'description'
+        | 'connections'
+        | 'nodeAliases'
+        | 'flMode'
+        | 'localTrainingEpochs'
       >,
     session: ClientSession,
   ) {
@@ -320,22 +327,27 @@ export class AgentRepository {
       .exec();
   }
 
-  async setFlMode(
+  async updateConfig(
     agentId: string,
-    flMode: AgentEntity['flMode'],
+    patch: Pick<AgentEntity, 'flMode' | 'localTrainingEpochs'>,
     session: ClientSession,
   ) {
     await this.agents.updateOne(
       { _id: agentId },
-      { $set: { flMode } },
-      { session },
+      { $set: patch },
+      { session, runValidators: true },
     );
   }
 
   async createDraft(
     agent: Pick<
       AgentEntity,
-      '_id' | 'ownerId' | 'name' | 'description' | 'flMode'
+      | '_id'
+      | 'ownerId'
+      | 'name'
+      | 'description'
+      | 'flMode'
+      | 'localTrainingEpochs'
     >,
     session: ClientSession,
   ) {

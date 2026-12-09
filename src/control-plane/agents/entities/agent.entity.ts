@@ -8,6 +8,8 @@ import type { TrainingMetrics } from '../training-metrics.js';
 
 import { DEFAULT_SCHEMA_VERSION } from '../../../common/schema-version.js';
 
+export const DEFAULT_LOCAL_TRAINING_EPOCHS = 5;
+
 export const flModes = ['PUBLIC', 'PRIVATE'] as const;
 export type FlMode = (typeof flModes)[number];
 
@@ -81,6 +83,14 @@ export class AgentEntity {
 
   @Prop({ type: String, enum: flModes, default: 'PUBLIC' })
   flMode?: FlMode;
+
+  @Prop({
+    type: Number,
+    default: DEFAULT_LOCAL_TRAINING_EPOCHS,
+    min: 1,
+    validate: Number.isSafeInteger,
+  })
+  localTrainingEpochs?: number;
 
   @Prop({
     type: String,

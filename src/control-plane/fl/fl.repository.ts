@@ -103,7 +103,9 @@ export class FlRepository implements OnModuleInit {
           },
         ],
       })
-      .select('_id name grpcAddr accessPolicy whitelistedAgentIds updatedAt')
+      .select(
+        '_id name grpcAddr accessPolicy whitelistedAgentIds updatedAt config.local_training_cron config.local_training_epochs',
+      )
       .sort({ _id: 1 })
       .lean()
       .exec();
