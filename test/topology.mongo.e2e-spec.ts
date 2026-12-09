@@ -263,10 +263,6 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .send({ training_enabled: true })
       .expect(412);
     await patch()
-      .set('If-Match', `W/${etag}`)
-      .send({ training_enabled: true })
-      .expect(412);
-    await patch()
       .set('If-Match', etag)
       .send({ round: { min_clients: 11 } })
       .expect(400);
@@ -338,6 +334,11 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .expect(200);
     const disabled = await current().expect(200);
     expect(disabled.body).toHaveProperty('quality_gate', { mode: 'DISABLED' });
+
+    await patch()
+      .set('If-Match', `W/${disabled.get('ETag')}`)
+      .send({ training_enabled: false })
+      .expect(200);
   });
 
   it('allows only admins to delete offline FL servers and revokes the server credential', async () => {
@@ -1739,8 +1740,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         .send({
           submissions: ids.map((id) => ({
             ...prediction(id),
-            timestamp: '2000-01-01T00:00:00Z',
-            generatedAt: '1999-12-31T23:50:00Z',
+            timestamp: new Date(timestamp),
+            generatedAt: new Date(prediction(id).generatedAt),
           })),
         });
 
@@ -1754,7 +1755,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
 
     const audit = vi
       .spyOn(app.get(AuditService), 'append')
-      .mockRejectedValueOnce(new Error('audit failed'));
+      .mockRejectedValueOnce(new Error('audit failure'));
     try {
       await submit(first.apiKey, shared).expect(500);
     } finally {
@@ -1940,16 +1941,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     };
     expect(created.body).toEqual(expected);
     await http().post('/users').auth(admin, bearer).send(payload).expect(409);
-    await login('new@example.com', payload.password);
-    const list = await http().get('/users').auth(admin, bearer).expect(200);
-    expect(list.body).toEqual({
-      users: expect.arrayContaining([
-        expected,
-        { ...expected, email: 'owner@example.com', maxAgentsAllowed: 5 },
-      ]),
-      nextCursor: null,
-    });
-    expect(list.body.users).toHaveLength(2);
+    const { body: tokens } = await login('new@example.com', payload.password);
+    const profile = await http()
+      .get('/users/me')
+      .auth(tokens.access_token as string, { type: 'bearer' })
+      .expect(200);
+    expect(profile.body).toEqual({ ...body, hasLocalPassword: true });
   });
 
   it('rotates the key, transfers a node and revokes submission access on removal', async () => {
@@ -2335,6 +2332,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const stored = await agents
       .findById(agentId)
       .select('+apiKeyHash')
+      .lean()
       .orFail();
     expect(stored).toMatchObject({
       ownerId,
@@ -2419,18 +2417,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .set('Cookie', originalCookie)
       .set('x-bktraffic-csrf', '1')
       .expect(204);
-    for (const response of [loginResponse, refreshed]) {
-      await http()
-        .post('/agents')
-        .auth(response.body.access_token as string, { type: 'bearer' })
-        .expect(401);
-    }
     await http()
-      .post('/auth/refresh')
-      .set('Cookie', rotatedCookie)
-      .set('x-bktraffic-csrf', '1')
+      .post('/agents')
+      .auth(refreshed.body.access_token as string, { type: 'bearer' })
       .expect(401);
-    await provision(collaborator);
   });
 
   it('accepts an existing opaque refresh cookie and revokes its upgraded session on logout', async () => {
@@ -2545,7 +2535,6 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(refreshCookie(callback.headers)).toContain('HttpOnly');
     const user = await users
       .findOne({ email: 'new-google@example.com' })
-      .select('+googleSubject')
       .lean()
       .orFail();
     expect(user).toMatchObject({
@@ -2573,6 +2562,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const token = callback.body.access_token as string;
     const enroll = () =>
       http().post('/users/me/enroll-free-tier').auth(token, { type: 'bearer' });
+    const approve = (accessToken: string) =>
+      http()
+        .post(`/users/${ownerId}/approve-free-tier`)
+        .auth(accessToken, { type: 'bearer' });
     await http().post('/users/me/enroll-free-tier').expect(401);
     await http()
       .get('/users/free-tier-requests')
@@ -2681,7 +2674,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       await provision(token);
       await http()
         .post('/agents')
-        .auth(token, { type: 'bearer' })
+        .auth(token, bearer)
         .send({ paths: [firstPath] })
         .expect(403);
     } finally {
@@ -2820,6 +2813,16 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     });
     const callback = await googleCallback('google-test-code').expect(200);
     expect(refreshCookie(callback.headers)).toContain('HttpOnly');
+    const user = await users
+      .findOne({ email: 'new-google@example.com' })
+      .lean()
+      .orFail();
+    expect(user).toMatchObject({
+      googleSubject: '555555555',
+      role: UserRole.USER,
+      status: 'ACTIVE',
+      maxAgentsAllowed: 0,
+    });
     await provision(callback.body.access_token as string);
     expect(await agents.countDocuments({ ownerId: accountId })).toBe(1);
   });

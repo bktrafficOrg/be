@@ -37,6 +37,14 @@ function generateServerKey() {
   return `bktraffic_fl_${randomBytes(32).toString('base64url')}`;
 }
 
+export function normalizeFlConfigEtag(etag: string): string {
+  return etag
+    .trim()
+    .replace(/^W\//i, '')
+    .trim()
+    .replace(/^"|"$/g, '');
+}
+
 export function flConfigEtag(serverId: string, version: number) {
   return `"fl-${serverId}-v${version}"`;
 }
@@ -209,12 +217,15 @@ export class FlService {
         HttpStatus.PRECONDITION_REQUIRED,
       );
     }
-    const validators = ifMatch.split(',').map((tag) => tag.trim());
+    const validators = ifMatch.split(',').map(normalizeFlConfigEtag);
 
     return this.repository.transact(async (session) => {
       const server = await this.repository.findServer(serverId, session);
       if (!server) throw new NotFoundException('FL server not found.');
-      if (!validators.includes(flConfigEtag(serverId, server.configVersion))) {
+      const currentEtag = normalizeFlConfigEtag(
+        flConfigEtag(serverId, server.configVersion),
+      );
+      if (!validators.includes(currentEtag)) {
         throw new PreconditionFailedException(
           'FL configuration has changed. Fetch it again before updating.',
         );
