@@ -11,6 +11,7 @@ import {
   AgentStatus,
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
+  DEFAULT_LOCAL_TRAINING_CRON,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../entities/node.entity.js';
 import { buildAgentTopology } from '../../control-plane/agents/agent-topology.js';
@@ -221,6 +222,8 @@ export class MongoRegistrationRepository implements OnModuleInit {
           flMode: agent.flMode ?? 'PUBLIC',
           localTrainingEpochs:
             agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
+          localTrainingCron:
+            agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
           schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
           managedNodes,
           nodes: agent.managedNodes,
@@ -256,6 +259,7 @@ export class MongoRegistrationRepository implements OnModuleInit {
         status: 1,
         flMode: 1,
         localTrainingEpochs: 1,
+        localTrainingCron: 1,
         nodeAliases: 1,
         connections: 1,
         topology: 1,

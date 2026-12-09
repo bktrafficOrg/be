@@ -104,6 +104,7 @@ export class AgentRepository {
         description: 1,
         flMode: 1,
         localTrainingEpochs: 1,
+        localTrainingCron: 1,
         status: 1,
         managedNodes: 1,
         monitoringSince: 1,
@@ -135,6 +136,7 @@ export class AgentRepository {
           status: 1,
           flMode: 1,
           localTrainingEpochs: 1,
+          localTrainingCron: 1,
           managedNodes: 1,
           createdAt: 1,
           monitoringSince: 1,
@@ -309,6 +311,7 @@ export class AgentRepository {
         | 'nodeAliases'
         | 'flMode'
         | 'localTrainingEpochs'
+        | 'localTrainingCron'
       >,
     session: ClientSession,
   ) {
@@ -329,7 +332,10 @@ export class AgentRepository {
 
   async updateConfig(
     agentId: string,
-    patch: Pick<AgentEntity, 'flMode' | 'localTrainingEpochs'>,
+    patch: Pick<
+      AgentEntity,
+      'flMode' | 'localTrainingEpochs' | 'localTrainingCron'
+    >,
     session: ClientSession,
   ) {
     await this.agents.updateOne(
@@ -348,6 +354,7 @@ export class AgentRepository {
       | 'description'
       | 'flMode'
       | 'localTrainingEpochs'
+      | 'localTrainingCron'
     >,
     session: ClientSession,
   ) {

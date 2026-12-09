@@ -51,7 +51,9 @@ function snapshot(server: FlServerEntity): FlConfigSnapshot {
     configVersion: server.configVersion,
     training_enabled: server.training_enabled,
     admissionMode: server.admissionMode ?? 'ACCEPT_ALL',
-    ...server.config,
+    round: server.config.round,
+    fedprox: server.config.fedprox,
+    quality_gate: server.config.quality_gate,
   };
 }
 
@@ -295,10 +297,6 @@ export class FlService {
 
       const parsed = flConfigSchema.safeParse({
         round: { ...server.config.round, ...patch.round },
-        local_training_cron:
-          patch.local_training_cron ?? server.config.local_training_cron,
-        local_training_epochs:
-          patch.local_training_epochs ?? server.config.local_training_epochs,
         fedprox: { ...server.config.fedprox, ...patch.fedprox },
         quality_gate:
           patch.quality_gate?.mode === undefined

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { cronSchema } from '../../common/cron.schema.js';
 
 export enum AccessPolicy {
   ACCEPT_ALL = 'ACCEPT_ALL',
@@ -11,64 +12,6 @@ export enum QualityGateMode {
   BOTH = 'BOTH',
   DISABLED = 'DISABLED',
 }
-
-const cronFields = [
-  { min: 0, max: 59 },
-  { min: 0, max: 23 },
-  { min: 1, max: 31, allowLast: true },
-  {
-    min: 1,
-    max: 12,
-    names: 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' '),
-  },
-  { min: 0, max: 6, names: 'mon tue wed thu fri sat sun'.split(' ') },
-];
-
-function validCronExpression(
-  expression: string,
-  { min, max, names, allowLast }: (typeof cronFields)[number],
-) {
-  const numeric = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(expression);
-  if (numeric) {
-    const [, first, last, step] = numeric;
-    if (first === '*' && last !== undefined) return false;
-    const start = first === '*' ? min : Number(first);
-    const end = Number(
-      last ?? (first === '*' || step !== undefined ? max : start),
-    );
-    return (
-      start >= min &&
-      start <= end &&
-      end <= max &&
-      (step === undefined || (Number(step) > 0 && Number(step) <= end - start))
-    );
-  }
-  if (allowLast && expression === 'last') return true;
-  const named = /^([a-z]+)(?:-([a-z]+))?$/.exec(expression);
-  if (!names || !named) return false;
-  const start = names.indexOf(named[1]);
-  const end = named[2] === undefined ? start : names.indexOf(named[2]);
-  return start >= 0 && end >= start;
-}
-
-const cronSchema = z
-  .string()
-  .trim()
-  .max(128)
-  .refine((cron) => {
-    const fields = cron.toLowerCase().split(/\s+/);
-    return (
-      fields.length === cronFields.length &&
-      fields.every((field, index) =>
-        field
-          .split(',')
-          .every((part) => validCronExpression(part, cronFields[index])),
-      )
-    );
-  }, 'Use a five-field APScheduler cron expression.')
-  .describe(
-    'Five-field APScheduler cron expression, with Monday as numeric weekday 0.',
-  );
 
 const roundSchema = z.strictObject({
   min_clients: z.int().positive(),
@@ -142,8 +85,6 @@ export const flConfigSchema = z.strictObject({
       message: 'max_clients must be at least min_clients.',
     },
   ),
-  local_training_cron: cronSchema.optional(),
-  local_training_epochs: z.int().positive().optional(),
   fedprox: fedproxSchema,
   quality_gate: qualityGateFields.superRefine(requireLossThresholds),
 });
@@ -157,8 +98,6 @@ export const flConfigPatchSchema = z
     training_enabled: z.boolean().optional(),
     admissionMode: admissionModeSchema.optional(),
     round: roundSchema.partial().optional(),
-    local_training_cron: cronSchema.optional(),
-    local_training_epochs: z.int().positive().optional(),
     fedprox: fedproxSchema.partial().optional(),
     quality_gate: qualityGateFields
       .partial()
@@ -169,15 +108,7 @@ export const flConfigPatchSchema = z
       ),
   })
   .refine(
-    ({
-      training_enabled,
-      admissionMode,
-      local_training_cron,
-      local_training_epochs,
-      ...groups
-    }) =>
-      local_training_cron !== undefined ||
-      local_training_epochs !== undefined ||
+    ({ training_enabled, admissionMode, ...groups }) =>
       training_enabled !== undefined ||
       admissionMode !== undefined ||
       Object.values(groups).some((group) => group && Object.keys(group).length),

@@ -204,16 +204,6 @@ class FlFedproxConfigPatchDto extends PartialType(FlFedproxConfigDto) {}
 class FlQualityGatePatchDto extends PartialType(FlQualityGateDto) {}
 
 export class FlConfigPatchDto {
-  @ApiPropertyOptional({ type: 'integer', minimum: 1, example: 5 })
-  local_training_epochs?: number;
-
-  @ApiPropertyOptional({
-    example: '0 3 * * *',
-    description:
-      'Five-field schedule for on-device training. The agent defaults to 03:00 in its time zone and requires at least 96 new 15-minute buckets with actual observations.',
-  })
-  local_training_cron?: string;
-
   @ApiPropertyOptional({ example: true })
   training_enabled?: boolean;
   @ApiPropertyOptional({ enum: admissionModes })
@@ -234,16 +224,6 @@ export class FlConfigPatchDto {
 }
 
 export class FlConfigSnapshotDto {
-  @ApiPropertyOptional({ type: 'integer', minimum: 1, example: 5 })
-  local_training_epochs?: number;
-
-  @ApiPropertyOptional({
-    example: '0 3 * * *',
-    description:
-      'Five-field schedule for on-device training. The agent defaults to 03:00 in its time zone and requires at least 96 new 15-minute buckets with actual observations.',
-  })
-  local_training_cron?: string;
-
   @ApiProperty({ type: 'integer', minimum: 1, example: 1 })
   configVersion: number;
 

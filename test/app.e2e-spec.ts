@@ -216,6 +216,7 @@ describe('Topology HTTP API', () => {
       schemaVersion: 'v1',
       flMode: 'PUBLIC',
       localTrainingEpochs: 5,
+      localTrainingCron: '0 3 * * *',
       nodes: {
         0: {
           id: secondAgentId,
@@ -271,6 +272,7 @@ describe('Topology HTTP API', () => {
       agentId: firstAgentId,
       flMode: 'PUBLIC',
       localTrainingEpochs: 5,
+      localTrainingCron: '0 3 * * *',
       schemaVersion: 'v1',
       nodes: [details],
       connections: [],
@@ -287,11 +289,9 @@ describe('Topology HTTP API', () => {
     const initial = await get()
       .expect('X-RateLimit-Limit', '120')
       .expect(200, topology);
-    expect(getTopology).toHaveBeenCalledWith(
-      firstAgentId,
-      { apiKeyHash: 'test-key-hash' },
-      [server],
-    );
+    expect(getTopology).toHaveBeenCalledWith(firstAgentId, {
+      apiKeyHash: 'test-key-hash',
+    });
     expect(initial.headers.etag).toMatch(/^".+"$/);
     await get()
       .set('If-None-Match', `W/${initial.headers.etag}`)
@@ -307,10 +307,14 @@ describe('Topology HTTP API', () => {
       .set('If-None-Match', updated.headers.etag)
       .expect(200, topology);
     graph.localTrainingEpochs = topology.localTrainingEpochs = 7;
+    graph.localTrainingCron = topology.localTrainingCron = '15 4 * * *';
     const configChanged = await get()
       .set('If-None-Match', nodeChanged.headers.etag)
       .expect(200, topology);
     expect(configChanged.headers.etag).not.toBe(nodeChanged.headers.etag);
+    await request(app.getHttpServer())
+      .get('/api/agents/me/metadata')
+      .expect(200, JSON.parse(JSON.stringify(graph)));
     server.grpcAddr = 'fl.example:50051';
     topology.fl_servers[0].grpc_addr = server.grpcAddr;
     await get()
@@ -318,28 +322,86 @@ describe('Topology HTTP API', () => {
       .expect(200, topology);
   });
 
-  it('accepts an epochs-only agent configuration patch and rejects invalid epochs', async () => {
+  it('pulls independent Agent settings in PRIVATE mode without an FL server', async () => {
+    const graph = app.get(MongoRegistrationRepository);
+    const find = vi
+      .spyOn(graph, 'findAgent')
+      .mockImplementation(async (agentId) => ({
+        agentId,
+        flMode: 'PRIVATE',
+        localTrainingEpochs: agentId === firstAgentId ? 3 : 9,
+        localTrainingCron:
+          agentId === firstAgentId ? '0 3 * * *' : '15 4 * * *',
+        schemaVersion: 'v1',
+        managedNodes: [],
+        nodes: [],
+        topology: { nodes: {}, edge_index: [[], []] },
+      }));
+    const servers = vi
+      .spyOn(app.get(FlRepository), 'eligibleServers')
+      .mockResolvedValue([]);
+    const http = request(app.getHttpServer());
+    for (const [agentId, localTrainingEpochs, localTrainingCron] of [
+      [firstAgentId, 3, '0 3 * * *'],
+      [secondAgentId, 9, '15 4 * * *'],
+    ] as const) {
+      const { body } = await http
+        .get('/api/agents/me/metadata')
+        .set('x-api-key', agentId)
+        .expect(200);
+      expect(body).toMatchObject({
+        agentId,
+        flMode: 'PRIVATE',
+        localTrainingEpochs,
+        localTrainingCron,
+      });
+    }
+    expect(servers).not.toHaveBeenCalled();
+    const { body } = await http
+      .get('/api/agents/me/topology')
+      .set('x-api-key', secondAgentId)
+      .expect(200);
+    expect(body).toMatchObject({
+      agentId: secondAgentId,
+      localTrainingEpochs: 9,
+      localTrainingCron: '15 4 * * *',
+      fl_servers: [],
+    });
+    expect(find).toHaveBeenLastCalledWith(
+      secondAgentId,
+      undefined,
+      false,
+      'test-key-hash',
+    );
+  });
+
+  it('accepts agent-local epochs and cron and rejects invalid settings', async () => {
     const update = vi
       .spyOn(app.get(AgentService), 'updateConfig')
       .mockResolvedValue({
         agentId: firstAgentId,
         flMode: 'PUBLIC',
         localTrainingEpochs: 7,
+        localTrainingCron: '15 4 * * *',
       });
     const patch = () =>
       request(app.getHttpServer()).patch(`/agents/${firstAgentId}/config`);
-    await patch().send({ localTrainingEpochs: 7 }).expect(200, {
-      agentId: firstAgentId,
-      flMode: 'PUBLIC',
-      localTrainingEpochs: 7,
-    });
+    await patch()
+      .send({ localTrainingEpochs: 7, localTrainingCron: '15 4 * * *' })
+      .expect(200, {
+        agentId: firstAgentId,
+        flMode: 'PUBLIC',
+        localTrainingEpochs: 7,
+        localTrainingCron: '15 4 * * *',
+      });
     for (const value of [0, -1, 1.5, '7', null]) {
       await patch().send({ localTrainingEpochs: value }).expect(400);
     }
+    await patch().send({ localTrainingCron: '60 4 * * *' }).expect(400);
     await patch().send({}).expect(400);
     expect(update).toHaveBeenCalledExactlyOnceWith(
       firstAgentId,
-      { localTrainingEpochs: 7 },
+      { localTrainingEpochs: 7, localTrainingCron: '15 4 * * *' },
       expect.any(Object),
     );
   });

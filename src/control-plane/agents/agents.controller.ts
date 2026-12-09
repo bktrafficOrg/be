@@ -315,6 +315,15 @@ export class AgentNodesController {
 export class AgentTopologyPullController {
   constructor(@Inject(AgentService) private readonly agents: AgentService) {}
 
+  @Get('metadata')
+  @MachineApi()
+  @Header('Cache-Control', 'no-store')
+  metadata(@Req() request: MachineRequest) {
+    return this.agents.getTopology(request.agentId, {
+      apiKeyHash: request.apiKeyHash,
+    });
+  }
+
   @Get('topology')
   @MachineApi()
   async pull(

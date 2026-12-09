@@ -9,6 +9,7 @@ import type { TrainingMetrics } from '../training-metrics.js';
 import { DEFAULT_SCHEMA_VERSION } from '../../../common/schema-version.js';
 
 export const DEFAULT_LOCAL_TRAINING_EPOCHS = 5;
+export const DEFAULT_LOCAL_TRAINING_CRON = '0 3 * * *';
 
 export const flModes = ['PUBLIC', 'PRIVATE'] as const;
 export type FlMode = (typeof flModes)[number];
@@ -91,6 +92,9 @@ export class AgentEntity {
     validate: Number.isSafeInteger,
   })
   localTrainingEpochs?: number;
+
+  @Prop({ type: String, default: DEFAULT_LOCAL_TRAINING_CRON })
+  localTrainingCron?: string;
 
   @Prop({
     type: String,

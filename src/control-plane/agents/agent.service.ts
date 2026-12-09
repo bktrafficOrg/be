@@ -27,6 +27,7 @@ import { MongoRegistrationRepository } from '../../topology/storage/mongo-regist
 import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
+  DEFAULT_LOCAL_TRAINING_CRON,
   type AgentEntity,
   type AgentNodeAlias,
   AgentStatus,
@@ -96,6 +97,7 @@ export class AgentService {
       flMode: agent.flMode ?? 'PUBLIC',
       localTrainingEpochs:
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
+      localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
       setupCompleted: Boolean(
         agent.controlPlaneConnectedAt || lastSubmissionAt,
       ),
@@ -200,7 +202,7 @@ export class AgentService {
 
   async pullTopology(agentId: string, apiKeyHash: string) {
     const servers = await this.flServers.eligibleServers(agentId);
-    const graph = await this.getTopology(agentId, { apiKeyHash }, servers);
+    const graph = await this.getTopology(agentId, { apiKeyHash });
     const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
     const nodes = Object.fromEntries(
       Object.entries(graph.topology.nodes).map(([index, node]) => {
@@ -243,7 +245,6 @@ export class AgentService {
   async getTopology(
     agentId: string,
     auth: HumanPrincipal | { apiKeyHash: string },
-    eligibleServers?: Awaited<ReturnType<FlRepository['eligibleServers']>>,
   ) {
     const topology = await this.graph.findAgent(
       agentId,
@@ -252,11 +253,6 @@ export class AgentService {
       'apiKeyHash' in auth ? auth.apiKeyHash : undefined,
     );
     if (!topology) throw new NotFoundException('Agent not found.');
-    const primaryConfig =
-      'apiKeyHash' in auth
-        ? (eligibleServers ??
-            (await this.flServers.eligibleServers(agentId)))[0]?.config
-        : undefined;
     const aliases = new Map(
       topology.nodeAliases?.map((node) => [node.nodeId, node]),
     );
@@ -266,11 +262,8 @@ export class AgentService {
     return {
       agentId,
       flMode: topology.flMode,
-      localTrainingEpochs:
-        primaryConfig?.local_training_epochs ?? topology.localTrainingEpochs,
-      ...(primaryConfig?.local_training_cron !== undefined && {
-        localTrainingCron: primaryConfig.local_training_cron,
-      }),
+      localTrainingEpochs: topology.localTrainingEpochs,
+      localTrainingCron: topology.localTrainingCron,
       schemaVersion: topology.schemaVersion,
       nodes: topology.nodes.map(
         ({
@@ -401,6 +394,10 @@ export class AgentService {
           patch.localTrainingEpochs ??
           agent.localTrainingEpochs ??
           DEFAULT_LOCAL_TRAINING_EPOCHS,
+        localTrainingCron:
+          patch.localTrainingCron ??
+          agent.localTrainingCron ??
+          DEFAULT_LOCAL_TRAINING_CRON,
       };
     });
   }
