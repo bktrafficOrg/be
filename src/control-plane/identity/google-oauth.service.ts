@@ -18,7 +18,11 @@ const flowSchema = z.object({
   nonce: z.string().length(43),
   codeVerifier: z.string().min(43).max(128),
 });
-export type GoogleIdentity = { subject: string; email: string };
+export type GoogleIdentity = {
+  subject: string;
+  email: string;
+  displayName?: string;
+};
 
 @Injectable()
 export class GoogleOAuthService {
@@ -98,11 +102,16 @@ export class GoogleOAuthService {
         .object({
           sub: z.string().min(1).max(255),
           email: emailAddress,
+          name: z.string().trim().min(1).max(120).optional().catch(undefined),
           nonce: z.literal(flow.nonce),
           email_verified: z.literal(true),
         })
         .parse(ticket.getPayload());
-      return { subject: claims.sub, email: claims.email };
+      return {
+        subject: claims.sub,
+        email: claims.email,
+        ...(claims.name && { displayName: claims.name }),
+      };
     } catch {
       throw new UnauthorizedException('Google sign-in could not be verified.');
     }

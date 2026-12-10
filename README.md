@@ -119,7 +119,7 @@ Set `BKTRAFFIC_TEST_MONGODB_URI` to a test replica-set URI to run transaction te
 
 Set `BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL` and `BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD` in the backend `.env` or runtime environment to provision an active admin before the API starts listening. The password is only used when creating the account. Each startup checks the configured email and fails if it belongs to a regular or suspended account. Leave both variables unset to manage admin accounts manually.
 
-Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New accounts start with an agent quota of zero.
+Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New standard user accounts start with an active Free plan and one agent slot.
 
 New passwords require 6–1,024 characters, including at least one letter and one digit from 0 to 9. Special characters are optional. This applies to signup, operator and admin account creation, password changes and password resets. Existing passwords continue to work.
 
@@ -127,13 +127,13 @@ New passwords require 6–1,024 characters, including at least one letter and on
 | --- | --- |
 | `GET /auth/providers` | Reports whether Google OAuth is configured so the console can show the Google sign-in button. |
 | `POST /auth/login` | Accepts `{ "email": "...", "password": "..." }`. Returns a one-hour JWT as `access_token` and sets a seven-day HttpOnly `refresh_token` cookie. |
-| `POST /auth/register` | Public signup with `{"email":"…","password":"…"}`. Returns `201` with a `USER` profile and zero agent quota. Duplicate email returns `409`. Sign in through `POST /auth/login` after signup. |
+| `POST /auth/register` | Public signup with `{"email":"…","password":"…"}`. Returns `201` with a `USER` profile and one agent slot on the active Free plan. Duplicate email returns `409`. Sign in through `POST /auth/login` after signup. |
 | `GET /auth/google` | Redirects to Google. Enable the route by configuring the three `GOOGLE_*` values and registering the exact callback URI. |
-| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active user with quota zero on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
+| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active user with the Free plan and one agent slot on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
 | `POST /auth/refresh` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Rotates the cookie within the original seven-day session and returns a new access token. |
 | `POST /auth/logout` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Revokes the current session, invalidates all access tokens issued for that session, and clears the cookie. Other sessions for the same account stay signed in. |
 | `GET /users?after=<cursor>` | Admin only. Lists up to 50 user accounts and returns `nextCursor` when another page is available. |
-| `POST /users` | Admin only. Creates a user with quota 0 from `{"email":"…","password":"…"}`. |
+| `POST /users` | Admin only. Creates a user with an active Free plan and one agent slot from `{"email":"…","password":"…"}`. |
 | `GET /users/me` | Returns the signed-in user’s ID, email, display name, role, status, agent quota and `hasLocalPassword`. |
 | `PATCH /users/me` | Updates the display name. Send `{"displayName":"Edge operator"}`. The email remains the sign-in identity. |
 | `POST /auth/password/change` | Send a bearer token and `{"currentPassword":"…","newPassword":"…"}`. Returns `204` and ends all human sessions for the account. |
@@ -153,6 +153,8 @@ Account deletion removes the user and their refresh sessions and agents in one t
 
 ## Subscriptions
 
+New user accounts receive Free during account creation. A welcome email is attempted once after the transaction commits when SMTP is configured. Set `WELCOME_DASHBOARD_URL` to the public dashboard URL when it differs from `/console` on the Google OAuth origin. Without either setting, the link defaults to `http://localhost:3000/console`.
+
 | Plan | Agent quota | Duration |
 | --- | ---: | --- |
 | Free (`FREE`) | 1 | Until cancelled or upgraded |
@@ -161,7 +163,7 @@ Account deletion removes the user and their refresh sessions and agents in one t
 | Endpoint | Contract |
 | --- | --- |
 | `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
-| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, `PENDING`, and the account's current quota. One request can be pending at a time. |
+| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, `PENDING`, and the account's current quota. If Free is already active, a Free request returns the existing subscription as `ACTIVE`. One request can be pending at a time. |
 | `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
 | `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled and replaced records. Pass `nextCursor` as `before` for the next page. |
 | `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active plan. Cancelling a pending upgrade preserves the active plan. Cancelling an active plan sets the quota to zero. |
@@ -182,7 +184,7 @@ After approval, call the checkout endpoint and open its `checkoutUrl`. Checkout 
 
 See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
 
-The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. The quota takes effect after admin approval. Existing agents continue operating after cancellation or a quota decrease, and their original slots count toward any new quota. Cancellation of Plus sets the quota to zero until another request is approved.
+The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. For legacy accounts requesting Free manually, the quota takes effect after admin approval. Existing agents continue operating after cancellation or a quota decrease, and their original slots count toward any new quota. Cancellation of Plus sets the quota to zero until another request is approved.
 
 Request emails go to active admins and activation emails go to applicants. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
 

@@ -25,15 +25,45 @@ const flowSegmentSchema = z.object({
   }),
 });
 
-const searchSchema = z.object({
-  results: z.array(
+const placeSchema = z.object({
+  position: z.object({
+    lat: z.number().min(-90).max(90),
+    lon: z.number().min(-180).max(180),
+  }),
+});
+const searchSchema = z.object({ results: z.array(placeSchema) });
+const suggestionSchema = placeSchema.extend({
+  id: z.string().optional(),
+  poi: z.object({ name: z.string().optional() }).optional(),
+  address: z
+    .object({
+      freeformAddress: z.string().optional(),
+      municipality: z.string().optional(),
+      countrySubdivision: z.string().optional(),
+      country: z.string().optional(),
+    })
+    .optional(),
+});
+export interface Coordinates {
+  lat: number;
+  lng: number;
+}
+
+export const reverseAddressSchema = z.object({
+  address: z.string().nullable(),
+});
+const reverseResponseSchema = z.object({
+  addresses: z.array(
     z.object({
-      position: z.object({
-        lat: z.number().min(-90).max(90),
-        lon: z.number().min(-180).max(180),
-      }),
+      address: z.object({ freeformAddress: z.string().optional() }),
     }),
   ),
+});
+
+export const placeSuggestionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  subLabel: z.string(),
 });
 
 @Injectable()
@@ -78,20 +108,7 @@ export class TomtomService {
   }
 
   async searchPlace(query: string) {
-    const tomtom = this.config.tomtom;
-    if (!tomtom)
-      throw new ServiceUnavailableException('TomTom is not configured.');
-
-    const url = new URL(tomtom.searchUrl);
-    url.pathname = `${url.pathname.replace(/\/$/, '')}/${encodeURIComponent(query)}.json`;
-    url.searchParams.set('key', tomtom.apiKey);
-    url.searchParams.set('limit', '1');
-
-    const body = await this.getJson(
-      url,
-      tomtom.timeoutMs,
-      'TomTom could not search for the place.',
-    );
+    const body = await this.fetchPlaces(query, 1);
     const result = searchSchema.safeParse(body);
     if (!result.success)
       throw new BadGatewayException(
@@ -101,6 +118,89 @@ export class TomtomService {
     return {
       position: position ? { lat: position.lat, lng: position.lon } : null,
     };
+  }
+
+  async suggestPlaces(query: string, near?: Coordinates) {
+    const body = await this.fetchPlaces(query, 10, true, near);
+    const result = z.object({ results: z.array(z.unknown()) }).safeParse(body);
+    if (!result.success)
+      throw new BadGatewayException(
+        'TomTom returned invalid place suggestions.',
+      );
+
+    const suggestions = new Map<
+      string,
+      z.infer<typeof placeSuggestionSchema>
+    >();
+    for (const row of result.data.results.slice(0, 10)) {
+      const place = suggestionSchema.safeParse(row);
+      if (!place.success) continue;
+      const { address, poi, position, id: providerId } = place.data;
+      const formatted = address?.freeformAddress?.trim();
+      const label = poi?.name?.trim() || formatted;
+      if (!label) continue;
+      const subLabel =
+        formatted && formatted !== label
+          ? formatted
+          : [
+              address?.municipality,
+              address?.countrySubdivision,
+              address?.country,
+            ]
+              .filter((part) => part && !label.includes(part))
+              .filter((part, index, parts) => parts.indexOf(part) === index)
+              .join(', ');
+      // The coordinate prefix lets the UI resolve a selected place without another lookup.
+      const id = `${position.lat},${position.lon}:${providerId ?? label}`;
+      suggestions.set(id, { id, label, subLabel });
+    }
+    return [...suggestions.values()];
+  }
+
+  async reverseGeocode({ lat, lng }: Coordinates) {
+    const tomtom = this.config.tomtom;
+    if (!tomtom)
+      throw new ServiceUnavailableException('TomTom is not configured.');
+
+    const url = new URL(tomtom.reverseUrl);
+    url.pathname = `${url.pathname.replace(/\/$/, '')}/${lat},${lng}.json`;
+    url.searchParams.set('key', tomtom.apiKey);
+    const body = await this.getJson(
+      url,
+      tomtom.timeoutMs,
+      'TomTom could not resolve the address.',
+    );
+    const result = reverseResponseSchema.safeParse(body);
+    if (!result.success)
+      throw new BadGatewayException('TomTom returned an invalid address.');
+    return {
+      address:
+        result.data.addresses[0]?.address.freeformAddress?.trim() || null,
+    };
+  }
+
+  private fetchPlaces(
+    query: string,
+    limit: number,
+    typeahead = false,
+    near?: Coordinates,
+  ) {
+    const tomtom = this.config.tomtom;
+    if (!tomtom)
+      throw new ServiceUnavailableException('TomTom is not configured.');
+
+    const url = new URL(tomtom.searchUrl);
+    url.pathname = `${url.pathname.replace(/\/$/, '')}/${encodeURIComponent(query)}.json`;
+    url.searchParams.set('key', tomtom.apiKey);
+    url.searchParams.set('limit', String(limit));
+    if (typeahead) url.searchParams.set('typeahead', 'true');
+    if (near) url.searchParams.set('geobias', `point:${near.lat},${near.lng}`);
+
+    return this.getJson(
+      url,
+      tomtom.timeoutMs,
+      'TomTom could not search for the place.',
+    );
   }
 
   private async getJson(

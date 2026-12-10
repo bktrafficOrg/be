@@ -4,6 +4,8 @@ import { getModelToken } from '@nestjs/mongoose';
 import { hash } from 'argon2';
 import type { Model } from 'mongoose';
 import { AppModule } from '../../app.module.js';
+import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
+import { UsersService } from '../identity/users.service.js';
 import { createOperatorUserSchema } from '../identity/dto/identity.schemas.js';
 import {
   LEGACY_USER_ROLE,
@@ -28,15 +30,24 @@ try {
     );
   }
   const { password, ...profile } = user.data;
-  const users = app.get<Model<UserEntity>>(getModelToken(UserEntity.name));
-  await users.init();
-  const userId = randomUUID();
-  await users.create({
-    _id: userId,
-    ...profile,
-    ...(password && { passwordHash: await hash(password) }),
-  });
-  console.log(`Created user ${userId}.`);
+  if (profile.role === UserRole.USER) {
+    const created = await app.get(UsersService).registerOperatorUser({
+      email: profile.email,
+      googleSubject: profile.googleSubject,
+      password,
+    });
+    await app.get(WelcomeEmailService).send(created);
+    console.log(`Created user ${created._id}.`);
+  } else {
+    const users = app.get<Model<UserEntity>>(getModelToken(UserEntity.name));
+    const userId = randomUUID();
+    await users.create({
+      _id: userId,
+      ...profile,
+      ...(password && { passwordHash: await hash(password) }),
+    });
+    console.log(`Created user ${userId}.`);
+  }
 } finally {
   await app.close();
 }

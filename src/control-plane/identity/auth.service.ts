@@ -15,6 +15,7 @@ import type { LoginDto } from './dto/login.dto.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
 import { type UserEntity, UserStatus } from './entities/user.entity.js';
 import type { GoogleIdentity } from './google-oauth.service.js';
+import { UsersService } from './users.service.js';
 import { IdentityRepository } from './identity.repository.js';
 
 const ISSUER = 'bktraffic';
@@ -43,6 +44,7 @@ export class AuthService {
     @Inject(JwtService) private readonly jwt: JwtService,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
+    @Inject(UsersService) private readonly users: UsersService,
   ) {}
 
   async login({ email, password }: LoginDto) {
@@ -67,13 +69,14 @@ export class AuthService {
     return this.startSession(user, 'GOOGLE');
   }
 
-  private async findOrRegisterGoogleUser({ email, subject }: GoogleIdentity) {
+  private async findOrRegisterGoogleUser(identity: GoogleIdentity) {
+    const { email, subject } = identity;
     const linked = await this.identities.findByGoogleSubject(subject);
     if (linked) return linked;
     // Email can detect a collision. Only the Google subject authenticates an existing account.
     if (!(await this.identities.emailExists(email))) {
       try {
-        return await this.identities.createGoogleUser(email, subject);
+        return await this.users.registerGoogleUser(identity);
       } catch (error) {
         if (!(error instanceof mongo.MongoServerError && error.code === 11000))
           throw error;

@@ -11,7 +11,6 @@ import {
 import { PayosClient } from './payos.client.js';
 import { PaymentWebhookController } from './payment-webhook.controller.js';
 import { SubscriptionsController } from './subscriptions.controller.js';
-import { SubscriptionsRepository } from './subscriptions.repository.js';
 import { SubscriptionsService } from './subscriptions.service.js';
 
 @Module({
@@ -24,7 +23,7 @@ import { SubscriptionsService } from './subscriptions.service.js';
     ]),
   ],
   controllers: [SubscriptionsController, PaymentWebhookController],
-  providers: [SubscriptionsRepository, SubscriptionsService, PayosClient],
+  providers: [SubscriptionsService, PayosClient],
   exports: [MongooseModule],
 })
 export class SubscriptionsModule implements OnModuleInit {

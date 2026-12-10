@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Connection, Model } from 'mongoose';
+import {
+  PLAN_QUOTAS,
+  SubscriptionPlan,
+} from '../subscriptions/entities/subscription.entity.js';
 import { RefreshSessionEntity } from './entities/refresh-session.entity.js';
 import {
   UserEntity,
@@ -53,15 +57,17 @@ export class IdentityRepository {
   }
 
   async createUser(
-    email: string,
-    passwordHash: string,
+    account: Pick<
+      UserEntity,
+      'email' | 'passwordHash' | 'googleSubject' | 'displayName'
+    >,
     session: ClientSession,
   ) {
     return new this.users({
       _id: randomUUID(),
-      email,
-      passwordHash,
+      ...account,
       role: UserRole.USER,
+      maxAgentsAllowed: PLAN_QUOTAS[SubscriptionPlan.FREE],
     }).save({ session });
   }
 
@@ -75,17 +81,6 @@ export class IdentityRepository {
 
   emailExists(email: string) {
     return this.users.exists({ email }).read('primary').exec();
-  }
-
-  async createGoogleUser(email: string, googleSubject: string) {
-    return this.users.create({
-      _id: randomUUID(),
-      email,
-      googleSubject,
-      role: UserRole.USER,
-      status: UserStatus.ACTIVE,
-      maxAgentsAllowed: 0,
-    });
   }
 
   async findActiveAdminEmails() {

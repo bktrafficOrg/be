@@ -11,6 +11,7 @@ import { TopologyModule } from './topology/topology.module.js';
 import { MapModule } from './map/map.module.js';
 import { ForecastModule } from './forecast/forecast.module.js';
 import { TomtomModule } from './tomtom/tomtom.module.js';
+import { VersionsModule } from './versions/versions.module.js';
 
 @Injectable()
 class MongoStorageConfig implements MongooseOptionsFactory {
@@ -40,6 +41,7 @@ class MongoStorageConfig implements MongooseOptionsFactory {
     MapModule,
     ForecastModule,
     TomtomModule,
+    VersionsModule,
   ],
 })
 export class AppModule {}

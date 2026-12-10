@@ -13,6 +13,7 @@ import { uuid } from '../common/uuid.schema.js';
 import { applicationConfig } from '../config/application.config.js';
 import { TomtomService } from '../tomtom/tomtom.service.js';
 import { MapService } from './map.service.js';
+import { PlaceSuggestionsService } from './place-suggestions.service.js';
 
 const timestampSchema = z
   .union([
@@ -69,5 +70,53 @@ export class MapController {
     @Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[],
   ) {
     return this.mapService.getTrafficForecast(timestamp ?? Date.now(), nodeIds);
+  }
+}
+
+const coordinate = (limit: number) =>
+  z
+    .string()
+    .trim()
+    .regex(/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i)
+    .transform(Number)
+    .pipe(z.number().min(-limit).max(limit));
+export const coordinatesSchema = z.object({
+  lat: coordinate(90),
+  lng: coordinate(180),
+});
+export const suggestSchema = z
+  .object({
+    q: z.string().trim().min(1).max(200),
+    ...coordinatesSchema.partial().shape,
+  })
+  .refine(({ lat, lng }) => (lat === undefined) === (lng === undefined));
+
+@Controller('api')
+export class PlaceSuggestionsController {
+  constructor(
+    @Inject(PlaceSuggestionsService)
+    private readonly places: PlaceSuggestionsService,
+  ) {}
+
+  @Get(['locations/suggest', 'map/suggest'])
+  @Header('Cache-Control', 'no-store')
+  @UsePipes(StandardSchemaValidationPipe)
+  suggest(
+    @Query({ schema: suggestSchema })
+    { q, lat, lng }: z.infer<typeof suggestSchema>,
+  ) {
+    return lat !== undefined && lng !== undefined
+      ? this.places.suggest(q, { lat, lng })
+      : this.places.suggest(q);
+  }
+
+  @Get('locations/reverse')
+  @Header('Cache-Control', 'no-store')
+  @UsePipes(StandardSchemaValidationPipe)
+  reverse(
+    @Query({ schema: coordinatesSchema })
+    coordinates: z.infer<typeof coordinatesSchema>,
+  ) {
+    return this.places.reverse(coordinates);
   }
 }

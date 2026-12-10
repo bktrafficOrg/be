@@ -54,6 +54,7 @@ import {
   type TopologyRegistrationPlan,
 } from '../src/topology/storage/mongo-registration.repository.js';
 import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
+import { PlaceSuggestionsService } from '../src/map/place-suggestions.service.js';
 import { TomtomService } from '../src/tomtom/tomtom.service.js';
 
 describe('Topology HTTP API', () => {
@@ -622,6 +623,51 @@ describe('Topology HTTP API', () => {
       expect(search).toHaveBeenCalledExactlyOnceWith('Hà Nội');
     } finally {
       search.mockRestore();
+    }
+  });
+
+  it('returns public place suggestions and rejects invalid queries', async () => {
+    const http = request(app.getHttpServer());
+    const results = [
+      { id: '21.03,105.85:hanoi', label: 'Hà Nội', subLabel: 'Việt Nam' },
+    ];
+    const suggest = vi
+      .spyOn(app.get(PlaceSuggestionsService), 'suggest')
+      .mockResolvedValue(results);
+    try {
+      await http.get('/api/map/suggest').expect(400);
+      await http.get('/api/map/suggest').query({ q: '   ' }).expect(400);
+      await http
+        .get('/api/map/suggest')
+        .query({ q: 'x'.repeat(201) })
+        .expect(400);
+      await http
+        .get('/api/map/suggest')
+        .query({ q: ' Hà Nội ' })
+        .expect('Cache-Control', 'no-store')
+        .expect(200, results);
+      expect(suggest).toHaveBeenCalledExactlyOnceWith('Hà Nội');
+    } finally {
+      suggest.mockRestore();
+    }
+  });
+
+  it('validates coordinate pairs and serves the location endpoints', async () => {
+    const http = request(app.getHttpServer());
+    const places = app.get(PlaceSuggestionsService);
+    const suggest = vi.spyOn(places, 'suggest').mockResolvedValue([]);
+    const reverse = vi.spyOn(places, 'reverse').mockResolvedValue({ address: 'Hà Nội' });
+    try {
+      await http.get('/api/locations/suggest').query({ q: 'cafe', lat: '21' }).expect(400);
+      await http.get('/api/locations/suggest').query({ q: 'cafe', lat: '21', lng: '105' }).expect(200, []);
+      expect(suggest).toHaveBeenCalledWith('cafe', { lat: 21, lng: 105 });
+      await http.get('/api/locations/reverse').query({ lat: '91', lng: '105' }).expect(400);
+      await http.get('/api/locations/reverse').query({ lat: '', lng: '105' }).expect(400);
+      await http.get('/api/locations/reverse').query({ lat: '21', lng: '105' }).expect(200, { address: 'Hà Nội' });
+      expect(reverse).toHaveBeenCalledExactlyOnceWith({ lat: 21, lng: 105 });
+    } finally {
+      suggest.mockRestore();
+      reverse.mockRestore();
     }
   });
 

@@ -4,7 +4,8 @@ import { ForecastModule } from '../forecast/forecast.module.js';
 import { TomtomModule } from '../tomtom/tomtom.module.js';
 import { TopologyStorageModule } from '../topology/storage/topology-storage.module.js';
 import { MapService } from './map.service.js';
-import { MapController } from './map.controller.js';
+import { MapController, PlaceSuggestionsController } from './map.controller.js';
+import { PlaceSuggestionsService } from './place-suggestions.service.js';
 
 @Module({
   imports: [
@@ -13,7 +14,7 @@ import { MapController } from './map.controller.js';
     TomtomModule,
     TopologyStorageModule,
   ],
-  controllers: [MapController],
-  providers: [MapService],
+  controllers: [MapController, PlaceSuggestionsController],
+  providers: [MapService, PlaceSuggestionsService],
 })
 export class MapModule {}

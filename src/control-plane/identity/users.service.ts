@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
   ForbiddenException,
@@ -22,6 +23,14 @@ import {
   normalizeUserRole,
 } from './entities/user.entity.js';
 import type { HumanPrincipal } from './guards/human-auth.guard.js';
+import {
+  PLAN_QUOTAS,
+  SubscriptionPlan,
+  SubscriptionStatus,
+} from '../subscriptions/entities/subscription.entity.js';
+import { SubscriptionsRepository } from '../subscriptions/subscriptions.repository.js';
+import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
+import type { GoogleIdentity } from './google-oauth.service.js';
 import { IdentityRepository } from './identity.repository.js';
 export const USER_DELETED = 'user.deleted';
 
@@ -52,6 +61,10 @@ export class UsersService {
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(EventEmitter2) private readonly events: EventEmitter2,
+    @Inject(SubscriptionsRepository)
+    private readonly subscriptions: SubscriptionsRepository,
+    @Inject(WelcomeEmailService)
+    private readonly welcomeEmail: WelcomeEmailService,
   ) {}
 
   async listUsers(after?: string) {
@@ -60,22 +73,53 @@ export class UsersService {
     return { users, nextCursor: records.length > 50 ? users[49].userId : null };
   }
 
-  createUser(
-    actor: HumanPrincipal,
-    input: z.infer<typeof createUserSchema>,
-  ) {
-    return this.saveNewUser(input, actor);
+  createUser(actor: HumanPrincipal, input: z.infer<typeof createUserSchema>) {
+    return this.registerUser(input, actor);
   }
 
-  registerUser(input: z.infer<typeof createUserSchema>) {
-    return this.saveNewUser(input);
+  async registerUser(
+    input: z.infer<typeof createUserSchema>,
+    admin?: HumanPrincipal,
+  ) {
+    try {
+      return profile(await this.saveNewUser(input, admin));
+    } catch (error) {
+      if (error instanceof mongo.MongoServerError && error.code === 11000) {
+        throw new ConflictException('A user already uses this email.');
+      }
+      throw error;
+    }
+  }
+
+  registerGoogleUser({ email, subject, displayName }: GoogleIdentity) {
+    return this.saveNewUser({ email, googleSubject: subject, displayName });
+  }
+
+  registerOperatorUser(input: {
+    email: string;
+    password?: string;
+    googleSubject?: string;
+  }) {
+    return this.saveNewUser(input, undefined, false);
   }
 
   private async saveNewUser(
-    { email, password }: z.infer<typeof createUserSchema>,
+    {
+      email,
+      password,
+      googleSubject,
+      displayName,
+    }: {
+      email: string;
+      password?: string;
+      googleSubject?: string;
+      displayName?: string;
+    },
     admin?: HumanPrincipal,
+    notify = true,
   ) {
-    const passwordHash = await hash(password);
+    const passwordHash =
+      password === undefined ? undefined : await hash(password);
     const create = async (session: ClientSession) => {
       if (admin) {
         await this.requireCurrentRole(
@@ -86,31 +130,46 @@ export class UsersService {
         );
       }
       const user = await this.identities.createUser(
-        email,
-        passwordHash,
+        { email, passwordHash, googleSubject, displayName },
         session,
       );
-      await this.audit.append(
-        {
-          actorId: admin?.userId ?? user._id,
-          actorType: ActorType.HUMAN,
-          action: 'USER_CREATED',
-          targetId: user._id,
-        },
-        session,
-      );
-      return profile(user);
+      await this.finishRegistration(user, session, admin?.userId);
+      return user;
     };
-    try {
-      return await (admin
-        ? this.graph.mutateGraph(create)
-        : this.identities.transact(create));
-    } catch (error) {
-      if (error instanceof mongo.MongoServerError && error.code === 11000) {
-        throw new ConflictException('A user already uses this email.');
-      }
-      throw error;
-    }
+    const user = await (admin
+      ? this.graph.mutateGraph(create)
+      : this.identities.transact(create));
+    if (notify) void this.welcomeEmail.send(user);
+    return user;
+  }
+
+  private async finishRegistration(
+    user: UserEntity,
+    session: ClientSession,
+    actorId = user._id,
+  ) {
+    const now = new Date();
+    await this.subscriptions.create(
+      {
+        _id: randomUUID(),
+        userId: user._id,
+        plan: SubscriptionPlan.FREE,
+        status: SubscriptionStatus.ACTIVE,
+        maxAgentsAllowed: PLAN_QUOTAS[SubscriptionPlan.FREE],
+        requestedAt: now,
+        approvedAt: now,
+      },
+      session,
+    );
+    await this.audit.append(
+      {
+        actorId,
+        actorType: ActorType.HUMAN,
+        action: 'USER_CREATED',
+        targetId: user._id,
+      },
+      session,
+    );
   }
 
   async getProfile(actor: HumanPrincipal) {

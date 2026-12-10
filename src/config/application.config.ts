@@ -138,6 +138,11 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
           'https://api.tomtom.com/search/2/search',
           tomtomUrl,
         ),
+        reverseUrl: read(
+          'TOMTOM_REVERSE_URL',
+          'https://api.tomtom.com/search/2/reverseGeocode',
+          tomtomUrl,
+        ),
         timeoutMs: readInteger(
           'TOMTOM_TIMEOUT_MS',
           '',
@@ -181,7 +186,12 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     );
   }
 
+  const welcomeDashboardUrl = env.WELCOME_DASHBOARD_URL?.trim()
+    ? read('WELCOME_DASHBOARD_URL', '', z.url({ protocol: /^https?$/ }))
+    : new URL('/console', google?.redirectUri ?? 'http://localhost:3000').href;
+
   return {
+    welcomeDashboardUrl,
     auth: {
       jwtSecret: read(
         'AUTH_JWT_SECRET',

@@ -73,13 +73,19 @@ export class SubscriptionsService {
   async request(actor: HumanPrincipal, plan: SubscriptionPlan) {
     const subscriptionId = randomUUID();
     const maxAgentsAllowed = PLAN_QUOTAS[plan];
-    const user = await this.graph.mutateGraph(async (session) => {
+    const result = await this.graph.mutateGraph(async (session) => {
       const user = await this.requireActiveUser(actor, session);
       const active = await this.subscriptions.findForUser(
         user._id,
         SubscriptionStatus.ACTIVE,
         session,
       );
+      if (
+        plan === SubscriptionPlan.FREE &&
+        active?.plan === SubscriptionPlan.FREE
+      ) {
+        return { user, active };
+      }
       if (user.maxAgentsAllowed > 0 && (!active || active.plan === plan)) {
         throw new BadRequestException(
           'User is already enrolled or has a higher tier',
@@ -120,9 +126,19 @@ export class SubscriptionsService {
         },
         session,
       );
-      return user;
+      return { user, active: null };
     });
 
+    const { user, active } = result;
+    if (active) {
+      return {
+        message: 'Free plan is active',
+        subscriptionId: active._id,
+        plan: active.plan,
+        status: active.status,
+        maxAgentsAllowed: user.maxAgentsAllowed,
+      };
+    }
     this.events.emit(SUBSCRIPTION_REQUESTED, {
       subscriptionId,
       userId: user._id,

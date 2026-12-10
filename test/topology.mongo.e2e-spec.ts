@@ -2092,7 +2092,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       role: 'USER',
       status: 'ACTIVE',
       displayName: null,
-      maxAgentsAllowed: 0,
+      maxAgentsAllowed: 1,
     };
     expect(created.body).toEqual(expected);
     await http().post('/users').auth(admin, bearer).send(payload).expect(409);
@@ -2167,7 +2167,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       displayName: null,
       role: UserRole.USER,
       status: 'ACTIVE',
-      maxAgentsAllowed: 0,
+      maxAgentsAllowed: 1,
     });
     await http().post('/auth/register').send(payload).expect(409);
     const { body: tokens } = await login(email, payload.password);
@@ -2176,6 +2176,18 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .auth(tokens.access_token as string, { type: 'bearer' })
       .expect(200);
     expect(profile.body).toEqual({ ...body, hasLocalPassword: true });
+    const subscriptions = await http()
+      .get('/users/me/subscriptions/current')
+      .auth(tokens.access_token as string, { type: 'bearer' })
+      .expect(200);
+    expect(subscriptions.body.active).toMatchObject({
+      plan: SubscriptionPlan.FREE,
+      status: SubscriptionStatus.ACTIVE,
+      maxAgentsAllowed: 1,
+    });
+    expect(sendMail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ to: email, subject: 'Welcome to BKTraffic' }),
+    );
   });
 
   it('uses the same new password requirements for admin creation and authenticated changes', async () => {
@@ -2374,7 +2386,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .auth(token, bearer)
       .expect(200);
     expect(current.body).toMatchObject({
-      active: null,
+      active: { plan: SubscriptionPlan.FREE, maxAgentsAllowed: 1 },
       pending: {
         subscriptionId,
         status: 'PENDING',
@@ -2386,6 +2398,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
     ).toHaveLength(1);
     await http().delete(path).auth(token, bearer).expect(409);
+    await provision(token);
     await http()
       .post('/agents')
       .auth(token, bearer)
@@ -2685,7 +2698,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     }
   });
 
-  it('registers one zero-quota user on concurrent Google callbacks', async () => {
+  it('provisions Free once and sends one welcome email on concurrent Google callbacks', async () => {
     const [callback] = await Promise.all([
       googleCallback('google-new-code').expect(200),
       googleCallback('google-new-code').expect(200),
@@ -2693,20 +2706,37 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     expect(refreshCookie(callback.headers)).toContain('HttpOnly');
     const user = await users
       .findOne({ email: 'new-google@example.com' })
+      .select('+googleSubject')
       .lean()
       .orFail();
     expect(user).toMatchObject({
       googleSubject: '555555555',
       role: UserRole.USER,
       status: 'ACTIVE',
-      maxAgentsAllowed: 0,
+      maxAgentsAllowed: 1,
     });
     expect(await users.countDocuments({ email: user.email })).toBe(1);
-    await http()
-      .post('/agents')
-      .auth(callback.body.access_token as string, { type: 'bearer' })
-      .send({ paths: [firstPath] })
-      .expect(403);
+    const token = callback.body.access_token as string;
+    const current = await http()
+      .get('/users/me/subscriptions/current')
+      .auth(token, { type: 'bearer' })
+      .expect(200);
+    expect(current.body.active).toMatchObject({
+      plan: 'FREE',
+      status: 'ACTIVE',
+      maxAgentsAllowed: 1,
+    });
+    const enrollment = await http()
+      .post('/users/me/enroll-free-tier')
+      .auth(token, { type: 'bearer' })
+      .expect(202);
+    expect(enrollment.body).toMatchObject({
+      status: 'ACTIVE',
+      subscriptionId: current.body.active.subscriptionId,
+    });
+    expect(sendMail).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ to: user.email, subject: 'Welcome to BKTraffic' }),
+    );
   });
 
   it('rejects an email collision with an existing password account', async () => {
@@ -2716,14 +2746,16 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('queues one Free Tier request and activates quota only after a single admin approval', async () => {
-    const callback = await googleCallback('google-new-code').expect(200);
-    const token = callback.body.access_token as string;
+    const legacyEmail = 'legacy-free@example.com';
+    await users.create({
+      _id: randomUUID(),
+      email: legacyEmail,
+      role: UserRole.USER,
+      passwordHash: await hash(password),
+    });
+    const token = (await login(legacyEmail)).body.access_token as string;
     const enroll = () =>
       http().post('/users/me/enroll-free-tier').auth(token, { type: 'bearer' });
-    const approve = (accessToken: string) =>
-      http()
-        .post(`/users/${ownerId}/approve-free-tier`)
-        .auth(accessToken, { type: 'bearer' });
     await http().post('/users/me/enroll-free-tier').expect(401);
     await http()
       .get('/users/free-tier-requests')
@@ -2750,7 +2782,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         expect(sendMail).toHaveBeenCalledExactlyOnceWith({
           to: 'admin@example.com',
           subject: 'BKTraffic Control Plane - Free Tier Approval Requested',
-          text: expect.stringContaining('new-google@example.com'),
+          text: expect.stringContaining(legacyEmail),
           html: expect.stringContaining('A subscription request needs review'),
         }),
       );
@@ -2761,7 +2793,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         .expect(403);
 
       const user = await users
-        .findOne({ email: 'new-google@example.com' })
+        .findOne({ email: legacyEmail })
         .lean()
         .orFail();
       const adminUser = await users
@@ -2809,8 +2841,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         requests: [],
         nextCursor: null,
       });
-      expect((await enroll().expect(400)).body).toMatchObject({
-        message: 'User is already enrolled or has a higher tier',
+      expect((await enroll().expect(202)).body).toMatchObject({
+        status: 'ACTIVE',
       });
       const logs = app.get<Model<AuditLogEntity>>(
         getModelToken(AuditLogEntity.name),
@@ -2841,6 +2873,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('upgrades Free to Plus without stacking, then cancels the active package', async () => {
+    // Exercise all ten quota slots without reaching the independent request rate limit.
+    const increment = rateLimiter.increment.bind(rateLimiter);
+    vi.spyOn(rateLimiter, 'increment').mockImplementation(
+      (key, ttl, limit, blockDuration, name) =>
+        increment(key, ttl, Math.max(limit, 20), blockDuration, name),
+    );
     const callback = await googleCallback('google-new-code').expect(200);
     const token = callback.body.access_token as string;
     const bearer = { type: 'bearer' } as const;
@@ -2855,8 +2893,8 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     await requestPlan('UNKNOWN').expect(400);
 
     const free = await requestPlan('FREE').expect(202);
+    expect(free.body.status).toBe('ACTIVE');
     const freeId = free.body.subscriptionId as string;
-    await approve(freeId).expect(200);
     const firstAgent = await provision(token);
 
     const withdrawn = await requestPlan('PLUS').expect(202);
@@ -2971,16 +3009,13 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     });
     const callback = await googleCallback('google-test-code').expect(200);
     expect(refreshCookie(callback.headers)).toContain('HttpOnly');
-    const user = await users
-      .findOne({ email: 'new-google@example.com' })
-      .lean()
-      .orFail();
-    expect(user).toMatchObject({
-      googleSubject: '555555555',
-      role: UserRole.USER,
-      status: 'ACTIVE',
-      maxAgentsAllowed: 0,
-    });
+    const token = callback.body.access_token as string;
+    const profile = await http()
+      .get('/users/me')
+      .auth(token, { type: 'bearer' })
+      .expect(200);
+    expect(profile.body).toMatchObject({ userId: accountId, maxAgentsAllowed: 5 });
+    expect(sendMail).not.toHaveBeenCalled();
     await provision(callback.body.access_token as string);
     expect(await agents.countDocuments({ ownerId: accountId })).toBe(1);
   });
