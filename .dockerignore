@@ -1,0 +1,25 @@
+# Repository and local tooling
+**/.git
+**/.agents
+**/.codex
+**/.vscode
+**/.idea
+
+# Local credentials and environment overrides
+**/.aws
+**/.env
+**/.env.*
+!**/.env.example
+**/.npmrc
+
+# Dependencies, caches, and build output
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+
+# Local runtime data
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.log

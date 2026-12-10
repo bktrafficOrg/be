@@ -61,10 +61,10 @@ The Compose stack supplies the local MongoDB replica set `rs0` and Redis on port
 
 ## Package and run the control plane
 
-Keep `bktraffic-fe` beside `bktraffic-service`. From `bktraffic-service`, use the parent directory as the Docker build context so both checkouts are available:
+Build the NestJS image from the `bktraffic-service` directory:
 
 ```bash
-docker build --file Dockerfile --tag bktraffic-be:latest ..
+docker build --tag bktraffic-be:latest .
 ```
 
 To run the image you just built, start Compose from `bktraffic-service`:
@@ -82,7 +82,7 @@ docker compose -f ../docker-compose.yml pull --policy always bktraffic-backend
 docker compose -f ../docker-compose.yml up -d bktraffic-backend
 ```
 
-Open `http://localhost:3000/` to use the site. The multi-stage build compiles both apps from their npm lockfiles. NestJS serves the frontend at `/` and the API on the same port. The runtime uses the non-root `node` user on Debian-based Node.js 24. Supply backend secrets at runtime. Set `CARTO_BASEMAP_KEY` in the backend `.env` to enable CARTO tiles. The public `GET /map/config` endpoint returns only the browser key, which is visible in tile requests. The legacy runtime variable `VITE_CARTO_BASEMAP_KEY` is also accepted when `CARTO_BASEMAP_KEY` is empty.
+The image serves the NestJS API. Deploy the React frontend separately. The runtime uses the non-root `node` user on Debian-based Node.js 24. Supply backend secrets at runtime. Set `CARTO_BASEMAP_KEY` in the backend `.env` to enable CARTO tiles. The public `GET /map/config` endpoint returns only the browser key, which is visible in tile requests. The legacy runtime variable `VITE_CARTO_BASEMAP_KEY` is also accepted when `CARTO_BASEMAP_KEY` is empty.
 
 After rotating the key on a deployed host, recreate the backend container from the same image:
 
