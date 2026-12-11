@@ -61,6 +61,24 @@ export async function createSchema(client: PoolClient) {
       INSERT INTO bktraffic_schema (version) VALUES (3);
     `);
   }
+  if (!rows.some(({ version }) => version === 4)) {
+    await client.query(`
+      UPDATE subscriptions
+      SET document = document || '{"status":"AWAITING_PAYMENT"}'
+      WHERE document->>'plan' = 'PLUS' AND document->>'status' = 'PENDING';
+
+      DROP INDEX subscriptions_pending_user;
+      CREATE UNIQUE INDEX subscriptions_pending_user ON subscriptions ((document->'userId'))
+        WHERE document->'status' IN ('"PENDING"'::jsonb, '"AWAITING_PAYMENT"'::jsonb);
+
+      CREATE INDEX subscriptions_cancelled_checkout ON subscriptions (id)
+        WHERE document->>'status' = 'CANCELLED'
+          AND document->>'paymentLinkExpiresAt' IS NOT NULL
+          AND document->>'paymentClosedAt' IS NULL
+          AND document->>'paidAt' IS NULL;
+      INSERT INTO bktraffic_schema (version) VALUES (4);
+    `);
+  }
 }
 
 export async function repairZeroQuotaAccounts(client: PoolClient) {

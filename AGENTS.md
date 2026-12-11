@@ -47,7 +47,7 @@ PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm gi
 
 ### Gói sử dụng
 
-`subscriptions` lưu lịch sử đăng ký. Gói `FREE` có một suất agent công khai và được kích hoạt khi tạo tài khoản. Gói `PLUS` có mười suất và yêu cầu admin duyệt. Mỗi người dùng có tối đa một gói đang hoạt động và một yêu cầu chờ. Khi đổi gói, giữ bản ghi cũ ở trạng thái `SUPERSEDED` và cập nhật quota theo gói mới trong cùng transaction. Nếu cấu hình payOS, Plus thu 1.000 VND một lần. Admin duyệt trước và server chỉ kích hoạt sau khi xác nhận đã thanh toán qua payOS. Khi hủy hoặc hết hạn gói Plus, kích hoạt Free trong cùng transaction và chuyển các agent mới hơn vượt hạn mức sang Private để chạy cục bộ. Hủy yêu cầu đang chờ giữ nguyên gói hiện tại.
+`subscriptions` lưu lịch sử đăng ký. Gói `FREE` có một suất agent công khai và được kích hoạt khi tạo tài khoản. Gói `PLUS` có mười suất và thanh toán trực tiếp qua payOS. Mỗi người dùng có tối đa một gói đang hoạt động và một yêu cầu chờ. Khi đổi gói, giữ bản ghi cũ ở trạng thái `SUPERSEDED` và cập nhật quota theo gói mới trong cùng transaction. Plus thu 2.000 VND một lần. Yêu cầu Plus bắt đầu ở trạng thái `AWAITING_PAYMENT` và server kích hoạt sau khi xác nhận đã thanh toán qua payOS. Khi hủy hoặc hết hạn gói Plus, kích hoạt Free trong cùng transaction và chuyển các agent mới hơn vượt hạn mức sang Private để chạy cục bộ. Hủy yêu cầu đang chờ giữ nguyên gói hiện tại.
 
 ### HTTP API
 
@@ -56,7 +56,7 @@ PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm gi
 | `GET /auth/providers` | Cho console biết Google OAuth đã được cấu hình hay chưa. |
 | `POST /auth/login`, `GET /auth/google`, `GET /auth/google/callback`, `POST /auth/refresh`, `POST /auth/logout` | Đăng nhập bằng mật khẩu hoặc Google, làm mới hoặc kết thúc phiên. Lần đầu đăng nhập Google bằng email chưa có sẽ tạo tài khoản người dùng. |
 | `POST /users/me/subscriptions`, `GET /users/me/subscriptions`, `DELETE /users/me/subscriptions/:subscriptionId` | Người dùng gửi yêu cầu Free hoặc Plus, xem lịch sử và hủy gói hoặc yêu cầu. |
-| `GET /users/subscription-requests`, `POST /users/subscription-requests/:subscriptionId/approve` | Admin xem và duyệt yêu cầu. |
+| `GET /users/subscription-requests`, `POST /users/subscription-requests/:subscriptionId/approve` | Admin xem và duyệt yêu cầu Free cũ. |
 | `POST /users/me/enroll-free-tier` | Route tương thích để gửi yêu cầu Free Tier. |
 | `GET /users/free-tier-requests` | Admin xem danh sách yêu cầu chờ duyệt từ tài khoản đang hoạt động. |
 | `POST /users/:userId/approve-free-tier` | Admin duyệt yêu cầu, tăng hạn mức lên 1 và ghi audit trong cùng transaction. Email kích hoạt được gửi sau khi commit. |

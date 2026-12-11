@@ -8,12 +8,18 @@ export enum SubscriptionPlan {
 
 export enum SubscriptionStatus {
   PENDING = 'PENDING',
+  AWAITING_PAYMENT = 'AWAITING_PAYMENT',
   ACTIVE = 'ACTIVE',
   CANCELLED = 'CANCELLED',
   EXPIRED = 'EXPIRED',
   REJECTED = 'REJECTED',
   SUPERSEDED = 'SUPERSEDED',
 }
+
+export const OPEN_SUBSCRIPTION_STATUSES = [
+  SubscriptionStatus.PENDING,
+  SubscriptionStatus.AWAITING_PAYMENT,
+];
 
 export const PLAN_QUOTAS = {
   [SubscriptionPlan.FREE]: 1,
@@ -53,7 +59,7 @@ export class SubscriptionEntity {
   paymentLinkExpiresAt?: Date;
 
   @Prop({ type: String })
-  paymentLinkId?: string;
+  paymentLinkId?: string | null;
 
   @Prop({ type: String })
   paymentCheckoutUrl?: string | null;
@@ -65,7 +71,10 @@ export class SubscriptionEntity {
   paymentCheckoutAttemptExpiresAt?: Date;
 
   @Prop({ type: Date })
-  paymentClosedAt?: Date;
+  paymentClosedAt?: Date | null;
+
+  @Prop({ type: Boolean })
+  paymentOrderUnconfirmed?: boolean;
 
   @Prop({ type: Date })
   paidAt?: Date;
@@ -79,16 +88,22 @@ export class SubscriptionEntity {
 
 export const SubscriptionSchema =
   SchemaFactory.createForClass(SubscriptionEntity);
-for (const status of [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE]) {
-  SubscriptionSchema.index(
-    { userId: 1 },
-    {
-      name: `one_${status.toLowerCase()}_subscription_per_user`,
-      unique: true,
-      partialFilterExpression: { status },
-    },
-  );
-}
+SubscriptionSchema.index(
+  { userId: 1 },
+  {
+    name: 'one_pending_subscription_per_user',
+    unique: true,
+    partialFilterExpression: { status: { $in: OPEN_SUBSCRIPTION_STATUSES } },
+  },
+);
+SubscriptionSchema.index(
+  { userId: 1 },
+  {
+    name: 'one_active_subscription_per_user',
+    unique: true,
+    partialFilterExpression: { status: SubscriptionStatus.ACTIVE },
+  },
+);
 SubscriptionSchema.index({ status: 1, userId: 1 });
 SubscriptionSchema.index({ userId: 1, _id: -1 });
 

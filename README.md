@@ -22,7 +22,7 @@ flowchart LR
 | Module | Responsibility |
 | --- | --- |
 | [Identity](src/control-plane/identity/) | Password and Google sign-in, session rotation and revocation, human roles and account status. |
-| [Subscriptions](src/control-plane/subscriptions/) | Free and Plus requests, admin approval, cancellation, history and quota updates. |
+| [Subscriptions](src/control-plane/subscriptions/) | Free enrollment, self-service Plus checkout, cancellation, history and quota updates. |
 | [Agents](src/control-plane/agents/) | Provisioning, API-key authentication, quota checks and suspension-driven revocation. |
 | [Federated learning](src/control-plane/fl/) | Versioned configuration, FL server credentials, heartbeat, round history and Edge Agent training access. |
 | [Topology](src/topology/) | H3 path coverage, overlap matching, node reuse and orphan-node cleanup. |
@@ -179,34 +179,34 @@ New user accounts receive Free during account creation. A welcome email is attem
 | Endpoint | Contract |
 | --- | --- |
 | `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
-| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, `PENDING`, and the account's current quota. If Free is already active, a Free request returns the existing subscription as `ACTIVE`. One request can be pending at a time. |
+| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, and the account's current quota. Plus starts in `AWAITING_PAYMENT`. A legacy Free enrollment request starts in `PENDING`. If Free is already active, a Free request returns the existing subscription as `ACTIVE`. One request can be pending at a time. |
 | `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
 | `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled, expired and replaced records. Pass `nextCursor` as `before` for the next page. |
 | `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active Plus plan. Cancelling a pending request preserves the active plan. Cancelling Plus returns the new active Free subscription and a quota of one. |
-| `GET /users/subscription-requests` | Admin only. Lists pending requests from active accounts. Pass `nextCursor` as `after` for the next page. |
-| `POST /users/subscription-requests/:subscriptionId/approve` | Admin only. Activates the plan immediately when no payment is due. For payOS Plus, returns `paymentRequired: true` and the request stays `PENDING` until payment settles. |
-| `POST /users/subscription-requests/:subscriptionId/reject` | Admin only. Marks a pending request `REJECTED`. |
-| `POST /users/me/subscriptions/:subscriptionId/checkout` | The requester opens or resumes checkout for an approved Plus request. Returns the order code, amount, payment status and checkout URL while payable. |
+| `GET /users/subscription-requests` | Admin only. Lists pending Free requests from active accounts. Pass `nextCursor` as `after` for the next page. |
+| `POST /users/subscription-requests/:subscriptionId/approve` | Admin only. Activates a pending Free request. |
+| `POST /users/subscription-requests/:subscriptionId/reject` | Admin only. Marks a pending Free request `REJECTED`. |
+| `POST /users/me/subscriptions/:subscriptionId/checkout` | The requester opens or resumes checkout for a Plus subscription awaiting payment. Returns the order code, amount, payment status and checkout URL while payable. |
 | `POST /users/me/subscriptions/:subscriptionId/payment/sync` | The requester or admin refreshes the payment status directly from payOS. |
 | `POST /payments/payos/webhook` | payOS notification. BKTraffic validates the checksum signature and checks the payment link status and amount with payOS before granting quota. |
 
-Approval of a plan change marks the previous plan `SUPERSEDED`. Cancelling Plus marks it `CANCELLED`. The backend checks for paid plans past their stored expiration at startup and every 30 seconds and marks them `EXPIRED`. Cancelling or expiring Plus activates Free in the same PostgreSQL transaction. When quota drops, the oldest non-revoked agents keep eligibility for Public mode. Agents beyond the quota switch to Private, lose FL grants and whitelist entries, and can keep running locally. Creating a Public agent or switching an agent to Public requires an available public slot.
+Confirmed Plus payment activates the new plan, marks the previous plan `SUPERSEDED`, and sets the public agent quota to ten in one PostgreSQL transaction. Cancelling Plus marks it `CANCELLED`. The backend checks for paid plans past their stored expiration at startup and every 30 seconds and marks them `EXPIRED`. Cancelling or expiring Plus activates Free in the same PostgreSQL transaction. When quota drops, the oldest non-revoked agents keep eligibility for Public mode. Agents beyond the quota switch to Private, lose FL grants and whitelist entries, and can keep running locally. Creating a Public agent or switching an agent to Public requires an available public slot.
 
 ### Plus checkout
 
-Plus costs **1,000 VND once** when payOS is enabled. Set all five `PAYOS_*` variables in the runtime environment, then register the server’s HTTPS `/payments/payos/webhook` URL in the payOS dashboard. Configure the return and cancel URLs to point to the frontend. With payOS unconfigured, the existing admin-only approval flow still works.
+Plus costs **2,000 VND once**. Set all five `PAYOS_*` variables in the runtime environment and register the server’s HTTPS `/payments/payos/webhook` URL in the payOS dashboard. Configure the return and cancel URLs to point to the frontend.
 
-After approval, call the checkout endpoint and open its `checkoutUrl`. Checkout links expire after 15 minutes. After returning to the frontend, call the sync endpoint to recover from a delayed webhook. A browser redirect by itself cannot grant quota. If payOS confirms an unpaid order was closed, the user can cancel that request and submit another. An open checkout blocks rejection, cancellation and account deletion so payment can be reconciled first. Cancelling an active Plus subscription does not initiate a refund.
+Call checkout as soon as the Plus request is created and open its `checkoutUrl`. Checkout links expire after 15 minutes. After the browser returns, use payment sync to recover from a delayed webhook. Both settlement paths verify the payOS order and the full 2,000 VND payment before granting quota. Cancelling a request awaiting payment preserves the active plan. The backend closes any unpaid payOS link and retries failed closures in the background.
 
-Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user and subscription. Omitting it uses a default key for the same subscription. Concurrent calls without a cached response return HTTP 409 while checkout is in progress, even if they use different keys. A successful response is replayed for 24 hours. Use payment sync for the current status after returning from payOS or after the link expires. PostgreSQL assigns one order code per Plus request and reuses an existing unexpired checkout URL even when the Redis replay key differs.
+Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user and subscription. Concurrent checkout calls return HTTP 409 while a request is in progress, including calls with different keys. Each retry verifies the current order with payOS. When payOS reports a saved link missing, checkout reserves a fresh order code and creates a replacement. Following an ambiguous link creation failure, checkout retries the same reserved order code while it remains valid.
 
 See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
 
 The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. A Free enrollment request returns the existing plan when Free is already active.
 
-Request emails go to active admins and activation emails go to applicants. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
+Free enrollment request emails go to active admins. Activation emails go to users after Free enrollment is approved or Plus payment is confirmed. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
 
-PostgreSQL schema migration 3 runs on backend startup. It activates Free for accounts with quota zero, marks all prior subscriptions for those accounts `CANCELLED`, and moves excess agents to Private. Run the new backend against the deployment database after stopping older instances that can still set quota to zero. The older `migrate:subscriptions` command can identify Free Tier accounts with a legacy quota of five from the approval audit log.
+PostgreSQL schema migration 3 runs on backend startup. It activates Free for accounts with quota zero, marks all prior subscriptions for those accounts `CANCELLED`, and moves excess agents to Private. Run the new backend against the deployment database after stopping older instances that can still set quota to zero. Schema migration 4 moves existing pending Plus requests to `AWAITING_PAYMENT` and enforces one open request per user across both states. The older `migrate:subscriptions` command can identify Free Tier accounts with a legacy quota of five from the approval audit log.
 
 ## Federated learning control plane
 

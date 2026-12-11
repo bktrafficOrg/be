@@ -63,7 +63,6 @@ try {
       };
       await repository.create(data, session);
       await repository.setQuota(_id, PLAN_QUOTAS.FREE, session);
-      await repository.reconcileAgentQuota(_id, PLAN_QUOTAS.FREE, session);
       return true;
     });
     if (changed) migrated++;

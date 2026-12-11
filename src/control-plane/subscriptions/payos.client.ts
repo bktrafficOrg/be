@@ -12,7 +12,7 @@ import type { ConfigType } from '@nestjs/config';
 import { z } from 'zod';
 import { applicationConfig } from '../../config/application.config.js';
 
-export const PLUS_PRICE_VND = 1000;
+export const PLUS_PRICE_VND = 2000;
 
 const paymentLinkId = z.string().regex(/^[a-f0-9]{32}$/i);
 const webhook = z.object({
@@ -105,7 +105,7 @@ export class PayosClient {
       cancelUrl,
       returnUrl,
     };
-    return this.request('', createdLink, {
+    return this.request('', createdLink, 'create payment link', {
       method: 'POST',
       body: JSON.stringify({
         ...fields,
@@ -116,16 +116,30 @@ export class PayosClient {
   }
 
   getLink(orderCode: number) {
-    return this.request('/' + orderCode.toString(), linkDetails);
+    return this.request(
+      '/' + orderCode.toString(),
+      linkDetails,
+      'look up payment link',
+    );
+  }
+
+  cancelLink(orderCode: number, cancellationReason: string) {
+    return this.request(
+      `/${orderCode}/cancel`,
+      linkDetails,
+      'cancel payment link',
+      { method: 'POST', body: JSON.stringify({ cancellationReason }) },
+    );
   }
 
   private async request<T>(
     path: string,
     schema: z.ZodType<T>,
+    operation: string,
     init?: RequestInit,
   ): Promise<T | null> {
     const { clientId, apiKey } = this.settings;
-    const operation = init ? 'create payment link' : 'look up payment link';
+    const canBeMissing = path !== '';
     let failure = 'request failed before receiving a response';
     try {
       const response = await fetch(
@@ -141,13 +155,13 @@ export class PayosClient {
           signal: AbortSignal.timeout(8000),
         },
       );
-      if (!init && response.status === 404) return null;
+      if (canBeMissing && response.status === 404) return null;
       failure = `HTTP ${response.status}, invalid JSON or response envelope`;
       const envelope = paymentResponse.parse(await response.json());
       if (
-        !init &&
+        canBeMissing &&
         (response.ok || response.status === 400) &&
-        envelope.code === '231'
+        ['101', '231'].includes(envelope.code)
       ) {
         return null;
       }

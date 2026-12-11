@@ -41,6 +41,15 @@ import {
 import { SubscriptionsRepository } from './subscriptions.repository.js';
 
 const PAGE_SIZE = 50;
+const PAYMENT_LINK_LIFETIME_MS = 15 * 60 * 1000;
+
+function isUnpaidClosedLink(
+  link: NonNullable<Awaited<ReturnType<PayosClient['getLink']>>>,
+) {
+  return (
+    ['CANCELLED', 'EXPIRED'].includes(link.status) && link.amountPaid === 0
+  );
+}
 
 @Injectable()
 export class SubscriptionsService {
@@ -63,7 +72,7 @@ export class SubscriptionsService {
       plans: Object.values(SubscriptionPlan).map((plan) => ({
         plan,
         maxAgentsAllowed: PLAN_QUOTAS[plan],
-        requiresApproval: true,
+        requiresApproval: plan === SubscriptionPlan.FREE,
         payment:
           plan === SubscriptionPlan.PLUS && this.payos.enabled
             ? {
@@ -80,6 +89,10 @@ export class SubscriptionsService {
   async request(actor: HumanPrincipal, plan: SubscriptionPlan) {
     const subscriptionId = randomUUID();
     const maxAgentsAllowed = PLAN_QUOTAS[plan];
+    const status =
+      plan === SubscriptionPlan.PLUS
+        ? SubscriptionStatus.AWAITING_PAYMENT
+        : SubscriptionStatus.PENDING;
     const result = await this.graph.mutateGraph(async (session) => {
       const user = await this.requireActiveUser(actor, session);
       const active = await this.subscriptions.findForUser(
@@ -98,13 +111,7 @@ export class SubscriptionsService {
           'User is already enrolled or has a higher tier',
         );
       }
-      if (
-        await this.subscriptions.findForUser(
-          user._id,
-          SubscriptionStatus.PENDING,
-          session,
-        )
-      ) {
+      if (await this.subscriptions.findOpenForUser(user._id, session)) {
         throw new ConflictException(
           'A subscription request is already pending',
         );
@@ -115,12 +122,8 @@ export class SubscriptionsService {
           userId: user._id,
           plan,
           maxAgentsAllowed,
-          status: SubscriptionStatus.PENDING,
+          status,
           requestedAt: new Date(),
-          ...(plan === SubscriptionPlan.PLUS && {
-            paymentOrderCode:
-              await this.subscriptions.allocatePaymentOrderCode(session),
-          }),
         },
         session,
       );
@@ -150,18 +153,23 @@ export class SubscriptionsService {
         maxAgentsAllowed: user.maxAgentsAllowed,
       };
     }
-    this.events.emit(SUBSCRIPTION_REQUESTED, {
-      subscriptionId,
-      userId: user._id,
-      email: user.email,
-      plan,
-      maxAgentsAllowed,
-    });
+    if (status === SubscriptionStatus.PENDING) {
+      this.events.emit(SUBSCRIPTION_REQUESTED, {
+        subscriptionId,
+        userId: user._id,
+        email: user.email,
+        plan,
+        maxAgentsAllowed,
+      });
+    }
     return {
-      message: 'Subscription request is pending admin approval',
+      message:
+        status === SubscriptionStatus.AWAITING_PAYMENT
+          ? 'Subscription is awaiting payment'
+          : 'Subscription request is pending admin approval',
       subscriptionId,
       plan,
-      status: SubscriptionStatus.PENDING,
+      status,
       maxAgentsAllowed: user.maxAgentsAllowed,
     };
   }
@@ -186,7 +194,10 @@ export class SubscriptionsService {
               session,
               SubscriptionPlan.FREE,
             );
-      if (pending?.status !== SubscriptionStatus.PENDING) {
+      if (
+        pending?.status !== SubscriptionStatus.PENDING ||
+        pending.plan !== SubscriptionPlan.FREE
+      ) {
         throw new NotFoundException('No pending subscription request');
       }
       const user = await this.identities.findActiveUser(
@@ -211,49 +222,7 @@ export class SubscriptionsService {
           'The current quota cannot be replaced by this request',
         );
       }
-      if (
-        pending.plan === SubscriptionPlan.PLUS &&
-        (this.payos.enabled || pending.approvedAt)
-      ) {
-        if (!pending.approvedAt) {
-          await this.subscriptions.updatePayment(
-            pending._id,
-            {
-              approvedBy: actor.userId,
-              approvedAt: new Date(),
-            },
-            session,
-          );
-          await this.audit.append(
-            {
-              actorId: actor.userId,
-              actorType: ActorType.HUMAN,
-              action: 'SUBSCRIPTION_CHECKOUT_APPROVED',
-              targetId: user._id,
-              metadata: { subscriptionId: pending._id },
-            },
-            session,
-          );
-        }
-        return {
-          status: SubscriptionStatus.PENDING as const,
-          subscriptionId: pending._id,
-          userId: user._id,
-          plan: pending.plan,
-          maxAgentsAllowed: user.maxAgentsAllowed,
-          paymentRequired: true,
-          amount: PLUS_PRICE_VND,
-          currency: 'VND',
-        };
-      }
-
-      await this.activate(
-        pending,
-        active,
-        user.maxAgentsAllowed,
-        actor.userId,
-        session,
-      );
+      await this.activate(pending, active, session, actor.userId);
       return {
         subscriptionId: pending._id,
         userId: user._id,
@@ -264,7 +233,6 @@ export class SubscriptionsService {
       };
     });
 
-    if (result.status === SubscriptionStatus.PENDING) return result;
     this.events.emit(SUBSCRIPTION_APPROVED, result);
     const { email: _email, ...response } = result;
     return { message: 'Subscription activated', ...response };
@@ -273,10 +241,8 @@ export class SubscriptionsService {
   private async activate(
     pending: SubscriptionEntity,
     active: SubscriptionEntity | null,
-    previousQuota: number,
-    approvedBy: string,
     session: ClientSession,
-    paid = false,
+    approvedBy?: string,
   ) {
     const now = new Date();
     if (active) {
@@ -287,28 +253,23 @@ export class SubscriptionsService {
         session,
       );
     }
+    const maxAgentsAllowed = PLAN_QUOTAS[pending.plan];
+    const paid = approvedBy === undefined;
     await this.subscriptions.activate(
       pending._id,
-      approvedBy,
-      pending.approvedAt ?? now,
+      maxAgentsAllowed,
+      approvedBy ? { approvedBy, approvedAt: now } : undefined,
       session,
     );
     await this.subscriptions.setQuota(
       pending.userId,
-      pending.maxAgentsAllowed,
+      maxAgentsAllowed,
       session,
     );
-    if (pending.maxAgentsAllowed < previousQuota) {
-      await this.subscriptions.reconcileAgentQuota(
-        pending.userId,
-        pending.maxAgentsAllowed,
-        session,
-      );
-    }
     await this.audit.append(
       {
-        actorId: approvedBy,
-        actorType: ActorType.HUMAN,
+        actorId: approvedBy ?? 'payOS',
+        actorType: paid ? ActorType.MACHINE : ActorType.HUMAN,
         targetId: pending.userId,
         action: paid
           ? 'SUBSCRIPTION_PAYMENT_CONFIRMED'
@@ -318,7 +279,7 @@ export class SubscriptionsService {
         metadata: {
           subscriptionId: pending._id,
           plan: pending.plan,
-          maxAgentsAllowed: pending.maxAgentsAllowed,
+          maxAgentsAllowed,
           previousSubscriptionId: active?._id,
           ...(paid && {
             orderCode: pending.paymentOrderCode,
@@ -335,53 +296,29 @@ export class SubscriptionsService {
     if (!this.payos.enabled)
       throw new ServiceUnavailableException('payOS is not configured.');
     const attemptId = randomUUID();
-    const order = await this.graph.mutateGraph(async (session) => {
+    const subscription = await this.graph.mutateGraph(async (session) => {
       await this.requireActiveUser(actor, session);
-      const subscription = await this.subscriptions.findOwnedForUpdate(
+      const current = await this.subscriptions.findOwnedForUpdate(
         subscriptionId,
         actor.userId,
         session,
       );
-      if (!subscription) throw new NotFoundException('Subscription not found.');
+      if (!current) throw new NotFoundException('Subscription not found.');
       if (
-        subscription.status !== SubscriptionStatus.PENDING ||
-        subscription.plan !== SubscriptionPlan.PLUS ||
-        !subscription.approvedAt ||
-        subscription.paymentClosedAt
+        current.status !== SubscriptionStatus.AWAITING_PAYMENT ||
+        current.plan !== SubscriptionPlan.PLUS
       ) {
         throw new ConflictException(
           'The subscription is not awaiting payment.',
         );
       }
       const now = Date.now();
-      if (
-        subscription.paymentOrderCode &&
-        subscription.paymentCheckoutUrl &&
-        subscription.paymentLinkExpiresAt &&
-        subscription.paymentLinkExpiresAt.getTime() > now
-      ) {
-        return {
-          kind: 'existing' as const,
-          code: subscription.paymentOrderCode,
-          checkoutUrl: subscription.paymentCheckoutUrl,
-        };
-      }
-      if (
-        (subscription.paymentCheckoutAttemptExpiresAt?.getTime() ?? 0) > now
-      ) {
+      if ((current.paymentCheckoutAttemptExpiresAt?.getTime() ?? 0) > now)
         throw new ConflictException(CHECKOUT_IN_PROGRESS);
-      }
-      // Older requests get a code once on their first checkout.
-      const code =
-        subscription.paymentOrderCode ??
-        (await this.subscriptions.allocatePaymentOrderCode(session));
-      const expiresAt =
-        subscription.paymentLinkExpiresAt ?? new Date(now + 15 * 60 * 1000);
+
       await this.subscriptions.updatePayment(
         subscriptionId,
         {
-          paymentOrderCode: code,
-          paymentLinkExpiresAt: expiresAt,
           paymentCheckoutAttemptId: attemptId,
           paymentCheckoutAttemptExpiresAt: new Date(
             now + CHECKOUT_LOCK_SECONDS * 1000,
@@ -389,39 +326,77 @@ export class SubscriptionsService {
         },
         session,
       );
-      return {
-        kind: 'attempt' as const,
-        code,
-        expiresAt,
-        startedPreviously: Boolean(subscription.paymentLinkExpiresAt),
-        hasPaymentLink: Boolean(subscription.paymentLinkId),
-      };
+      return current;
     });
 
-    const payment = {
-      subscriptionId,
-      orderCode: order.code,
-      amount: PLUS_PRICE_VND,
-      currency: 'VND' as const,
-    };
-    if (order.kind === 'existing') {
-      return {
-        ...payment,
-        status: SubscriptionStatus.PENDING,
-        paymentStatus: 'PENDING',
-        checkoutUrl: order.checkoutUrl,
-      };
-    }
-
     try {
-      const link = await this.checkoutLink(
-        order.code,
-        order.expiresAt,
-        order.startedPreviously,
-        order.hasPaymentLink,
-      );
-      const result = await this.applyPaymentStatus(order.code, link, attemptId);
-      return { ...payment, ...result };
+      let code = subscription.paymentOrderCode;
+      let expiresAt = subscription.paymentLinkExpiresAt;
+      let link = code && expiresAt ? await this.payos.getLink(code) : null;
+      if (
+        link &&
+        (link.orderCode !== code ||
+          (subscription.paymentLinkId &&
+            link.id !== subscription.paymentLinkId))
+      ) {
+        throw new BadGatewayException(
+          'payOS returned a different payment link.',
+        );
+      }
+
+      // Retire the previous unpaid checkout before issuing a replacement.
+      if (
+        code &&
+        link?.status === 'PENDING' &&
+        link.amountPaid === 0 &&
+        (link.amount !== PLUS_PRICE_VND ||
+          (expiresAt && expiresAt.getTime() <= Date.now()))
+      ) {
+        link = await this.payos.cancelLink(
+          code,
+          'Replacing expired or outdated checkout',
+        );
+        if (
+          link &&
+          (link.orderCode !== code ||
+            (subscription.paymentLinkId &&
+              link.id !== subscription.paymentLinkId))
+        ) {
+          throw new BadGatewayException(
+            'payOS returned a different payment link.',
+          );
+        }
+      }
+
+      if (!link || isUnpaidClosedLink(link)) {
+        // After an ambiguous POST failure, retry the same order while it is
+        // still valid. A confirmed or imported link that disappears gets a new order.
+        if (
+          !code ||
+          !expiresAt ||
+          expiresAt.getTime() <= Date.now() ||
+          !subscription.paymentOrderUnconfirmed ||
+          link
+        ) {
+          ({ code, expiresAt } = await this.reservePaymentOrder(
+            actor.userId,
+            subscriptionId,
+            attemptId,
+          ));
+        }
+        link = await this.createCheckoutLink(code, expiresAt);
+      }
+
+      if (code !== link.orderCode)
+        throw new BadGatewayException('payOS returned a different order.');
+      const result = await this.applyPaymentStatus(code, link, attemptId);
+      return {
+        subscriptionId,
+        orderCode: link.orderCode,
+        amount: PLUS_PRICE_VND,
+        currency: 'VND' as const,
+        ...result,
+      };
     } finally {
       await this.subscriptions
         .releaseCheckoutAttempt(subscriptionId, attemptId)
@@ -431,59 +406,85 @@ export class SubscriptionsService {
     }
   }
 
-  private async checkoutLink(
-    code: number,
-    expiresAt: Date,
-    startedPreviously: boolean,
-    hasPaymentLink: boolean,
+  private reservePaymentOrder(
+    userId: string,
+    subscriptionId: string,
+    attemptId: string,
   ) {
+    return this.graph.mutateGraph(async (session) => {
+      const current = await this.subscriptions.findOwnedForUpdate(
+        subscriptionId,
+        userId,
+        session,
+      );
+      if (
+        current?.status !== SubscriptionStatus.AWAITING_PAYMENT ||
+        current.paymentCheckoutAttemptId !== attemptId
+      ) {
+        throw new ConflictException(
+          'The subscription is not awaiting payment.',
+        );
+      }
+      const code = await this.subscriptions.allocatePaymentOrderCode(session);
+      const expiresAt = new Date(Date.now() + PAYMENT_LINK_LIFETIME_MS);
+      await this.subscriptions.updatePayment(
+        subscriptionId,
+        {
+          paymentOrderCode: code,
+          paymentOrderUnconfirmed: true,
+          paymentLinkExpiresAt: expiresAt,
+          paymentLinkId: null,
+          paymentCheckoutUrl: null,
+          paymentClosedAt: null,
+        },
+        session,
+      );
+      return { code, expiresAt };
+    });
+  }
+
+  private async createCheckoutLink(code: number, expiresAt: Date) {
+    let created;
     try {
-      let link = startedPreviously ? await this.payos.getLink(code) : null;
-      if (link || expiresAt.getTime() <= Date.now()) return link;
-      if (hasPaymentLink) {
-        throw new BadGatewayException(
-          'Could not verify the payment with payOS.',
-        );
-      }
-
-      try {
-        const created = await this.payos.createLink(code, expiresAt);
-        if (
-          !created ||
-          created.orderCode !== code ||
-          created.amount !== PLUS_PRICE_VND
-        ) {
-          throw new BadGatewayException('payOS returned a different order.');
-        }
-      } catch (error) {
-        // A timeout may have occurred after payOS created the link.
-        link = await this.payos.getLink(code).catch(() => null);
-        if (!link) throw error;
-        return link;
-      }
-
-      link = await this.payos.getLink(code);
-      if (!link)
-        throw new BadGatewayException(
-          'Could not verify the payment with payOS.',
-        );
-      return link;
+      created = await this.payos.createLink(code, expiresAt);
     } catch (error) {
-      if (error instanceof BadGatewayException) throw error;
-      throw new BadGatewayException('Could not verify the payment with payOS.');
+      // The provider may have completed creation before the response timed out.
+      const recovered = await this.payos.getLink(code).catch(() => null);
+      if (recovered) return recovered;
+      throw error;
     }
+    if (
+      !created ||
+      created.orderCode !== code ||
+      created.amount !== PLUS_PRICE_VND
+    )
+      throw new BadGatewayException(
+        'payOS returned a different order or amount.',
+      );
+    return {
+      id: created.paymentLinkId,
+      orderCode: code,
+      amount: created.amount,
+      amountPaid: 0,
+      amountRemaining: created.amount,
+      status: 'PENDING',
+    };
   }
 
   async syncPayment(actor: HumanPrincipal, subscriptionId: string) {
-    const subscription = await this.graph.transact((session) =>
-      this.subscriptions.findById(subscriptionId, session),
-    );
-    if (
-      !subscription ||
-      (subscription.userId !== actor.userId && actor.role !== UserRole.ADMIN)
-    ) {
-      throw new NotFoundException('Subscription not found.');
-    }
+    const subscription = await this.graph.transact(async (session) => {
+      const user = await this.requireActiveUser(actor, session);
+      const record = await this.subscriptions.findById(subscriptionId, session);
+      if (
+        !record ||
+        (record.userId !== user._id && user.role !== UserRole.ADMIN)
+      ) {
+        throw new NotFoundException('Subscription not found.');
+      }
+      return record;
+    });
+    if (subscription.paidAt)
+      return { status: subscription.status, paymentStatus: 'PAID' };
     if (!subscription.paymentOrderCode || !subscription.paymentLinkExpiresAt)
       throw new ConflictException('No checkout has been started.');
     return this.applyPaymentStatus(
@@ -499,10 +500,12 @@ export class SubscriptionsService {
     );
     if (
       !subscription?.paymentLinkExpiresAt ||
-      subscription.paidAt ||
+      subscription.status !== SubscriptionStatus.AWAITING_PAYMENT ||
       payment.code !== '00'
     )
       return;
+    if (payment.amount !== PLUS_PRICE_VND)
+      throw new BadRequestException('Unexpected payOS payment amount.');
     const link = await this.payos.getLink(payment.orderCode);
     if (!link || link.id !== payment.paymentLinkId) {
       throw new BadGatewayException('payOS returned a different payment link.');
@@ -544,8 +547,9 @@ export class SubscriptionsService {
         return { status: subscription.status, paymentStatus: 'PAID' };
       }
       if (
-        subscription.paymentClosedAt ||
-        subscription.status !== SubscriptionStatus.PENDING
+        subscription.status !== SubscriptionStatus.AWAITING_PAYMENT ||
+        subscription.plan !== SubscriptionPlan.PLUS ||
+        !subscription.paymentLinkExpiresAt
       ) {
         return { status: subscription.status, paymentStatus: 'CLOSED' };
       }
@@ -560,14 +564,8 @@ export class SubscriptionsService {
       }
 
       if (link?.status === 'PAID') {
-        if (
-          link.amountPaid !== PLUS_PRICE_VND ||
-          link.amountRemaining !== 0 ||
-          !subscription.approvedBy
-        ) {
-          throw new ConflictException(
-            'Payment amounts or approval do not match.',
-          );
+        if (link.amountPaid !== PLUS_PRICE_VND || link.amountRemaining !== 0) {
+          throw new ConflictException('Payment amounts do not match.');
         }
         const active = await this.subscriptions.findForUser(
           subscription.userId,
@@ -578,34 +576,28 @@ export class SubscriptionsService {
           subscription.userId,
           session,
         );
+        if (!user)
+          throw new ConflictException('Subscription owner is inactive.');
         await this.subscriptions.updatePayment(
           subscription._id,
           {
             paidAt: new Date(),
+            paymentOrderUnconfirmed: false,
             paymentLinkId: link.id,
             paymentCheckoutUrl: null,
           },
           session,
         );
-        await this.activate(
-          subscription,
-          active,
-          user?.maxAgentsAllowed ??
-            active?.maxAgentsAllowed ??
-            PLAN_QUOTAS.FREE,
-          subscription.approvedBy,
-          session,
-          true,
-        );
+        await this.activate(subscription, active, session);
         return {
           status: SubscriptionStatus.ACTIVE,
           paymentStatus: 'PAID',
-          notification: user && {
+          notification: {
             subscriptionId: subscription._id,
             userId: subscription.userId,
             email: user.email,
             plan: subscription.plan,
-            maxAgentsAllowed: subscription.maxAgentsAllowed,
+            maxAgentsAllowed: PLAN_QUOTAS.PLUS,
           },
         };
       }
@@ -613,11 +605,7 @@ export class SubscriptionsService {
       const passedExpiry =
         (subscription.paymentLinkExpiresAt?.getTime() ?? Infinity) <=
         Date.now();
-      const closed = link
-        ? ['CANCELLED', 'EXPIRED'].includes(link.status) &&
-          link.amountPaid === 0
-        : passedExpiry && !subscription.paymentLinkId;
-      if (closed) {
+      if (link && isUnpaidClosedLink(link)) {
         await this.subscriptions.updatePayment(
           subscription._id,
           { paymentClosedAt: new Date(), paymentCheckoutUrl: null },
@@ -636,13 +624,17 @@ export class SubscriptionsService {
       ) {
         await this.subscriptions.updatePayment(
           subscription._id,
-          { paymentLinkId: link.id, paymentCheckoutUrl: checkoutUrl },
+          {
+            paymentLinkId: link.id,
+            paymentCheckoutUrl: checkoutUrl,
+            paymentOrderUnconfirmed: false,
+          },
           session,
         );
       }
       return {
         status: subscription.status,
-        paymentStatus: link?.status ?? 'PENDING',
+        paymentStatus: link?.status ?? 'MISSING',
         ...(checkoutUrl && { checkoutUrl }),
       };
     });
@@ -652,89 +644,138 @@ export class SubscriptionsService {
     return response;
   }
 
-  private requireCheckoutClosed(subscription: SubscriptionEntity) {
-    if (
-      subscription.paymentLinkExpiresAt &&
-      !subscription.paymentClosedAt &&
-      !subscription.paidAt
-    ) {
-      throw new ConflictException(
-        'Reconcile the open payOS checkout before ending this subscription.',
-      );
-    }
-  }
-
   async cancel(actor: HumanPrincipal, subscriptionId: string) {
-    return this.graph.mutateGraph(async (session) => {
-      const user = await this.requireActiveUser(actor, session);
-      const subscription = await this.subscriptions.findById(
-        subscriptionId,
-        session,
-      );
-      if (subscription?.userId !== user._id)
-        throw new NotFoundException('Subscription not found');
+    const { checkout, ...response } = await this.graph.mutateGraph(
+      async (session) => {
+        const user = await this.requireActiveUser(actor, session);
+        const subscription = await this.subscriptions.findById(
+          subscriptionId,
+          session,
+        );
+        if (subscription?.userId !== user._id)
+          throw new NotFoundException('Subscription not found');
 
-      if (subscription.status === SubscriptionStatus.CANCELLED) {
-        const active = await this.subscriptions.findForUser(
-          user._id,
-          SubscriptionStatus.ACTIVE,
+        if (subscription.status === SubscriptionStatus.CANCELLED) {
+          const active = await this.subscriptions.findForUser(
+            user._id,
+            SubscriptionStatus.ACTIVE,
+            session,
+          );
+          return {
+            subscriptionId,
+            status: subscription.status,
+            checkout: subscription,
+            maxAgentsAllowed: user.maxAgentsAllowed,
+            ...(active && { active: this.toResponse(active) }),
+          };
+        }
+        if (
+          subscription.status === SubscriptionStatus.SUPERSEDED ||
+          subscription.status === SubscriptionStatus.REJECTED ||
+          subscription.status === SubscriptionStatus.EXPIRED
+        ) {
+          throw new ConflictException('Subscription has already ended');
+        }
+
+        const wasActive = subscription.status === SubscriptionStatus.ACTIVE;
+        if (wasActive && subscription.plan === SubscriptionPlan.FREE)
+          throw new ConflictException('The Free plan stays active.');
+        const now = new Date();
+        await this.subscriptions.end(
+          subscriptionId,
+          SubscriptionStatus.CANCELLED,
+          now,
+          session,
+        );
+        const active = wasActive
+          ? await this.fallbackToFree(user._id, now, session)
+          : undefined;
+        await this.audit.append(
+          {
+            actorId: user._id,
+            actorType: ActorType.HUMAN,
+            targetId: user._id,
+            action: 'SUBSCRIPTION_CANCELLED',
+            metadata: {
+              subscriptionId,
+              plan: subscription.plan,
+              previousStatus: subscription.status,
+            },
+          },
           session,
         );
         return {
           subscriptionId,
-          status: subscription.status,
-          maxAgentsAllowed: user.maxAgentsAllowed,
+          status: SubscriptionStatus.CANCELLED,
+          checkout: wasActive ? undefined : subscription,
+          maxAgentsAllowed: active?.maxAgentsAllowed ?? user.maxAgentsAllowed,
           ...(active && { active: this.toResponse(active) }),
         };
+      },
+    );
+    if (checkout) await this.closeCancelledCheckout(checkout);
+    return response;
+  }
+
+  async closeCancelledCheckouts() {
+    if (!this.payos.enabled) return;
+    for (const checkout of await this.subscriptions.cancelledCheckouts(
+      new Date(),
+    )) {
+      await this.closeCancelledCheckout(checkout);
+    }
+  }
+
+  private async closeCancelledCheckout(subscription: SubscriptionEntity) {
+    const { paymentOrderCode: code, paymentLinkExpiresAt: expiresAt } =
+      subscription;
+    if (
+      !this.payos.enabled ||
+      !code ||
+      !expiresAt ||
+      subscription.paidAt ||
+      subscription.paymentClosedAt ||
+      (subscription.paymentCheckoutAttemptExpiresAt?.getTime() ?? 0) >
+        Date.now()
+    ) {
+      return;
+    }
+
+    try {
+      let link = await this.payos.getLink(code);
+      if (link?.status === 'PENDING' && link.amountPaid === 0) {
+        link = await this.payos.cancelLink(code, 'Subscription was cancelled');
       }
       if (
-        subscription.status === SubscriptionStatus.SUPERSEDED ||
-        subscription.status === SubscriptionStatus.REJECTED ||
-        subscription.status === SubscriptionStatus.EXPIRED
+        !link &&
+        subscription.paymentOrderUnconfirmed &&
+        expiresAt > new Date()
       ) {
-        throw new ConflictException('Subscription has already ended');
+        // An earlier POST may still complete after a timeout.
+        return;
       }
-
-      this.requireCheckoutClosed(subscription);
-      const wasActive = subscription.status === SubscriptionStatus.ACTIVE;
-      if (wasActive && subscription.plan === SubscriptionPlan.FREE)
-        throw new ConflictException('The Free plan stays active.');
-      const now = new Date();
-      await this.subscriptions.end(
-        subscriptionId,
-        SubscriptionStatus.CANCELLED,
-        now,
-        session,
+      if (link) {
+        if (link.amountPaid > 0) {
+          this.logger.warn(
+            `Cancelled subscription ${subscription._id} received payment for payOS order ${code}.`,
+          );
+        } else if (!isUnpaidClosedLink(link)) {
+          return;
+        }
+      }
+      await this.subscriptions.closeCancelledCheckout(subscription._id, code);
+    } catch {
+      this.logger.warn(
+        `Could not close payOS order ${code} for cancelled subscription ${subscription._id}.`,
       );
-      const active = wasActive
-        ? await this.fallbackToFree(user._id, now, session)
-        : undefined;
-      await this.audit.append(
-        {
-          actorId: user._id,
-          actorType: ActorType.HUMAN,
-          targetId: user._id,
-          action: 'SUBSCRIPTION_CANCELLED',
-          metadata: {
-            subscriptionId,
-            plan: subscription.plan,
-            previousStatus: subscription.status,
-          },
-        },
-        session,
-      );
-      return {
-        subscriptionId,
-        status: SubscriptionStatus.CANCELLED,
-        maxAgentsAllowed: active?.maxAgentsAllowed ?? user.maxAgentsAllowed,
-        ...(active && { active: this.toResponse(active) }),
-      };
-    });
+    }
   }
 
   async expirePaidSubscriptions() {
     const now = new Date();
-    for (const { id } of await this.subscriptions.expiredPaidSubscriptions(now)) {
+    for (const { id } of await this.subscriptions.expiredPaidSubscriptions(
+      now,
+    )) {
       await this.graph.mutateGraph(async (session) => {
         const subscription = await this.subscriptions.findById(id, session);
         if (
@@ -783,11 +824,6 @@ export class SubscriptionsService {
     };
     await this.subscriptions.create(subscription, session);
     await this.subscriptions.setQuota(userId, PLAN_QUOTAS.FREE, session);
-    await this.subscriptions.reconcileAgentQuota(
-      userId,
-      PLAN_QUOTAS.FREE,
-      session,
-    );
     return subscription;
   }
 
@@ -810,7 +846,6 @@ export class SubscriptionsService {
       if (subscription.status !== SubscriptionStatus.PENDING) {
         throw new ConflictException('Only pending requests can be rejected.');
       }
-      this.requireCheckoutClosed(subscription);
       await this.subscriptions.end(
         subscriptionId,
         SubscriptionStatus.REJECTED,
@@ -833,12 +868,6 @@ export class SubscriptionsService {
 
   @OnEvent(USER_DELETED, { suppressErrors: false })
   async cancelDeletedAccountSubscriptions({ userId, session }: UserDeleted) {
-    const pending = await this.subscriptions.findForUser(
-      userId,
-      SubscriptionStatus.PENDING,
-      session,
-    );
-    if (pending) this.requireCheckoutClosed(pending);
     await this.subscriptions.cancelCurrentForUser(userId, session);
   }
 
@@ -868,9 +897,8 @@ export class SubscriptionsService {
         SubscriptionStatus.ACTIVE,
         session,
       );
-      const pending = await this.subscriptions.findForUser(
+      const pending = await this.subscriptions.findOpenForUser(
         actor.userId,
-        SubscriptionStatus.PENDING,
         session,
       );
       return {
@@ -886,6 +914,7 @@ export class SubscriptionsService {
     userId: _userId,
     paymentOrderCode,
     paymentCheckoutUrl: _paymentCheckoutUrl,
+    paymentOrderUnconfirmed: _paymentOrderUnconfirmed,
     paymentCheckoutAttemptId: _paymentCheckoutAttemptId,
     paymentCheckoutAttemptExpiresAt: _paymentCheckoutAttemptExpiresAt,
     ...record

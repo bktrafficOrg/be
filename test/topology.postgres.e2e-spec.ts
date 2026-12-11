@@ -2255,7 +2255,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await submitCode(code!).expect(401);
   });
 
-  it('requires verified payOS payment and settles a Plus request only once', async () => {
+  it('starts Plus checkout without approval, replaces missing links and settles payment once', async () => {
     config.payos = {
       clientId: 'test-client-id',
       apiKey: 'test-api-key',
@@ -2266,43 +2266,53 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const bearer = { type: 'bearer' } as const;
     const { body } = await googleCallback('google-new-code').expect(200);
     const token = body.access_token as string;
+    await http()
+      .get('/users/subscription-plans')
+      .auth(token, bearer)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body.plans).toContainEqual({
+          plan: 'PLUS',
+          maxAgentsAllowed: 10,
+          requiresApproval: false,
+          payment: {
+            provider: 'payOS',
+            amount: 2000,
+            currency: 'VND',
+            recurring: false,
+          },
+        }),
+      );
     const requested = await http()
       .post('/users/me/subscriptions')
       .auth(token, bearer)
       .send({ plan: 'PLUS' })
       .expect(202);
+    expect(requested.body).toMatchObject({
+      status: 'AWAITING_PAYMENT',
+      maxAgentsAllowed: 1,
+    });
     const subscriptionId = requested.body.subscriptionId as string;
     const path = `/users/me/subscriptions/${subscriptionId}`;
-    const [reserved] = await storage.query<{ code: number }>(
-      `SELECT document->'paymentOrderCode' AS code FROM subscriptions WHERE id = $1`,
-      [subscriptionId],
-    );
-    expect(reserved.code).toBeGreaterThan(0);
-    await http().post(path + '/payment/sync').auth(token, bearer).expect(409);
-    await http()
-      .post(path + '/checkout')
-      .auth(token, bearer)
-      .expect(409);
+    const sync = () =>
+      http()
+        .post(path + '/payment/sync')
+        .auth(token, bearer);
+    await sync().expect(409);
     await http()
       .post(`/users/subscription-requests/${subscriptionId}/approve`)
       .auth(admin, bearer)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          status: 'PENDING',
-          paymentRequired: true,
-          amount: 1000,
-        });
-      });
+      .expect(404);
 
     let orderCode: number | undefined;
     let paid = false;
-    let hidePaymentLink = false;
+    let amount = 2000;
     let failCreation = true;
+    const attemptedCodes: number[] = [];
     const creationStarted = Promise.withResolvers<void>();
     const allowCreation = Promise.withResolvers<void>();
-    const paymentLinkId = '1'.repeat(32);
-    const fetchMock = vi.fn(async (_input: string, init?: RequestInit) => {
+    const linkId = (code: number) => code.toString(16).padStart(32, '0');
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
       if (init?.method === 'POST') {
         if (typeof init.body !== 'string')
           throw new Error('Expected a JSON checkout request.');
@@ -2311,8 +2321,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           amount: number;
           signature: string;
         };
-        expect(submitted.orderCode).toBe(reserved.code);
-        expect(submitted.amount).toBe(1000);
+        attemptedCodes.push(submitted.orderCode);
+        expect(submitted.amount).toBe(2000);
         expect(submitted.signature).toMatch(/^[a-f\d]{64}$/);
         if (failCreation) {
           failCreation = false;
@@ -2323,20 +2333,25 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         orderCode = submitted.orderCode;
         return Response.json({
           code: '00',
-          data: { paymentLinkId, orderCode, amount: 1000, currency: 'VND' },
+          data: {
+            paymentLinkId: linkId(orderCode),
+            orderCode,
+            amount: 2000,
+            currency: 'VND',
+          },
         });
       }
-      if (!orderCode || hidePaymentLink) {
-        return Response.json({ code: '231', data: null }, { status: 400 });
+      if (!orderCode || !input.endsWith('/' + orderCode.toString())) {
+        return Response.json({ code: '101', data: null }, { status: 400 });
       }
       return Response.json({
         code: '00',
         data: {
-          id: paymentLinkId,
+          id: linkId(orderCode),
           orderCode,
-          amount: 1000,
-          amountPaid: paid ? 1000 : 0,
-          amountRemaining: paid ? 0 : 1000,
+          amount,
+          amountPaid: paid ? amount : 0,
+          amountRemaining: paid ? 0 : amount,
           status: paid ? 'PAID' : 'PENDING',
         },
       });
@@ -2344,28 +2359,34 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     vi.stubGlobal('fetch', fetchMock);
 
     const checkout = (key?: string) => {
-      const operation = http().post(path + '/checkout').auth(token, bearer);
+      const operation = http()
+        .post(path + '/checkout')
+        .auth(token, bearer);
       return key ? operation.set('Idempotency-Key', key) : operation;
     };
     await checkout().expect(502);
-    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST');
-    const inFlight = checkout().expect(200).then((reply) => reply);
+    const inFlight = checkout('repeatable')
+      .expect(200)
+      .then((reply) => reply);
     try {
       await Promise.race([creationStarted.promise, inFlight]);
-      for (const key of [undefined, 'parallel']) {
-        await checkout(key).expect(409).expect(({ body }) => {
-          expect(body.message).toBe('Checkout is already in progress');
-        });
+      for (const key of [undefined, 'repeatable', 'parallel']) {
+        await checkout(key)
+          .expect(409)
+          .expect(({ body }) => {
+            expect(body.message).toBe('Checkout is already in progress');
+          });
       }
     } finally {
       allowCreation.resolve();
       await inFlight;
     }
     const original = (await inFlight).body;
+    expect(attemptedCodes).toEqual([original.orderCode, original.orderCode]);
     expect(original).toMatchObject({
       orderCode,
-      amount: 1000,
-      checkoutUrl: `https://pay.payos.vn/web/${paymentLinkId}`,
+      amount: 2000,
+      checkoutUrl: `https://pay.payos.vn/web/${linkId(orderCode!)}`,
     });
     const current = await http()
       .get('/users/me/subscriptions/current')
@@ -2375,31 +2396,26 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       active: { plan: SubscriptionPlan.FREE, maxAgentsAllowed: 1 },
       pending: {
         subscriptionId,
-        status: 'PENDING',
+        status: 'AWAITING_PAYMENT',
         paymentOrderCode: orderCode,
       },
     });
-    const upstreamCalls = fetchMock.mock.calls.length;
-    for (const key of [undefined, 'another-key', 'another-key']) {
+    for (const key of ['repeatable', 'another-key']) {
       expect((await checkout(key).expect(200)).body).toEqual(original);
     }
-    expect(fetchMock).toHaveBeenCalledTimes(upstreamCalls);
+    expect(attemptedCodes).toHaveLength(2);
 
-    // Imported checkouts can have a payOS link ID without a saved checkout URL.
-    await storage.query(
-      `UPDATE subscriptions SET document = document - 'paymentCheckoutUrl' WHERE id = $1`,
-      [subscriptionId],
-    );
-    hidePaymentLink = true;
-    await checkout('previously-created-link').expect(502);
-    expect(fetchMock).toHaveBeenCalledTimes(upstreamCalls + 1);
-    expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBeUndefined();
-    hidePaymentLink = false;
-    expect((await checkout('previously-created-link').expect(200)).body).toEqual(
-      original,
-    );
+    // The previously returned URL can disappear at payOS, even for the same idempotency key.
+    orderCode = undefined;
+    const recovered = (await checkout('repeatable').expect(200)).body;
+    expect(recovered.orderCode).not.toBe(original.orderCode);
+    expect(recovered.checkoutUrl).not.toBe(original.checkoutUrl);
+    expect(attemptedCodes).toEqual([
+      original.orderCode,
+      original.orderCode,
+      recovered.orderCode,
+    ]);
 
-    await http().delete(path).auth(token, bearer).expect(409);
     await provision(token);
     await http()
       .post('/agents')
@@ -2407,30 +2423,43 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .send({ paths: [firstPath] })
       .expect(403);
 
-    const data = {
-      amount: 1000,
-      code: '00',
-      currency: 'VND',
-      orderCode,
-      paymentLinkId,
+    const webhook = (amount: number, invalidSignature = false) => {
+      const paymentLinkId = linkId(orderCode!);
+      const data = {
+        amount,
+        code: '00',
+        currency: 'VND',
+        orderCode,
+        paymentLinkId,
+      };
+      const signature = createHmac('sha256', config.payos!.checksumKey)
+        .update(
+          `amount=${amount}&code=00&currency=VND&orderCode=${orderCode}&paymentLinkId=${paymentLinkId}`,
+        )
+        .digest('hex');
+      return http()
+        .post('/payments/payos/webhook')
+        .send({
+          data,
+          signature: invalidSignature ? '0'.repeat(64) : signature,
+        });
     };
-    const signature = createHmac('sha256', config.payos.checksumKey)
-      .update(
-        `amount=1000&code=00&currency=VND&orderCode=${orderCode}&paymentLinkId=${paymentLinkId}`,
-      )
-      .digest('hex');
-    const webhook = (signature: string) =>
-      http().post('/payments/payos/webhook').send({ data, signature });
-    await webhook('0'.repeat(64)).expect(401);
-    await webhook(signature).expect(503);
+    await webhook(2000, true).expect(401);
+    await webhook(1000).expect(400);
+    await webhook(2000).expect(503);
     paid = true;
-    await webhook(signature).expect(200);
-    await webhook(signature).expect(200);
-    if (checkoutRedisUrl) {
-      expect((await checkout().expect(200)).body).toEqual(original);
-      expect((await checkout('another-key').expect(200)).body).toEqual(original);
-    }
-    await checkout('new-after-payment').expect(409);
+    amount = 1000;
+    await sync().expect(502);
+    await webhook(2000).expect(502);
+    amount = 2000;
+    await webhook(2000).expect(200);
+    await webhook(2000).expect(200);
+    await sync()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'ACTIVE', paymentStatus: 'PAID' }),
+      );
+    await checkout('repeatable').expect(409);
     await provision(token);
     const audit = app.get<Model<AuditLogEntity>>(
       getModelToken(AuditLogEntity.name),
@@ -2886,6 +2915,42 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       (key, ttl, limit, blockDuration, name) =>
         increment(key, ttl, Math.max(limit, 20), blockDuration, name),
     );
+    config.payos = {
+      clientId: 'test-client-id',
+      apiKey: 'test-api-key',
+      checksumKey: 'test-checksum',
+      returnUrl: 'https://example.test/success',
+      cancelUrl: 'https://example.test/cancel',
+    };
+    const paymentLinkId = '1'.repeat(32);
+    let orderCode: number;
+    let paid = false;
+    let cancelled = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input.endsWith('/cancel')) cancelled = true;
+        if (init?.method === 'POST' && !cancelled) {
+          orderCode = (JSON.parse(init.body as string) as { orderCode: number })
+            .orderCode;
+          return Response.json({
+            code: '00',
+            data: { orderCode, amount: 2000, currency: 'VND', paymentLinkId },
+          });
+        }
+        return Response.json({
+          code: '00',
+          data: {
+            id: paymentLinkId,
+            orderCode,
+            amount: 2000,
+            amountPaid: paid ? 2000 : 0,
+            amountRemaining: paid ? 0 : 2000,
+            status: cancelled ? 'CANCELLED' : paid ? 'PAID' : 'PENDING',
+          },
+        });
+      }),
+    );
     const callback = await googleCallback('google-new-code').expect(200);
     const token = callback.body.access_token as string;
     const bearer = { type: 'bearer' } as const;
@@ -2906,6 +2971,10 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
     const withdrawn = await requestPlan('PLUS').expect(202);
     const withdrawnId = withdrawn.body.subscriptionId as string;
+    await http()
+      .post(`/users/me/subscriptions/${withdrawnId}/checkout`)
+      .auth(token, bearer)
+      .expect(200);
     await cancel(withdrawnId)
       .expect(200)
       .expect(({ body }) => {
@@ -2914,6 +2983,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           maxAgentsAllowed: 1,
         });
       });
+    expect(cancelled).toBe(true);
+    cancelled = false;
     await approve(withdrawnId).expect(404);
     await http()
       .get('/users/me/subscriptions/current')
@@ -2930,7 +3001,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const plusId = plus.body.subscriptionId as string;
     expect(plus.body).toMatchObject({
       plan: 'PLUS',
-      status: 'PENDING',
+      status: 'AWAITING_PAYMENT',
       maxAgentsAllowed: 1,
     });
     await http()
@@ -2938,15 +3009,19 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .auth(token, bearer)
       .send({ paths: [firstPath] })
       .expect(403);
-    await approve(plusId)
+    await approve(plusId).expect(404);
+    await http()
+      .post(`/users/me/subscriptions/${plusId}/checkout`)
+      .auth(token, bearer)
+      .expect(200);
+    paid = true;
+    await http()
+      .post(`/users/me/subscriptions/${plusId}/payment/sync`)
+      .auth(token, bearer)
       .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          plan: 'PLUS',
-          status: 'ACTIVE',
-          maxAgentsAllowed: 10,
-        });
-      });
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'ACTIVE', paymentStatus: 'PAID' }),
+      );
 
     const subscriptions = app.get<Model<SubscriptionEntity>>(
       getModelToken(SubscriptionEntity.name),
@@ -3060,7 +3135,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .expect(403)
       .expect(({ body }) => {
         expect(body.message).toBe(
-          'Public agent quota exceeded for your current plan',
+          'Public agent quota exceeded for current plan',
         );
       });
     await http()

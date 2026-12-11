@@ -6,6 +6,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
 import { UserEntity, UserStatus } from '../identity/entities/user.entity.js';
 import {
+  OPEN_SUBSCRIPTION_STATUSES,
   SubscriptionEntity,
   SubscriptionPlan,
   SubscriptionStatus,
@@ -35,6 +36,14 @@ export class SubscriptionsRepository {
   findById(subscriptionId: string, session: ClientSession) {
     return this.subscriptions
       .findById(subscriptionId)
+      .session(session)
+      .lean()
+      .exec();
+  }
+
+  findOpenForUser(userId: string, session: ClientSession) {
+    return this.subscriptions
+      .findOne({ userId, status: { $in: OPEN_SUBSCRIPTION_STATUSES } })
       .session(session)
       .lean()
       .exec();
@@ -103,6 +112,7 @@ export class SubscriptionsRepository {
         | 'approvedBy'
         | 'approvedAt'
         | 'paymentOrderCode'
+        | 'paymentOrderUnconfirmed'
         | 'paymentLinkExpiresAt'
         | 'paymentLinkId'
         | 'paymentCheckoutUrl'
@@ -123,14 +133,14 @@ export class SubscriptionsRepository {
 
   async activate(
     subscriptionId: string,
-    approvedBy: string,
-    approvedAt: Date,
+    maxAgentsAllowed: number,
+    approval: { approvedBy: string; approvedAt: Date } | undefined,
     session: ClientSession,
   ) {
     await this.subscriptions.updateOne(
       { _id: subscriptionId },
       {
-        $set: { status: SubscriptionStatus.ACTIVE, approvedBy, approvedAt },
+        $set: { status: SubscriptionStatus.ACTIVE, maxAgentsAllowed, ...approval },
       },
       { session },
     );
@@ -158,7 +168,7 @@ export class SubscriptionsRepository {
       {
         userId,
         status: {
-          $in: [SubscriptionStatus.PENDING, SubscriptionStatus.ACTIVE],
+          $in: [...OPEN_SUBSCRIPTION_STATUSES, SubscriptionStatus.ACTIVE],
         },
       },
       { $set: { status: SubscriptionStatus.CANCELLED, endedAt: new Date() } },
@@ -171,25 +181,46 @@ export class SubscriptionsRepository {
     maxAgentsAllowed: number,
     session: ClientSession,
   ) {
-    await this.users.updateOne(
+    const previous = await this.users.findOneAndUpdate(
       { _id: userId },
       {
         $set: { maxAgentsAllowed },
         $unset: { freeTierRequestedAt: 1 },
       },
-      { session },
-    );
+      { session, returnDocument: 'before', projection: { maxAgentsAllowed: 1 } },
+    ).lean().exec();
+    if (previous && maxAgentsAllowed < previous.maxAgentsAllowed) {
+      await postgresFor(this.users.db).query(
+        reconcilePublicAgentQuota,
+        [userId, maxAgentsAllowed],
+        session,
+      );
+    }
   }
 
-  async reconcileAgentQuota(
-    userId: string,
-    maxAgentsAllowed: number,
-    session: ClientSession,
-  ) {
-    await postgresFor(this.users.db).query(
-      reconcilePublicAgentQuota,
-      [userId, maxAgentsAllowed],
-      session,
+  async cancelledCheckouts(now: Date) {
+    const rows = await postgresFor(this.subscriptions.db).query<{ document: unknown }>(
+      `SELECT document FROM subscriptions
+       WHERE document->>'status' = 'CANCELLED'
+         AND document->>'paymentLinkExpiresAt' IS NOT NULL
+         AND document->>'paymentClosedAt' IS NULL
+         AND document->>'paidAt' IS NULL
+         AND (document #>> '{paymentCheckoutAttemptExpiresAt,$date}' IS NULL
+           OR document #>> '{paymentCheckoutAttemptExpiresAt,$date}' <= $1)
+       ORDER BY id`,
+      [now.toISOString()],
+    );
+    return rows.map(({ document }) => decode<SubscriptionEntity>(document));
+  }
+
+  async closeCancelledCheckout(subscriptionId: string, paymentOrderCode: number) {
+    await this.subscriptions.updateOne(
+      {
+        _id: subscriptionId,
+        status: SubscriptionStatus.CANCELLED,
+        paymentOrderCode,
+      },
+      { $set: { paymentClosedAt: new Date(), paymentCheckoutUrl: null } },
     );
   }
 

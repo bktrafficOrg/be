@@ -19,16 +19,19 @@ describe('PayosClient', () => {
     vi.restoreAllMocks();
   });
 
-  it.each([200, 400])(
-    'handles a missing order returned as HTTP %s',
-    async (status) => {
+  it.each([
+    [200, '101'],
+    [400, '101'],
+    [200, '231'],
+    [400, '231'],
+  ])(
+    'handles a missing order returned as HTTP %s with code %s',
+    async (status, code) => {
       vi.stubGlobal(
         'fetch',
         vi
           .fn()
-          .mockResolvedValue(
-            Response.json({ code: '231', data: null }, { status }),
-          ),
+          .mockResolvedValue(Response.json({ code, data: null }, { status })),
       );
 
       await expect(client.getLink(123)).resolves.toBeNull();

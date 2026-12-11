@@ -62,8 +62,12 @@ export class SubscriptionsModule
   private runExpiry() {
     this.expiryTask ??= this.service
       .expirePaidSubscriptions()
+      .then(() => this.service.closeCancelledCheckouts())
       .catch((error: unknown) =>
-        this.logger.error('Could not expire subscriptions.', error),
+        this.logger.error(
+          'Could not process subscription expiry or cancelled checkouts.',
+          error,
+        ),
       )
       .finally(() => {
         this.expiryTask = undefined;

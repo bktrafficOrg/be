@@ -1005,7 +1005,7 @@ export class AgentService {
     const used = await this.agents.countPublic(ownerId, session);
     if (used >= owner.maxAgentsAllowed)
       throw new ForbiddenException(
-        'Public agent quota exceeded for your current plan',
+        'Public agent quota exceeded for current plan',
       );
   }
 }

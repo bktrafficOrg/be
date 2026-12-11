@@ -194,10 +194,19 @@ export class FlService {
         settings.grpcAddr = patch.grpcAddr?.trim() || null;
       if (patch.accessPolicy !== undefined)
         settings.accessPolicy = patch.accessPolicy;
-      if (patch.whitelistedAgentIds !== undefined)
+      if (patch.whitelistedAgentIds !== undefined) {
         settings.whitelistedAgentIds = [
           ...new Set(patch.whitelistedAgentIds),
         ].sort();
+        const agents = await this.agents.lockFlAccess(
+          settings.whitelistedAgentIds,
+          session,
+        );
+        if (agents.some(({ mode }) => mode === 'PRIVATE'))
+          throw new ForbiddenException(
+            'Private agents cannot join the FL whitelist.',
+          );
+      }
 
       const hasChanges = Object.keys(settings).length > 0;
       const server = hasChanges
@@ -450,40 +459,49 @@ export class FlService {
 
   async verifyAgent(serverId: string, apiKey: string) {
     const agent = await this.agentAuth.authenticate(apiKey);
-    const server = await this.repository.findServer(serverId);
-    if (!server) throw new NotFoundException('FL server not found.');
-    await this.agents.recordConnection(agent.agentId, agent.apiKeyHash);
-    if (!server.training_enabled) {
-      throw new ForbiddenException({
-        code: 'FL_SERVER_PAUSED',
-        message: 'FL Server is currently paused',
-      });
-    }
-    if (agent.flMode === 'PRIVATE') {
-      throw new ForbiddenException({
-        code: 'AGENT_PRIVATE_MODE',
-        message: 'Agent is configured in PRIVATE local-only mode',
-      });
-    }
-    if (
-      server.accessPolicy === AccessPolicy.WHITELIST &&
-      !server.whitelistedAgentIds?.includes(agent.agentId)
-    ) {
-      throw new ForbiddenException({
-        code: 'FL_AGENT_NOT_WHITELISTED',
-        message: 'Agent is not on the FL server whitelist',
-      });
-    }
-    if (
-      server.admissionMode === 'MANUAL' &&
-      !server.grantedAgentIds?.includes(agent.agentId)
-    ) {
-      throw new ForbiddenException({
-        code: 'FL_GRANT_PENDING',
-        message: 'Agent is awaiting manual admission by FL Server',
-      });
-    }
-    return { agentId: agent.agentId, status: 'VALID' as const };
+    const result = await this.repository.transact(async (session) => {
+      const server = await this.repository.findServer(serverId, session);
+      if (!server) throw new NotFoundException('FL server not found.');
+      const current = await this.agents.recordConnection(
+        agent.agentId,
+        agent.apiKeyHash,
+        session,
+      );
+      if (!current) throw new UnauthorizedException('Invalid API key.');
+      if (!server.training_enabled) {
+        return new ForbiddenException({
+          code: 'FL_SERVER_PAUSED',
+          message: 'FL Server is currently paused',
+        });
+      }
+      if (current.flMode === 'PRIVATE') {
+        return new ForbiddenException({
+          code: 'AGENT_PRIVATE_MODE',
+          message: 'Agent is configured in PRIVATE local-only mode',
+        });
+      }
+      if (
+        server.accessPolicy === AccessPolicy.WHITELIST &&
+        !server.whitelistedAgentIds?.includes(agent.agentId)
+      ) {
+        return new ForbiddenException({
+          code: 'FL_AGENT_NOT_WHITELISTED',
+          message: 'Agent is not on the FL server whitelist',
+        });
+      }
+      if (
+        server.admissionMode === 'MANUAL' &&
+        !server.grantedAgentIds?.includes(agent.agentId)
+      ) {
+        return new ForbiddenException({
+          code: 'FL_GRANT_PENDING',
+          message: 'Agent is awaiting manual admission by FL Server',
+        });
+      }
+      return { agentId: agent.agentId, status: 'VALID' as const };
+    });
+    if (result instanceof ForbiddenException) throw result;
+    return result;
   }
 
   async listGrants(serverId: string) {
@@ -511,8 +529,14 @@ export class FlService {
         throw new ConflictException(
           'Set the server admission mode to MANUAL first.',
         );
-      if (granted && !(await this.agents.exists(agentId, session)))
-        throw new NotFoundException('Agent not found.');
+      if (granted) {
+        const [agent] = await this.agents.lockFlAccess([agentId], session);
+        if (!agent) throw new NotFoundException('Agent not found.');
+        if (agent.mode === 'PRIVATE')
+          throw new ForbiddenException(
+            'Private agents cannot receive FL grants.',
+          );
+      }
       await this.repository.setGrant(serverId, agentId, granted, session);
     });
   }

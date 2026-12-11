@@ -186,11 +186,20 @@ export class AgentRepository {
     );
   }
 
-  async recordConnection(agentId: string, apiKeyHash: string) {
-    await this.agents.updateOne(
+  recordConnection(agentId: string, apiKeyHash: string, session: ClientSession) {
+    return this.agents.findOneAndUpdate(
       { _id: agentId, apiKeyHash, status: { $in: activeAgentStatuses } },
       { $max: { lastSeenAt: new Date() } },
-      { timestamps: false },
+      { session, timestamps: false },
+    ).select('flMode').lean().exec();
+  }
+
+  lockFlAccess(agentIds: string[], session: ClientSession) {
+    return postgresFor(this.agents.db).query<{ id: string; mode: string | null }>(
+      `SELECT id, document->>'flMode' AS mode FROM agents
+       WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`,
+      [agentIds],
+      session,
     );
   }
 

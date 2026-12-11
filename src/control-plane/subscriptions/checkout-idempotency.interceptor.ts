@@ -24,28 +24,18 @@ import {
 } from './checkout.constants.js';
 
 const subscriptionIdPipe = new ParseUUIDPipe({ version: '4' });
-const RESPONSE_SECONDS = 24 * 60 * 60;
-const PROCESSING = 'PROCESSING';
-
-// The subscription lock also serializes callers using different replay keys.
+// Hold both keys while checkout verifies and, if needed, replaces the payOS order.
 const ACQUIRE = `
-local cached = redis.call('GET', KEYS[1])
-if cached then return cached end
-if not redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2]) then
-  return 'PROCESSING'
-end
-redis.call('SET', KEYS[1], 'PROCESSING', 'NX', 'EX', ARGV[2])
-return nil
+if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 0 end
+if redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2]) then return 1 end
+redis.call('DEL', KEYS[1])
+return 0
 `;
 
 const FINISH = `
-if redis.call('GET', KEYS[2]) ~= ARGV[1] then return end
-if ARGV[2] ~= '' then
-  redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-else
-  redis.call('DEL', KEYS[1])
+for _, key in ipairs(KEYS) do
+  if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key) end
 end
-redis.call('DEL', KEYS[2])
 `;
 
 @Injectable()
@@ -95,23 +85,23 @@ export class CheckoutIdempotencyInterceptor
     ) {
       throw new BadRequestException('Invalid Idempotency-Key header');
     }
-    const scope = `idemp:checkout:${request.user.userId}:${subscriptionId}`;
+    const scope = `idemp:checkout:v2:{${request.user.userId}:${subscriptionId}}`;
     const key =
       header === undefined
-        ? scope
+        ? `${scope}:default`
         : `${scope}:key:${createHash('sha256').update(header).digest('hex')}`;
     const keys = [key, `${scope}:lock`];
     const owner = randomUUID();
 
-    let cached: string | null;
+    let acquired: unknown;
     try {
-      cached = (await this.redis.eval(
+      acquired = await this.redis.eval(
         ACQUIRE,
         keys.length,
         ...keys,
         owner,
         CHECKOUT_LOCK_SECONDS,
-      )) as string | null;
+      );
     } catch {
       this.logger.warn(
         `Could not acquire the Redis checkout lease (connection is ${this.redis.status}).`,
@@ -120,26 +110,15 @@ export class CheckoutIdempotencyInterceptor
         'Checkout idempotency is temporarily unavailable',
       );
     }
-    if (cached === PROCESSING) {
+    if (acquired !== 1) {
       throw new ConflictException(CHECKOUT_IN_PROGRESS);
     }
-    if (cached !== null) return JSON.parse(cached) as object;
 
-    let serialized = '';
     try {
-      const response = await lastValueFrom(next.handle());
-      serialized = JSON.stringify(response);
-      return response;
+      return await lastValueFrom(next.handle());
     } finally {
       try {
-        await this.redis.eval(
-          FINISH,
-          keys.length,
-          ...keys,
-          owner,
-          serialized,
-          RESPONSE_SECONDS,
-        );
+        await this.redis.eval(FINISH, keys.length, ...keys, owner);
       } catch {
         this.logger.warn('Could not finalize the Redis checkout lease.');
       }
