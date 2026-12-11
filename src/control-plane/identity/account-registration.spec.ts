@@ -1,7 +1,7 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { JwtService } from '@nestjs/jwt';
 import type { ClientSession } from 'mongoose';
-import type { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import type { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import { parseApplicationConfig } from '../../config/application.config.js';
 import type { AuditService } from '../audit/audit.service.js';
 import type { MailService } from '../notifications/mail.module.js';
@@ -62,7 +62,7 @@ function setup() {
     }),
   );
   const users = new UsersService(
-    {} as MongoRegistrationRepository,
+    {} as RegistrationRepository,
     repository,
     audit,
     new EventEmitter2(),

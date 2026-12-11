@@ -1,3 +1,4 @@
+import { postgresFor } from '../../storage/postgres-storage.js';
 import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import {
   Injectable,
@@ -33,50 +34,46 @@ function monitoringFields(nodeIds: string[], now: Date) {
 }
 
 @Injectable()
-export class MongoRegistrationRepository implements OnModuleInit {
+export class RegistrationRepository implements OnModuleInit {
   constructor(
     @InjectConnection() private readonly connection: Connection,
     @InjectModel(AgentEntity.name) private readonly agents: Model<AgentEntity>,
     @InjectModel(NodeEntity.name) private readonly nodes: Model<NodeEntity>,
   ) {}
 
-  private get graphLocks() {
-    return this.connection.collection<{ _id: string; version: number }>(
-      'topology_locks',
-    );
-  }
-
   async onModuleInit() {
     await Promise.all([this.agents.init(), this.nodes.init()]);
-    await this.graphLocks.updateOne(
-      { _id: GRAPH_LOCK_ID },
-      { $setOnInsert: { version: 0 } },
-      { upsert: true, writeConcern: { w: 'majority' } },
+    await postgresFor(this.connection).query(
+      `
+      INSERT INTO topology_locks (id, document) VALUES ($1, '{"_id":"topology","version":0}')
+      ON CONFLICT (id) DO NOTHING
+    `,
+      [GRAPH_LOCK_ID],
     );
   }
 
   async mutateGraph<T>(operation: (session: ClientSession) => Promise<T>) {
     return this.transact(async (session) => {
-      // Take the same write lock before reading candidates or references, even
-      // when there are no matching nodes yet. MongoDB retries write conflicts.
-      const lock = await this.graphLocks.updateOne(
-        { _id: GRAPH_LOCK_ID },
-        { $inc: { version: 1 } },
-        { session },
+      // Updating the lock row also makes a competing serializable transaction
+      // retry with a fresh snapshot before it reads the graph.
+      const rows = await postgresFor(this.connection).query(
+        `
+        UPDATE topology_locks
+        SET document = jsonb_set(document, '{version}',
+          to_jsonb(COALESCE((document->>'version')::bigint, 0) + 1))
+        WHERE id = $1 RETURNING id
+      `,
+        [GRAPH_LOCK_ID],
+        session,
       );
-      if (lock.matchedCount !== 1) {
+      if (!rows.length)
         throw new Error('Topology transaction lock is missing.');
-      }
       return operation(session);
     });
   }
 
   async transact<T>(operation: (session: ClientSession) => Promise<T>) {
-    return this.connection.transaction(operation, {
-      readPreference: 'primary',
-      readConcern: { level: 'snapshot' },
-      writeConcern: { w: 'majority' },
-    });
+    return this.connection.transaction(operation);
   }
 
   async findCandidates(cells: string[], session: ClientSession) {
@@ -180,71 +177,71 @@ export class MongoRegistrationRepository implements OnModuleInit {
     includeCoverage = true,
     apiKeyHash?: string,
   ) {
-    return this.connection.transaction(
-      async (session) => {
-        const agent = await this.agents
-          .findOne({
-            _id: agentId,
-            ...(ownerId && { ownerId }),
-            ...(apiKeyHash && {
-              apiKeyHash,
-              status: { $in: activeAgentStatuses },
-            }),
-          })
-          .select(includeCoverage ? '' : '+draftFreeFlowSpeeds')
-          .session(session)
-          .lean()
-          .populate<{ managedNodes: NodeEntity[] }>({
-            path: 'managedNodes',
-            select: `_id coordinates freeFlowSpeed freeFlowVersion freeFlowNeedsReview speedLimit roadClass lengthM${includeCoverage ? ' h3Cells' : ''}`,
-            options: { session },
-          })
-          .exec();
-
-        if (!agent) return null;
-
-        if (apiKeyHash) {
-          const seenAt = new Date();
-          await this.agents.updateOne(
-            { _id: agentId },
-            {
-              $max: { lastSeenAt: seenAt },
-              ...(!agent.controlPlaneConnectedAt && {
-                $set: { controlPlaneConnectedAt: seenAt },
-              }),
-            },
-            { session, timestamps: false },
-          );
-        }
-
-        const managedNodes = agent.managedNodes.map((node) => node._id);
-        return {
-          agentId: agent._id,
-          flMode: agent.flMode ?? 'PUBLIC',
-          localTrainingEpochs:
-            agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
-          localTrainingCron:
-            agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
-          autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
-          localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS, ...agent.localTraining },
-          schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
-          managedNodes,
-          nodes: agent.managedNodes,
-          topology: buildAgentTopology(
-            managedNodes,
-            agent.nodeAliases,
-            agent.connections,
-            agent.topology,
-          ),
-          ...(agent.connections?.length && { connections: agent.connections }),
-          ...(agent.nodeAliases?.length && { nodeAliases: agent.nodeAliases }),
-          ...(agent.draftFreeFlowSpeeds && {
-            draftFreeFlowSpeeds: agent.draftFreeFlowSpeeds,
+    return this.transact(async (session) => {
+      const agent = await this.agents
+        .findOne({
+          _id: agentId,
+          ...(ownerId && { ownerId }),
+          ...(apiKeyHash && {
+            apiKeyHash,
+            status: { $in: activeAgentStatuses },
           }),
-        };
-      },
-      { readPreference: 'primary', readConcern: { level: 'snapshot' } },
-    );
+        })
+        .select(includeCoverage ? '' : '+draftFreeFlowSpeeds')
+        .session(session)
+        .lean()
+        .populate<{ managedNodes: NodeEntity[] }>({
+          path: 'managedNodes',
+          select: `_id coordinates freeFlowSpeed freeFlowVersion freeFlowNeedsReview speedLimit roadClass lengthM${includeCoverage ? ' h3Cells' : ''}`,
+          options: { session },
+        })
+        .exec();
+
+      if (!agent) return null;
+
+      if (apiKeyHash) {
+        const seenAt = new Date();
+        await this.agents.updateOne(
+          { _id: agentId },
+          {
+            $max: { lastSeenAt: seenAt },
+            ...(!agent.controlPlaneConnectedAt && {
+              $set: { controlPlaneConnectedAt: seenAt },
+            }),
+          },
+          { session, timestamps: false },
+        );
+      }
+
+      const managedNodes = agent.managedNodes.map((node) => node._id);
+      return {
+        agentId: agent._id,
+        flMode: agent.flMode ?? 'PUBLIC',
+        localTrainingEpochs:
+          agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
+        localTrainingCron:
+          agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
+        autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
+        localTraining: {
+          ...DEFAULT_LOCAL_TRAINING_BUCKETS,
+          ...agent.localTraining,
+        },
+        schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
+        managedNodes,
+        nodes: agent.managedNodes,
+        topology: buildAgentTopology(
+          managedNodes,
+          agent.nodeAliases,
+          agent.connections,
+          agent.topology,
+        ),
+        ...(agent.connections?.length && { connections: agent.connections }),
+        ...(agent.nodeAliases?.length && { nodeAliases: agent.nodeAliases }),
+        ...(agent.draftFreeFlowSpeeds && {
+          draftFreeFlowSpeeds: agent.draftFreeFlowSpeeds,
+        }),
+      };
+    });
   }
 
   findAgentForAssignment(
@@ -311,55 +308,37 @@ export class MongoRegistrationRepository implements OnModuleInit {
       (await this.agents
         .exists({ _id: { $ne: segment.agentId }, managedNodes: nodeId })
         .session(session));
+    const previous = await this.nodes
+      .findById(nodeId)
+      .session(session)
+      .lean()
+      .exec();
+    if (!previous) return null;
+    const cells = segment && new Set(segment.h3Cells);
     const node = await this.nodes
       .findOneAndUpdate(
         { _id: nodeId },
-        [
-          {
-            $set: {
-              ...Object.fromEntries(
-                Object.entries(metadata).map(([field, value]) => [
-                  field,
-                  { $literal: value },
-                ]),
-              ),
-              ...(segment && {
-                coordinates: { $literal: segment.coordinates },
-                h3Cells: shared
-                  ? {
-                      $concatArrays: [
-                        { $literal: segment.h3Cells },
-                        {
-                          $filter: {
-                            input: '$h3Cells',
-                            cond: {
-                              $not: [{ $in: ['$$this', segment.h3Cells] }],
-                            },
-                          },
-                        },
-                      ],
-                    }
-                  : { $literal: segment.h3Cells },
-              }),
-              ...(metadata.freeFlowSpeed !== undefined && {
-                freeFlowNeedsReview: false,
-                freeFlowVersion: {
-                  $add: [
-                    { $ifNull: ['$freeFlowVersion', 1] },
-                    {
-                      $cond: [
-                        { $eq: ['$freeFlowSpeed', metadata.freeFlowSpeed] },
-                        0,
-                        1,
-                      ],
-                    },
-                  ],
-                },
-              }),
-            },
+        {
+          $set: {
+            ...metadata,
+            ...(segment && {
+              coordinates: segment.coordinates,
+              h3Cells: shared
+                ? [
+                    ...segment.h3Cells,
+                    ...previous.h3Cells.filter((cell) => !cells?.has(cell)),
+                  ]
+                : segment.h3Cells,
+            }),
+            ...(metadata.freeFlowSpeed !== undefined && {
+              freeFlowNeedsReview: false,
+              freeFlowVersion:
+                (previous.freeFlowVersion ?? 1) +
+                Number(previous.freeFlowSpeed !== metadata.freeFlowSpeed),
+            }),
           },
-        ],
-        { session, returnDocument: 'after', updatePipeline: true },
+        },
+        { session, returnDocument: 'after' },
       )
       .lean()
       .exec();

@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import type { ClientSession } from 'mongoose';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import { AuditService } from '../audit/audit.service.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
 import { UserRole } from '../identity/entities/user.entity.js';
@@ -40,8 +40,8 @@ const PAGE_SIZE = 50;
 @Injectable()
 export class SubscriptionsService {
   constructor(
-    @Inject(MongoRegistrationRepository)
-    private readonly graph: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly graph: RegistrationRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(UsersService) private readonly users: UsersService,
     @Inject(SubscriptionsRepository)

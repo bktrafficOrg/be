@@ -8,9 +8,9 @@ import {
 } from '../config/application.config.js';
 import { H3CoverageService } from './h3-coverage.service.js';
 import {
-  MongoRegistrationRepository,
+  RegistrationRepository,
   type TopologyRegistrationPlan,
-} from './storage/mongo-registration.repository.js';
+} from './storage/registration.repository.js';
 import { TopologyPlanner } from './topology-planner.js';
 import { TopologyService } from './topology.service.js';
 
@@ -52,7 +52,7 @@ async function setup(cellsByPath: string[][], threshold = '0.5') {
         }),
       },
       { provide: H3CoverageService, useValue: h3Coverage },
-      { provide: MongoRegistrationRepository, useValue: repository },
+      { provide: RegistrationRepository, useValue: repository },
     ],
   }).compile();
   onTestFinished(() => module.close());

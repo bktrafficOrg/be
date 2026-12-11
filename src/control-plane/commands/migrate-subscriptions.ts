@@ -3,7 +3,7 @@ import { NestFactory } from '@nestjs/core';
 import { getModelToken } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { AppModule } from '../../app.module.js';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import { AuditLogEntity } from '../audit/entities/audit-log.entity.js';
 import { UserEntity } from '../identity/entities/user.entity.js';
 import {
@@ -22,7 +22,7 @@ try {
   const logs = app.get<Model<AuditLogEntity>>(
     getModelToken(AuditLogEntity.name),
   );
-  const graph = app.get(MongoRegistrationRepository);
+  const graph = app.get(RegistrationRepository);
   let migrated = 0;
 
   for await (const { _id } of users

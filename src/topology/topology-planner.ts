@@ -7,9 +7,9 @@ import type { RegisterDto } from './dto/register.dto.js';
 import type { NodeEntity } from './entities/node.entity.js';
 import { H3CoverageService } from './h3-coverage.service.js';
 import {
-  MongoRegistrationRepository,
+  RegistrationRepository,
   type TopologyRegistrationPlan,
-} from './storage/mongo-registration.repository.js';
+} from './storage/registration.repository.js';
 
 @Injectable()
 export class TopologyPlanner {
@@ -17,8 +17,8 @@ export class TopologyPlanner {
     @Inject(applicationConfig.KEY)
     private readonly config: ConfigType<typeof applicationConfig>,
     @Inject(H3CoverageService) private readonly h3Coverage: H3CoverageService,
-    @Inject(MongoRegistrationRepository)
-    private readonly registrations: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly registrations: RegistrationRepository,
   ) {}
 
   prepare({ paths }: RegisterDto) {

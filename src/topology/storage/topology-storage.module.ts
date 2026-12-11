@@ -5,7 +5,7 @@ import {
   AgentSchema,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity, NodeSchema } from '../entities/node.entity.js';
-import { MongoRegistrationRepository } from './mongo-registration.repository.js';
+import { RegistrationRepository } from './registration.repository.js';
 
 @Module({
   imports: [
@@ -14,7 +14,7 @@ import { MongoRegistrationRepository } from './mongo-registration.repository.js'
       { name: NodeEntity.name, schema: NodeSchema },
     ]),
   ],
-  providers: [MongoRegistrationRepository],
-  exports: [MongoRegistrationRepository, MongooseModule],
+  providers: [RegistrationRepository],
+  exports: [RegistrationRepository, MongooseModule],
 })
 export class TopologyStorageModule {}

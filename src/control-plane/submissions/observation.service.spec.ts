@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { ClientSession, Model } from 'mongoose';
-import type { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import type { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import type { AgentRepository } from '../agents/agent.repository.js';
 import type { MachineRequest } from '../agents/guards/api-key.guard.js';
 import type { NodeObservationEntity } from './entities/node-observation.entity.js';
@@ -23,7 +23,7 @@ function fixtures() {
     {
       transact: (operation: (session: ClientSession) => unknown) =>
         operation(session),
-    } as MongoRegistrationRepository,
+    } as RegistrationRepository,
     { lockSubmissionAccess: lock } as unknown as AgentRepository,
     { bulkWrite } as unknown as Model<NodeObservationEntity>,
   );

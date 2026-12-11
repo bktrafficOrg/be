@@ -1,3 +1,4 @@
+import { isDuplicateKey } from '../../storage/postgres-storage.js';
 import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
@@ -9,10 +10,10 @@ import {
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { hash } from 'argon2';
-import { mongo, type ClientSession } from 'mongoose';
+import type { ClientSession } from 'mongoose';
 import type { z } from 'zod';
 import type { createUserSchema } from './dto/identity.schemas.js';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import { AuditService } from '../audit/audit.service.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
 import { USER_SUSPENDED, type UserSuspended } from './user-suspended.event.js';
@@ -56,8 +57,8 @@ function profile(user: UserEntity, includePasswordCapability = false) {
 @Injectable()
 export class UsersService {
   constructor(
-    @Inject(MongoRegistrationRepository)
-    private readonly graph: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly graph: RegistrationRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(EventEmitter2) private readonly events: EventEmitter2,
@@ -84,7 +85,7 @@ export class UsersService {
     try {
       return profile(await this.saveNewUser(input, admin));
     } catch (error) {
-      if (error instanceof mongo.MongoServerError && error.code === 11000) {
+      if (isDuplicateKey(error)) {
         throw new ConflictException('A user already uses this email.');
       }
       throw error;

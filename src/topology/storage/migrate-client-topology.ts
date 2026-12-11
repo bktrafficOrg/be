@@ -11,8 +11,10 @@ import {
   AgentStatus,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import type { NodeEntity } from '../entities/node.entity.js';
+import { decode } from '../../storage/postgres-document.js';
+import { postgresFor } from '../../storage/postgres-storage.js';
 import { H3CoverageService } from '../h3-coverage.service.js';
-import { MongoRegistrationRepository } from './mongo-registration.repository.js';
+import { RegistrationRepository } from './registration.repository.js';
 
 type LegacyAgent = {
   _id: string;
@@ -25,7 +27,7 @@ const app = await NestFactory.createApplicationContext(AppModule);
 try {
   const connection = app.get<Connection>(getConnectionToken());
   const agents = app.get<Model<AgentEntity>>(getModelToken(AgentEntity.name));
-  const repository = app.get(MongoRegistrationRepository);
+  const repository = app.get(RegistrationRepository);
   const coverage = app.get(H3CoverageService);
   const config = app.get<ConfigType<typeof applicationConfig>>(
     applicationConfig.KEY,
@@ -33,9 +35,11 @@ try {
 
   let imported = 0;
   let skipped = 0;
-  for await (const legacy of connection
-    .collection<LegacyAgent>('client')
-    .find()) {
+  const legacyAgents = await postgresFor(connection).query<{ document: unknown }>(
+    'SELECT document FROM client ORDER BY id',
+  );
+  for (const { document } of legacyAgents) {
+    const legacy = decode<LegacyAgent>(document);
     if (await agents.exists({ _id: legacy._id })) {
       skipped++;
       continue;

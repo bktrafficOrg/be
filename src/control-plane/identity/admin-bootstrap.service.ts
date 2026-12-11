@@ -1,9 +1,10 @@
+import { isDuplicateKey } from '../../storage/postgres-storage.js';
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { hash } from 'argon2';
-import { mongo, type Model } from 'mongoose';
+import type { Model } from 'mongoose';
 import { applicationConfig } from '../../config/application.config.js';
 import { UserEntity, UserRole, UserStatus } from './entities/user.entity.js';
 
@@ -35,9 +36,7 @@ export class AdminBootstrapService {
         this.logger.log('Created the configured bootstrap admin.');
         return;
       } catch (error) {
-        if (!(
-          error instanceof mongo.MongoServerError && error.code === 11000
-        )) {
+        if (!isDuplicateKey(error)) {
           throw error;
         }
 

@@ -22,7 +22,7 @@ import { agentHealth } from './agent-health.js';
 import { buildAgentTopology } from './agent-topology.js';
 import { OnEvent } from '@nestjs/event-emitter';
 import type { ClientSession } from 'mongoose';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
@@ -77,8 +77,8 @@ export class AgentService {
     @Inject(applicationConfig.KEY)
     private readonly config: ConfigType<typeof applicationConfig>,
     @Inject(TopologyPlanner) private readonly planner: TopologyPlanner,
-    @Inject(MongoRegistrationRepository)
-    private readonly graph: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly graph: RegistrationRepository,
     @Inject(AgentRepository) private readonly agents: AgentRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(UsersService) private readonly users: UsersService,

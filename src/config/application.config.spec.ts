@@ -121,6 +121,8 @@ describe('application configuration', () => {
     ['TOPOLOGY_OVERLAP_THRESHOLD', '0'],
     ['TOPOLOGY_OVERLAP_THRESHOLD', '50'],
     ['TOPOLOGY_OVERLAP_THRESHOLD', '5e-1'],
+    ['POSTGRES_URL', 'mongodb://localhost/bktraffic'],
+    ['POSTGRES_URL', 'postgresql://localhost'],
     ['MONGODB_URI', 'http://localhost'],
     ['MONGODB_URI', 'mongodb:///bktraffic'],
     ['REDIS_URL', 'http://localhost'],

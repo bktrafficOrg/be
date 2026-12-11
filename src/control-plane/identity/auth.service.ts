@@ -1,3 +1,4 @@
+import { isDuplicateKey } from '../../storage/postgres-storage.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   ConflictException,
@@ -7,7 +8,6 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { verify } from 'argon2';
-import { mongo } from 'mongoose';
 import { z } from 'zod';
 import { AuditService } from '../audit/audit.service.js';
 import { uuid } from '../../common/uuid.schema.js';
@@ -78,7 +78,7 @@ export class AuthService {
       try {
         return await this.users.registerGoogleUser(identity);
       } catch (error) {
-        if (!(error instanceof mongo.MongoServerError && error.code === 11000))
+        if (!isDuplicateKey(error))
           throw error;
       }
     }

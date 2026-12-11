@@ -12,8 +12,8 @@ flowchart LR
   Agent["Edge agent"] -->|"API key"| API
   API --> Identity["Identity and subscriptions"]
   API --> Topology["Agent lifecycle, topology and submissions"]
-  Identity --> Mongo[("MongoDB replica set")]
-  Topology --> Mongo
+  Identity --> Postgres[("PostgreSQL")]
+  Topology --> Postgres
   API --> Redis[("Redis rate limiting and H3 cache")]
   Identity -->|"After subscription commit"| Email["SMTP notifications"]
   Identity -->|"OpenID Connect"| Google["Google"]
@@ -29,9 +29,9 @@ flowchart LR
 | [Submissions](src/control-plane/submissions/) | Prediction validation, node authorization and atomic batch writes. |
 | [Audit](src/control-plane/audit/), [rate limiting](src/control-plane/rate-limit/) and [notifications](src/control-plane/notifications/) | Transactional audit records, shared Redis budgets and background emails. |
 
-MongoDB is authoritative. `users.maxAgentsAllowed` is the quota used at provisioning, and an approval or cancellation updates it alongside the subscription history. `agents.managedNodes` links agents to road nodes. `refresh_sessions` uses a TTL index and is checked on each human request. `node_submissions` and `audit_logs` hold predictions and mutation history. Redis can be rebuilt from runtime activity, and an H3 cache miss falls back to calculation. An unavailable rate limiter returns `503` on protected routes.
+PostgreSQL is authoritative. `users.maxAgentsAllowed` is the quota used at provisioning, and an approval or cancellation updates it alongside the subscription history. `agents.managedNodes` links agents to road nodes. `refresh_sessions` is checked for expiry on each human request and pruned periodically. `node_submissions` and `audit_logs` hold predictions and mutation history. Redis can be rebuilt from runtime activity, and an H3 cache miss falls back to calculation. An unavailable rate limiter returns `503` on protected routes.
 
-Graph mutations use a shared lock document so topology changes, provisioning, suspension and subscription changes have a consistent write order. A prediction write checks and locks its own agent document inside the batch transaction. Both paths append audit records inside their MongoDB transaction. Subscription emails run after commit. [Graph transaction](src/topology/storage/mongo-registration.repository.ts) · [Prediction transaction](src/control-plane/submissions/submission.service.ts)
+Graph mutations use a shared lock row so topology changes, provisioning, suspension and subscription changes have a consistent write order. A prediction write checks and locks its own agent row inside the batch transaction. Both paths append audit records inside their PostgreSQL transaction. Subscription emails run after commit. [Graph transaction](src/topology/storage/registration.repository.ts) · [Prediction transaction](src/control-plane/submissions/submission.service.ts)
 
 ### Architecture review
 
@@ -41,10 +41,10 @@ These findings are based on the current source and describe behavior to account 
 | --- | --- | --- |
 | High | Revocation leaves road nodes in the graph. If every path from a replacement agent is fully covered by a matching node, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology-planner.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
 | High | A provisioning request can commit before the response reaches the client. Retrying can spend another quota slot, and the original key is available only in the lost response. [Provisioning](src/control-plane/agents/agent.service.ts) | Add idempotency to provisioning and an authenticated key-rotation flow for recovery. |
-| Medium | The graph lock also covers quota and subscription mutations. Heavy overlap matching keeps that lock while unrelated users wait. [Graph repository](src/topology/storage/mongo-registration.repository.ts) · [Subscription service](src/control-plane/subscriptions/subscriptions.service.ts) | Measure transaction retries and time spent holding the lock before splitting it by resource. |
-| Medium | Subscription email delivery is in-process. A restart or SMTP failure after a successful commit can leave an admin or applicant without an email. The request remains in MongoDB. [Email listener](src/control-plane/notifications/subscription-email.listener.ts) | Use a transactional outbox if guaranteed delivery is required. |
+| Medium | The graph lock also covers quota and subscription mutations. Heavy overlap matching keeps that lock while unrelated users wait. [Graph repository](src/topology/storage/registration.repository.ts) · [Subscription service](src/control-plane/subscriptions/subscriptions.service.ts) | Measure transaction retries and time spent holding the lock before splitting it by resource. |
+| Medium | Subscription email delivery is in-process. A restart or SMTP failure after a successful commit can leave an admin or applicant without an email. The request remains in PostgreSQL. [Email listener](src/control-plane/notifications/subscription-email.listener.ts) | Use a transactional outbox if guaranteed delivery is required. |
 | Medium | Rate limiting uses Express's request IP, and the bootstrap has no trusted-proxy configuration. Behind a reverse proxy, many clients can share its quota. [Bootstrap](src/main.ts) · [Rate limiter](src/control-plane/rate-limit/rate-limit.module.ts) · [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) | Set trust for known proxy addresses before enforcing per-client budgets behind an ingress. |
-| Medium | The HTTP process has no dedicated readiness endpoint. Listening on the port alone does not verify the dependencies needed by machine APIs. [Bootstrap](src/main.ts) | Add a readiness endpoint that checks MongoDB and Redis before using orchestrated rollouts. |
+| Medium | The HTTP process has no dedicated readiness endpoint. Listening on the port alone does not verify the dependencies needed by machine APIs. [Bootstrap](src/main.ts) | Add a readiness endpoint that checks PostgreSQL and Redis before using orchestrated rollouts. |
 
 ## Run locally
 
@@ -53,11 +53,27 @@ Use Node.js 24, npm and Docker Compose.
 ```bash
 npm ci
 cp -n .env.example .env
-docker compose up -d --wait mongodb redis
+docker compose up -d --wait postgres redis
 npm run start:dev
 ```
 
-The Compose stack supplies the local MongoDB replica set `rs0` and Redis on ports 27017 and 6379. MongoDB transactions require a replica set or a sharded cluster. MongoDB and Redis in this Compose file are for local development.
+The Compose stack supplies local PostgreSQL and Redis on ports 5432 and 6379. PostgreSQL needs an existing database. The API applies the versioned schema on startup using `POSTGRES_URL`. The MongoDB service is available with the legacy profile for data import.
+
+## Import an existing MongoDB database
+
+1. Back up MongoDB. First test the procedure using a restored copy and a fresh PostgreSQL database. Stop every MongoDB writer for the final import and keep the PostgreSQL API stopped until it finishes.
+2. If the MongoDB copy still uses the legacy km/h forecast format, run the forecast conversion below on the restored MongoDB replica set first. Use the same H3 resolution, forecast bucket size and JWT secret as the previous deployment.
+3. From `bktraffic-service`, set `MONGODB_URI` to the source database and `POSTGRES_URL` to the empty destination database. Run:
+
+   ```bash
+   npm run build
+   npm run migrate:postgres
+   ```
+
+   The command reads MongoDB through a snapshot, copies documents in batches, and compares per-collection counts before committing the PostgreSQL transaction. It preserves IDs, credentials, dates, BSON values and historical records. Active collections have PostgreSQL tables with indexed JSONB data. Additional collections are preserved in `mongo_archive` under their original names. A failure rolls back the imported rows. The command requires an empty destination, so run it before starting the API on that database.
+4. If older data still contains pending Free Tier requests or documents in the `client` collection, run `npm run migrate:subscriptions` or `npm run migrate:topology` against PostgreSQL after the import, as applicable. Verify login, existing agent keys and topology, forecasts, subscriptions and the import counts before accepting writes. Keep the MongoDB backup available until the new deployment is verified.
+
+For staging, set `POSTGRES_PASSWORD` and set `POSTGRES_URL` to the same credentials with host `postgres`. The Compose PostgreSQL service uses a separate volume from MongoDB.
 
 ## Package and run the control plane
 
@@ -113,7 +129,7 @@ npm test
 npm run test:e2e
 ```
 
-Set `BKTRAFFIC_TEST_MONGODB_URI` to a test replica-set URI to run transaction tests. These tests create and remove temporary databases. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter. The suite mocks Google, SMTP and payOS.
+Set `BKTRAFFIC_TEST_POSTGRES_URL` to run transaction tests against PostgreSQL. These tests create and remove isolated schemas. Set `BKTRAFFIC_TEST_MONGODB_URI` as well to exercise the MongoDB-to-PostgreSQL importer. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter. The suite mocks Google, SMTP and payOS.
 
 ## Accounts and sessions
 
@@ -192,7 +208,7 @@ For an existing deployment, pause writes and run `npm run build` followed by `np
 
 ## Federated learning control plane
 
-NestJS stores the desired configuration for each FL server. The Python process polls for changes and reports the version it has applied. Training and model aggregation run on the FL server. Updated configurations and their audit records commit in one MongoDB transaction.
+NestJS stores the desired configuration for each FL server. The Python process polls for changes and reports the version it has applied. Training and model aggregation run on the FL server. Updated configurations and their audit records commit in one PostgreSQL transaction.
 
 Admin routes use `Authorization: Bearer <human JWT>` and require the `ADMIN` role.
 
@@ -239,7 +255,7 @@ Download `topology.json` from the deployment step in the Console. The `nodes` ob
 
 The public map and the topology builder share `GET /map/search?q=<place>`. This endpoint uses the backend `TOMTOM_API_KEY` and returns the first matched coordinates as `{ "position": { "lat": 21.0285, "lng": 105.8542 } }`, or `{ "position": null }` for an empty result.
 
-1. A user calls `POST /agents` with a bearer token and at least one road path, for example `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The server writes topology and agent credentials in one transaction. After commit, the `201` response contains `agentId`, `managedNodes` and the one-time `apiKey`. Save the key when this response arrives. An invalid registration or one that adds no coverage consumes no quota. MongoDB stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
+1. A user calls `POST /agents` with a bearer token and at least one road path, for example `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The server writes topology and agent credentials in one transaction. After commit, the `201` response contains `agentId`, `managedNodes` and the one-time `apiKey`. Save the key when this response arrives. An invalid registration or one that adds no coverage consumes no quota. PostgreSQL stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
 2. Configure the provisioned key on the device at runtime. If your edge agent reads the `API_KEY` environment variable, export it and pass it to your existing image with `docker run --env API_KEY <edge-agent-image>`.
 3. To add routes, an owner calls `POST /agents/:agentId/routes` with a bearer token. An agent with a valid key can also add routes through `POST /topology/register`. The body uses the same route format, like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400`, requests beyond the H3 traversal budget return `422`, and requests that create no nodes and add no H3 cells return `409`.
 4. The agent reads its assigned nodes with `GET /agents/:agentId/nodes` and `x-api-key`. Each node includes `freeFlowSpeed` in km/h and `freeFlowVersion`. Read these on startup and periodically. This route shares the machine rate limit.
@@ -265,9 +281,9 @@ The public map and the topology builder share `GET /map/search?q=<place>`. This 
 
    Success returns `201` with `submissionIds` in input order and a `duplicates` count. Retrying the same `(agentId, nodeId, timestamp, generatedAt)` returns the existing ID and refreshes heartbeat. Two rows for the same node and normalized target within a single batch return `400` with one-based row numbers. An invalid key returns `401`, and a node outside the agent’s scope returns `403` for the entire batch. The two submission routes with a node ID in the URL require every row to match that ID. During transition, `predictedSpeed` can replace `speedRatio` if the request includes all other metadata and the node’s current free-flow version.
 
-The authorization guards use one indexed MongoDB lookup for the key digest, agent status, and assigned nodes. The write transaction checks assignment on the agent again so that revocation or deletion cannot race with the insert. The 2 ms budget concerns the authentication and authorization guards with a warm MongoDB connection. Redis rate limiting and the database write are separate from that budget. The first authentication with an existing Argon2 agent hash includes verification and upgrade.
+The authorization guards use one indexed PostgreSQL lookup for the key digest, agent status, and assigned nodes. The write transaction checks assignment on the agent again so that revocation or deletion cannot race with the insert. The 2 ms budget concerns the authentication and authorization guards with a warm PostgreSQL connection. Redis rate limiting and the database write are separate from that budget. The first authentication with an existing Argon2 agent hash includes verification and upgrade.
 
-The control plane records predictions for downstream consumption. The old Base64 submission format has been retired. Existing binary records remain in MongoDB. Agents generate predictions, and training and aggregation run outside this service.
+The control plane records predictions for downstream consumption. The old Base64 submission format has been retired. The importer preserves existing binary records. Agents generate predictions, and training and aggregation run outside this service.
 
 The machine routes share a limit of 10 requests per minute per source IP across server instances. Authentication routes have a separate limit of 10 requests per minute per IP. Both use Redis and return `503` if the rate limiter is unavailable.
 
@@ -281,17 +297,17 @@ Owners and admins can send `PATCH /agents/:agentId/nodes/:nodeId` with any of `f
 
 `GET /map/forecast` accepts a timestamp and optional comma-separated `nodeIds`. It returns one row per selected road node, including geometry and `level: "no_data"` for nodes without a valid prediction. It uses the latest run per agent, filters out mismatched free-flow versions, then combines fresh votes by recency-weighted mean for two agents or median for three or more. If every compatible vote is stale, the latest one is returned with `stale: true`. `speedKmh` is null until a free-flow speed is available. The response includes the configured ratio thresholds for the map legend.
 
-Agents in PUBLIC mode submit measured 15-minute averages to `POST /nodes/observations` using their API key. Each row contains `nodeId`, `observedSpeed` in km/h, `bucketStart`, and `validUntil`. MongoDB stores one row per agent, node, and bucket and expires it 24 hours after the bucket ends.
+Agents in PUBLIC mode submit measured 15-minute averages to `POST /nodes/observations` using their API key. Each row contains `nodeId`, `observedSpeed` in km/h, `bucketStart`, and `validUntil`. PostgreSQL stores one row per agent, node, and bucket and expires it 24 hours after the bucket ends.
 
 `GET /map/now` returns observed speeds and accepts the same optional `nodeIds` filter. For each road, it uses the current bucket or marks the immediately preceding bucket with `stale: true`. The response reports each road’s actual observation window.
 
 ### Upgrading existing forecasts
 
-Back up MongoDB and stop all API writers before deploying this version. Build and run `npm run migrate:forecasts` against the configured replica set before starting the new API. The command uses the same `FORECAST_TIME_BUCKET_MS` as the API. It fills missing free-flow speeds with `FORECAST_DEFAULT_FREE_FLOW_SPEED` and marks them for review. It converts legacy km/h records using the node’s free-flow speed, preserves the original timestamp and uses the original receipt time as `generatedAt`.
+If an older MongoDB backup still has legacy km/h forecast records, run `npm run migrate:forecasts` on a restored replica set before importing it into PostgreSQL. The command uses the same `FORECAST_TIME_BUCKET_MS` as the API. It fills missing free-flow speeds with `FORECAST_DEFAULT_FREE_FLOW_SPEED` and marks them for review. It converts legacy km/h records using the node’s free-flow speed, preserves the original timestamp and uses the original receipt time as `generatedAt`.
 
 The migration sets `migrationIssue` on records with missing metadata or an invalid horizon. Those records are excluded from forecasts. Rows with a receipt timestamp expire under the retention policy. For rows with an identical normalized unique key, it keeps the greatest `_id`. Distinct issuance times are retained and the map selects the newest. The migration can be rerun. It creates the unique index after normalization and replaces the old timestamp-only index with the compound query index. The API creates the TTL index on startup. For a disposable test database, clearing `node_submissions` before the upgrade is an alternative to converting its history.
 
-Changing `FORECAST_RETENTION_SECONDS` on a database with an existing TTL index also requires updating that index’s `expireAfterSeconds` on MongoDB before restarting the API.
+The PostgreSQL cleanup task uses `FORECAST_RETENTION_SECONDS` from the API configuration.
 
 ### Managing an existing agent
 
@@ -308,7 +324,7 @@ All routes below use the human bearer token. Agent machines continue to use `x-a
 | `PUT /agents/:agentId/status` | Owner or admin | Send `{"enabled":false}` to pause or `{"enabled":true}` to resume a paused agent. |
 | `POST /agents/:agentId/rotate-key` | Owner or admin | Returns `{agentId, apiKey}` once. The previous key stops working after commit. Set the new runtime `API_KEY` on the device. |
 | `PUT /topology/agents/:agentId/nodes/:nodeId` | Admin | Assigns an existing node to the agent. Repeating the assignment is safe. |
-| `DELETE /topology/agents/:agentId/nodes/:nodeId` | Owner or admin | Removes the node from the agent. MongoDB deletes the node if it has no remaining references. |
+| `DELETE /topology/agents/:agentId/nodes/:nodeId` | Owner or admin | Removes the node from the agent. PostgreSQL deletes the node if it has no remaining references. |
 | `PUT /topology/agents/:agentId/nodes` | Owner or admin | Replaces the set of node IDs with `{"nodeIds":[...]}` (up to 1,000 IDs). Owners can keep or remove existing assignments. Admins can also add existing nodes. |
 | `POST /topology/agents/:agentId/nodes/:nodeId/transfer` | Admin | Moves an assignment to another active agent in one transaction. Send `{"toAgentId":"<uuid>"}`. |
 
@@ -324,9 +340,9 @@ For agents created before this release, stop topology changes and run `npm run m
 
 Node mutations return the source agent’s updated `{agentId, managedNodes}`. A transfer retains the node ID and any third-party assignments. Submissions are authorized against the current assignments and key when the server writes the batch.
 
-Node matching queries MongoDB once per transaction attempt. It compares the distinct cells in each input path with candidate nodes in memory, then stores new nodes and adds their IDs and reused IDs to the existing agent’s references. Keep the H3 resolution identical on all instances sharing the graph.
+Node matching queries PostgreSQL once per transaction attempt. It compares the distinct cells in each input path with candidate nodes in memory, then stores new nodes and adds their IDs and reused IDs to the existing agent’s references. Keep the H3 resolution identical on all instances sharing the graph.
 
-Successful API mutations append audit entries in the same MongoDB transaction as their state changes. Entries record actor, action, target, and selected metadata. Use collection-specific MongoDB privileges for the application identity and grant read and insert access to `audit_logs`. Use a separate operator identity for any administrative work on that collection.
+Successful API mutations append audit entries in the same PostgreSQL transaction as their state changes. Entries record actor, action, target, and selected metadata. The audit records are in the `audit_logs` table.
 
 ### Upgrading an existing graph
 
@@ -360,7 +376,9 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `TOPOLOGY_OVERLAP_THRESHOLD` | Minimum overlap for node reuse, greater than 0 and at most 1 |
 | `TOPOLOGY_MAX_POINTS` | Maximum coordinate points per request |
 | `TOPOLOGY_MAX_TRAVERSED_CELLS` | Maximum H3 steps per request, counting repeated visits |
-| `MONGODB_URI` | MongoDB connection URI including database name |
+| `POSTGRES_URL` | PostgreSQL connection URI including database name. Required in production. |
+| `POSTGRES_TIMEOUT_MS` | PostgreSQL connection timeout in milliseconds |
+| `MONGODB_URI` | Source MongoDB connection URI including database name, used by the import and legacy forecast commands |
 | `MONGODB_TIMEOUT_MS` | MongoDB server selection timeout in milliseconds |
 | `REDIS_URL` | Redis connection URL for rate limiting and H3 coverage caching |
 | `REDIS_CACHE_TTL_SECONDS` | H3 coverage cache TTL in seconds |
@@ -368,5 +386,5 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 
 ## Observability
 
-The app writes logs through NestJS. Subscription emails report delivery failures in the application logs. MongoDB holds transaction-backed mutation audit records. For optional production telemetry, follow the [NestJS Observe SDK setup](https://docs.nestjs.com/observability/sdk).
+The app writes logs through NestJS. Subscription emails report delivery failures in the application logs. PostgreSQL holds transaction-backed mutation audit records. For optional production telemetry, follow the [NestJS Observe SDK setup](https://docs.nestjs.com/observability/sdk).
 

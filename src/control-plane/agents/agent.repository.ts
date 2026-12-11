@@ -1,3 +1,5 @@
+import { json } from '../../storage/postgres-document.js';
+import { postgresFor } from '../../storage/postgres-storage.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
@@ -18,63 +20,25 @@ export class AgentRepository {
   ) {}
 
   async statistics(session: ClientSession, ownerId?: string) {
-    const [result] = await this.agents
-      .aggregate<{
-        agents: { total: number; enabled: number; quotaUsed: number }[];
-        nodes: { total: number }[];
-      }>([
-        ...(ownerId ? [{ $match: { ownerId } }] : []),
-        {
-          $facet: {
-            agents: [
-              {
-                $group: {
-                  _id: null,
-                  total: { $sum: 1 },
-                  enabled: {
-                    $sum: {
-                      $cond: [
-                        {
-                          $and: [
-                            { $in: ['$status', activeAgentStatuses] },
-                            {
-                              $gt: [
-                                { $size: { $ifNull: ['$managedNodes', []] } },
-                                0,
-                              ],
-                            },
-                          ],
-                        },
-                        1,
-                        0,
-                      ],
-                    },
-                  },
-                  quotaUsed: {
-                    $sum: {
-                      $cond: [{ $in: ['$status', quotaAgentStatuses] }, 1, 0],
-                    },
-                  },
-                },
-              },
-            ],
-            nodes: [
-              { $unwind: '$managedNodes' },
-              { $group: { _id: '$managedNodes' } },
-              { $count: 'total' },
-            ],
-          },
-        },
-      ])
-      .read('primary')
-      .session(session)
-      .exec();
-    return {
-      totalAgents: result?.agents[0]?.total ?? 0,
-      enabledAgents: result?.agents[0]?.enabled ?? 0,
-      quotaUsed: result?.agents[0]?.quotaUsed ?? 0,
-      managedNodes: result?.nodes[0]?.total ?? 0,
-    };
+    const [result] = await postgresFor(this.agents.db).query<{
+      totalAgents: number;
+      enabledAgents: number;
+      quotaUsed: number;
+      managedNodes: number;
+    }>(`
+      WITH owned AS (
+        SELECT document->'status' AS status, document->'managedNodes' AS nodes
+        FROM agents WHERE $1::jsonb IS NULL OR document->'ownerId' = $1
+      )
+      SELECT
+        count(*)::int AS "totalAgents",
+        (count(*) FILTER (WHERE status = ANY($2::jsonb[])
+          AND jsonb_array_length(COALESCE(nodes, '[]'::jsonb)) > 0))::int AS "enabledAgents",
+        (count(*) FILTER (WHERE status = ANY($3::jsonb[])))::int AS "quotaUsed",
+        (SELECT count(DISTINCT node)::int FROM owned, jsonb_array_elements(nodes) AS node) AS "managedNodes"
+      FROM owned
+    `, [ownerId ? json(ownerId) : null, activeAgentStatuses.map(json), quotaAgentStatuses.map(json)], session);
+    return result;
   }
 
   healthRecords(ownerId?: string, session?: ClientSession) {

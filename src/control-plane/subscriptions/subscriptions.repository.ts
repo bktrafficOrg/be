@@ -1,3 +1,5 @@
+import { decode, json } from '../../storage/postgres-document.js';
+import { postgresFor } from '../../storage/postgres-storage.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
@@ -145,61 +147,37 @@ export class SubscriptionsRepository {
       .exec();
   }
 
-  pendingRequests(
+  async pendingRequests(
     after: string | undefined,
     limit: number,
     plan?: SubscriptionPlan,
   ) {
-    // One pending request per user makes userId a stable cursor.
-    return this.subscriptions
-      .aggregate<{
-        _id: string;
-        userId: string;
-        email: string;
-        plan: SubscriptionPlan;
-        requestedAt: Date;
-        approvedAt?: Date;
-        openCheckout: boolean;
-      }>([
-        {
-          $match: {
-            status: SubscriptionStatus.PENDING,
-            ...(plan && { plan }),
-            ...(after && { userId: { $gt: after } }),
-          },
-        },
-        { $sort: { userId: 1 } },
-        {
-          $lookup: {
-            from: this.users.collection.name,
-            localField: 'userId',
-            foreignField: '_id',
-            as: 'user',
-            pipeline: [
-              { $match: { status: UserStatus.ACTIVE } },
-              { $project: { email: 1, _id: 0 } },
-            ],
-          },
-        },
-        { $unwind: '$user' },
-        { $limit: limit },
-        {
-          $project: {
-            userId: 1,
-            plan: 1,
-            requestedAt: 1,
-            approvedAt: 1,
-            openCheckout: {
-              $and: [
-                { $ne: [{ $ifNull: ['$paymentOrderCode', null] }, null] },
-                { $eq: [{ $ifNull: ['$paymentClosedAt', null] }, null] },
-              ],
-            },
-            email: '$user.email',
-          },
-        },
-      ])
-      .read('primary')
-      .exec();
+    const rows = await postgresFor(this.subscriptions.db).query<{ document: unknown }>(`
+      SELECT jsonb_strip_nulls(jsonb_build_object(
+        '_id', s.document->'_id', 'userId', s.document->'userId',
+        'plan', s.document->'plan', 'requestedAt', s.document->'requestedAt',
+        'approvedAt', s.document->'approvedAt', 'email', u.document->'email',
+        'openCheckout', s.document->>'paymentOrderCode' IS NOT NULL
+          AND s.document->>'paymentClosedAt' IS NULL
+      )) AS document
+      FROM subscriptions s
+      JOIN users u ON u.id = s.document->>'userId'
+        AND u.document->'status' = $1::jsonb
+      WHERE s.document->'status' = $2::jsonb
+        AND ($3::jsonb IS NULL OR s.document->'plan' = $3)
+        AND ($4::jsonb IS NULL OR s.document->'userId' > $4)
+      ORDER BY s.document->'userId'
+      LIMIT $5
+    `, [json(UserStatus.ACTIVE), json(SubscriptionStatus.PENDING),
+      plan ? json(plan) : null, after ? json(after) : null, limit]);
+    return rows.map(({ document }) => decode<{
+      _id: string;
+      userId: string;
+      email: string;
+      plan: SubscriptionPlan;
+      requestedAt: Date;
+      approvedAt?: Date;
+      openCheckout: boolean;
+    }>(document));
   }
 }

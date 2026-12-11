@@ -9,26 +9,26 @@ BKTraffic quản lý graph vùng đường bộ mà các agent phụ trách tron
 | Entity | Dữ liệu và vai trò |
 | --- | --- |
 | [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản mới bắt đầu với hạn mức 0. |
-| [`AgentEntity`](src/control-plane/agents/entities/agent.entity.ts) | Collection `agents`. `_id` là UUID do server cấp. `managedNodes` chứa các UUID của node mà agent quản lý. Mongoose lưu thêm `createdAt` và `updatedAt`. Agent đã cấp có chủ sở hữu, SHA-256 của API key ngẫu nhiên 256 bit và trạng thái. |
+| [`AgentEntity`](src/control-plane/agents/entities/agent.entity.ts) | Collection `agents`. `_id` là UUID do server cấp. `managedNodes` chứa các UUID của node mà agent quản lý. API lưu thêm `createdAt` và `updatedAt`. Agent đã cấp có chủ sở hữu, SHA-256 của API key ngẫu nhiên 256 bit và trạng thái. |
 | [`NodeEntity`](src/topology/entities/node.entity.ts) | Collection `nodes`. Mỗi node lưu UUID trong `_id`. `h3Cells` chứa chuỗi ô H3 của tuyến gốc, sau đó là các ô được bổ sung qua đăng ký. `coordinates` lưu tọa độ tuyến gốc nếu có. |
 | [`AuditLogEntity`](src/control-plane/audit/entities/audit-log.entity.ts) | Collection `audit_logs`. Ghi nối tiếp sự kiện cho các thay đổi thành công. |
-| Document khóa | Collection `topology_locks`. Document `_id: 'topology'` có trường `version` được tăng trong mỗi transaction ghi graph để các thao tác cạnh tranh cập nhật cùng một document. |
+| Hàng khóa | Bảng `topology_locks`. Hàng `_id: 'topology'` có trường `version` được tăng trong mỗi transaction ghi graph để các thao tác cạnh tranh cập nhật cùng một hàng. |
 
 Agent và node có quan hệ nhiều-nhiều. Index trên `nodes.h3Cells` phục vụ truy vấn node ứng viên và cho phép nhiều tuyến đi qua cùng một ô. Index trên `agents.managedNodes` phục vụ tìm agent còn tham chiếu đến node khi hủy đăng ký. Dùng cùng một `H3RESOLUTION` trên tất cả instance ghi vào cùng graph.
 
-MongoDB lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm giới hạn tần suất và cache chuỗi ô H3 tính từ các tuyến, kể cả khi lượt đăng ký sau đó bị từ chối. Các lượt đăng ký và hủy đăng ký xác định node cần dùng lại hoặc cần xóa từ dữ liệu MongoDB.
+PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm giới hạn tần suất và cache chuỗi ô H3 tính từ các tuyến, kể cả khi lượt đăng ký sau đó bị từ chối. Các lượt đăng ký và hủy đăng ký xác định node cần dùng lại hoặc cần xóa từ dữ liệu PostgreSQL.
 
 ## service
 
 | Thành phần | Trách nhiệm |
 | --- | --- |
-| [`main.ts`](src/main.ts) và [`AppModule`](src/app.module.ts) | Khởi động HTTP NestJS với Express, đọc cổng từ cấu hình và bật shutdown hooks. `AppModule` nạp cấu hình toàn cục và kết nối MongoDB qua `MongooseModule.forRootAsync()` với `MongoStorageConfig`. |
+| [`main.ts`](src/main.ts) và [`AppModule`](src/app.module.ts) | Khởi động HTTP NestJS với Express, đọc cổng từ cấu hình và bật shutdown hooks. `AppModule` nạp cấu hình toàn cục và kết nối PostgreSQL qua `PostgresModule`. Schema Mongoose được dùng để kiểm tra và ép kiểu dữ liệu trên các bảng JSONB. |
 | [`ControlPlaneModule`](src/control-plane/control-plane.module.ts) | Xác thực JWT và API key, cấp agent, thu hồi khi đình chỉ người dùng, tiếp nhận dữ liệu và ghi audit. |
 | [`TopologyModule`](src/topology/topology.module.ts) | Kết nối phần quản lý graph với bộ guard và kho lưu trữ. |
 | [`TopologyController`](src/topology/topology.controller.ts) | Xác thực payload bằng `StandardSchemaValidationPipe` và [Zod](src/topology/dto/register.dto.ts). Endpoint lấy thông tin và hủy đăng ký kiểm tra quyền chủ sở hữu hoặc admin và xác thực ID UUID v4. |
 | [`TopologyService`](src/topology/topology.service.ts) | Khớp từng đường với node có tỷ lệ trùng cao nhất, quyết định chấp nhận đăng ký và điều phối lấy thông tin hoặc hủy đăng ký. |
 | [`H3CoverageService`](src/topology/h3-coverage.service.ts) và [`RedisCoverageCache`](src/topology/storage/redis-coverage.cache.ts) | Chuyển các đường thành chuỗi ô H3, áp dụng giới hạn số điểm và số ô duyệt. Redis cache kết quả theo đường với TTL. Khi Redis gặp lỗi, service tính trực tiếp từ tọa độ. |
-| [`MongoRegistrationRepository`](src/topology/storage/mongo-registration.repository.ts) | Đọc ứng viên, cập nhật agent và ghi vùng phủ node trong transaction, lấy thông tin agent nhất quán và xóa node mồ côi. |
+| [`RegistrationRepository`](src/topology/storage/registration.repository.ts) | Đọc ứng viên, cập nhật agent và ghi vùng phủ node trong transaction, lấy thông tin agent nhất quán và xóa node mồ côi. |
 
 ### Thư mục control plane
 
@@ -73,7 +73,7 @@ MongoDB lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm giớ
 | `POST /topology/register` | Agent gửi API key và nhận `200` với `agentId` và `managedNodes`. Payload sai hoặc vượt giới hạn số điểm trả `400`. Tuyến không ánh xạ được hoặc vượt ngân sách duyệt ô H3 trả `422`. Request không tạo node và không bổ sung ô H3 trả `409`. |
 | `POST /agents/:agentId/rotate-key` | Chủ sở hữu hoặc admin cấp khóa mới và vô hiệu khóa cũ ngay khi commit. |
 | `PUT /topology/agents/:agentId/nodes`, `PUT /topology/agents/:agentId/nodes/:nodeId`, `DELETE /topology/agents/:agentId/nodes/:nodeId`, `POST /topology/agents/:agentId/nodes/:nodeId/transfer` | Sửa quyền quản lý node bằng JWT. Admin có thể thêm node theo ID và chuyển node giữa các agent. Chủ sở hữu có thể gỡ các node của agent mình. |
-| `GET /topology/agents/:agentId` | `200` với `agentId`, danh sách UUID `managedNodes` và dữ liệu đầy đủ trong `nodes`. Repository đọc agent và populate node bằng cùng một snapshot transaction. |
+| `GET /topology/agents/:agentId` | `200` với `agentId`, danh sách UUID `managedNodes` và dữ liệu đầy đủ trong `nodes`. Repository đọc agent và populate node trong cùng một transaction. |
 | `DELETE /topology/agents/:agentId` | `204` sau khi xóa agent cùng các node vừa mất agent quản lý cuối cùng. |
 
 Hai endpoint dùng `agentId` trả `400` nếu ID sai định dạng UUID v4 và trả `404` nếu agent không tồn tại.
@@ -86,11 +86,11 @@ Hai endpoint dùng `agentId` trả `400` nếu ID sai định dạng UUID v4 và
 4. Dùng lại node có tỷ lệ cao nhất nếu đạt ngưỡng và nối thêm các ô H3 còn thiếu vào node đó, mỗi ô mới một lần. Khi bằng điểm, chọn ID nhỏ hơn theo thứ tự từ điển. Mỗi tuyến còn lại tạo một node mới. Chỉ cập nhật agent khi request tạo node hoặc mở rộng vùng phủ H3. Thêm các ID vào `managedNodes` và ghi vùng phủ trong cùng transaction. `managedNodes` lưu mỗi ID một lần. `coordinates` tiếp tục lưu tuyến gốc.
 5. Khi hủy đăng ký, repository xóa agent trong transaction rồi tìm các agent còn tham chiếu đến node của agent vừa xóa. Chỉ xóa các node còn lại sau khi loại khỏi tập ứng viên những node vẫn có agent quản lý.
 
-Khi khởi động, repository đợi model và index sẵn sàng rồi khởi tạo document khóa. Đăng ký và hủy đăng ký cùng cập nhật khóa trước khi đọc graph. Điều này tuần tự hóa các lượt ghi, kể cả khi hai request cùng lúc chưa tìm thấy ứng viên. Transaction ghi đọc từ primary với `readConcern: snapshot`, xác nhận ghi với `writeConcern: majority` và được driver thử lại khi có xung đột ghi tạm thời. Truy vấn GET dùng snapshot riêng để tránh lấy tham chiếu và node ở hai thời điểm khác nhau.
+Khi khởi động, repository đợi model và index sẵn sàng rồi khởi tạo hàng khóa. Đăng ký và hủy đăng ký cùng cập nhật khóa trước khi đọc graph. Điều này tuần tự hóa các lượt ghi, kể cả khi hai request cùng lúc chưa tìm thấy ứng viên. Transaction PostgreSQL dùng mức cô lập `SERIALIZABLE` và được thử lại khi xảy ra lỗi tuần tự hóa hoặc deadlock. Truy vấn GET dùng snapshot riêng để tránh lấy tham chiếu và node ở hai thời điểm khác nhau.
 
 ### Tiếp nhận kết quả dự đoán
 
-`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. MongoDB ghi kết quả, audit và cập nhật heartbeat của từng node trong cùng transaction. Heartbeat dùng thời điểm server nhận batch và được tính theo `AGENT_TIMEOUT_MINUTES` (mặc định 5).
+`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. PostgreSQL ghi kết quả, audit và cập nhật heartbeat của từng node trong cùng transaction. Heartbeat dùng thời điểm server nhận batch và được tính theo `AGENT_TIMEOUT_MINUTES` (mặc định 5).
 
 ### Cấu hình, migration và kiểm thử
 
@@ -101,14 +101,15 @@ Khi khởi động, repository đợi model và index sẵn sàng rồi khởi t
 | HTTP | `PORT=3000` |
 | Xác thực | `AUTH_JWT_SECRET`, `AUTH_SECURE_COOKIES`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` |
 | Topology | `H3RESOLUTION=12`, `TOPOLOGY_OVERLAP_THRESHOLD=0.5`, `TOPOLOGY_MAX_POINTS=2000`, `TOPOLOGY_MAX_TRAVERSED_CELLS=20000` |
-| MongoDB | `MONGODB_URI=mongodb://127.0.0.1:27017/bktraffic`, `MONGODB_TIMEOUT_MS=5000` |
+| PostgreSQL | `POSTGRES_URL=postgresql://bktraffic:bktraffic@127.0.0.1:5432/bktraffic`, `POSTGRES_TIMEOUT_MS=5000` |
 | Redis | `REDIS_URL=redis://127.0.0.1:6379`, `REDIS_CACHE_TTL_SECONDS=300`, `REDIS_TIMEOUT_MS=1000` |
 
-- Chạy `docker compose -f ../docker-compose.yml up -d --wait mongodb redis` từ `bktraffic-service` để khởi tạo replica set một node `rs0` và Redis trên localhost. MongoDB cần triển khai hỗ trợ transaction. [Docker Compose](../docker-compose.yml)
+- Chạy `docker compose -f ../docker-compose.yml up -d --wait postgres redis` từ `bktraffic-service` để khởi động PostgreSQL và Redis trên localhost. [Docker Compose](../docker-compose.yml)
 - Chạy `docker build -t bktraffic-be:latest .` từ `bktraffic-service`. Dùng Compose để chạy image đã build hoặc pull image từ registry. Image dùng Node.js 24, chạy dưới user `node` và phục vụ API. [Hướng dẫn chạy container](README.md#package-and-run-the-control-plane)
-- Nếu còn dữ liệu trong collection `client`, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:topology` trước khi mở lại API. Script giữ UUID agent và collection cũ, tách các tuyến thành document node và tính lại H3 cho bản ghi chỉ có `paths`. Agent cũ cần chạy `npm run --silent enroll:legacy-agent` để nhận API key và gắn với người dùng theo hướng dẫn trong README. Dùng cùng độ phân giải H3 của dữ liệu cũ. Có thể chạy lại khi migration dừng giữa chừng, trong thời gian chuyển đổi. [Script migration](src/topology/storage/migrate-client-topology.ts)
+- Để nhập MongoDB, cấu hình `MONGODB_URI` và `POSTGRES_URL`, rồi chạy `npm run migrate:postgres` trên database PostgreSQL trống trước khi khởi động API. [Quy trình import](README.md#import-an-existing-mongodb-database)
+- Nếu còn dữ liệu trong bảng `client` sau khi import, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:topology` trước khi mở lại API. Script giữ UUID agent và collection cũ, tách các tuyến thành document node và tính lại H3 cho bản ghi chỉ có `paths`. Agent cũ cần chạy `npm run --silent enroll:legacy-agent` để nhận API key và gắn với người dùng theo hướng dẫn trong README. Dùng cùng độ phân giải H3 của dữ liệu cũ. Có thể chạy lại khi migration dừng giữa chừng, trong thời gian chuyển đổi. [Script migration](src/topology/storage/migrate-client-topology.ts)
 - Khi nâng cấp từ Free Tier cũ, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:subscriptions`.
-- Kiểm tra bằng `npm run build`, `npm run lint`, `npm test` và `npm run test:e2e`. E2e mặc định kiểm tra hợp đồng HTTP với provider giả. Đặt `BKTRAFFIC_TEST_MONGODB_URI` để chạy thêm ca rollback, ghi đồng thời và xóa node mồ côi trong database tạm trên replica set. [HTTP e2e](test/app.e2e-spec.ts) · [MongoDB e2e](test/topology.mongo.e2e-spec.ts)
+- Kiểm tra bằng `npm run build`, `npm run lint`, `npm test` và `npm run test:e2e`. E2e mặc định kiểm tra hợp đồng HTTP với provider giả. Đặt `BKTRAFFIC_TEST_POSTGRES_URL` để chạy thêm ca rollback, ghi đồng thời và xóa node mồ côi trên các schema PostgreSQL tạm. Đặt thêm `BKTRAFFIC_TEST_MONGODB_URI` để chạy ca nhập dữ liệu từ replica set MongoDB. [HTTP e2e](test/app.e2e-spec.ts) · [PostgreSQL e2e](test/topology.postgres.e2e-spec.ts)
 
 ## NestJS
 

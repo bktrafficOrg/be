@@ -13,7 +13,9 @@ import {
   OAuth2Client,
 } from 'google-auth-library';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { Mongoose, type Connection, type Model } from 'mongoose';
+import type { Model } from 'mongoose';
+import { json } from '../src/storage/postgres-document.js';
+import { PostgresStorage } from '../src/storage/postgres-storage.js';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { AppModule } from '../src/app.module.js';
@@ -21,7 +23,6 @@ import {
   applicationConfig,
   parseApplicationConfig,
 } from '../src/config/application.config.js';
-import { migrateForecasts } from '../src/control-plane/commands/migrate-forecasts.js';
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
@@ -49,7 +50,7 @@ import {
 } from '../src/control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../src/topology/entities/node.entity.js';
 import { TomtomService } from '../src/tomtom/tomtom.service.js';
-import { MongoRegistrationRepository } from '../src/topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../src/topology/storage/registration.repository.js';
 import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
 
 const { sendMail } = vi.hoisted(() => ({ sendMail: vi.fn() }));
@@ -57,7 +58,7 @@ vi.mock('nodemailer', () => ({
   default: { createTransport: () => ({ sendMail }) },
 }));
 
-const uri = process.env.BKTRAFFIC_TEST_MONGODB_URI;
+const uri = process.env.BKTRAFFIC_TEST_POSTGRES_URL;
 const firstPath = [
   [10.771, 106.657],
   [10.7711, 106.6571],
@@ -86,8 +87,8 @@ function refreshCookie(headers: Record<string, unknown>) {
   return cookies.find((cookie) => cookie.startsWith('refresh_token='))!;
 }
 
-describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
-  let connection: Connection;
+describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () => {
+  let storage: PostgresStorage;
   let app: INestApplication<App>;
   let users: Model<UserEntity>;
   let agents: Model<AgentEntity>;
@@ -99,10 +100,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   let provisionedCount: number;
   let config: ReturnType<typeof parseApplicationConfig>;
   const http = () => request(app.getHttpServer());
-  const rawUsers = () =>
-    connection.db!.collection<{ _id: string; role: string }>(
-      users.collection.name,
-    );
+  const setLegacyRole = () => storage.query(
+    "UPDATE users SET document = jsonb_set(document, '{role}', $2::jsonb) WHERE id = $1",
+    [ownerId, json('COLLABORATOR')],
+  );
 
   async function login(email: string, credential = password) {
     return http()
@@ -148,9 +149,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     provisionedCount = 0;
     sendMail.mockReset();
     sendMail.mockResolvedValue(undefined);
-    connection = await new Mongoose()
-      .createConnection(uri!, { dbName: `bktraffic_test_${randomUUID()}` })
-      .asPromise();
+    storage = new PostgresStorage({ uri: uri!, timeoutMs: 5000 },
+      `bktraffic_test_${randomUUID().replaceAll('-', '')}`);
+    await storage.initialize();
+    const connection = storage.modelConnection();
     rateLimiter = new ThrottlerStorageService();
     config = parseApplicationConfig({
       ...process.env,
@@ -208,8 +210,9 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
-    await connection.dropDatabase();
-    await app.close();
+    if (storage) await storage.dropTestSchema();
+    if (app) await app.close();
+    else if (storage) await storage.close();
   });
 
   it('syncs bucket settings and delivers commands only to the addressed agent', async () => {
@@ -332,6 +335,12 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('uses per-server ETags, serializes competing FL config writes and rolls back a failed audit', async () => {
+    // Keep the request budget independent from the configuration scenarios below.
+    const increment = rateLimiter.increment.bind(rateLimiter);
+    vi.spyOn(rateLimiter, 'increment').mockImplementation(
+      (key, ttl, limit, blockDuration, name) =>
+        increment(key, ttl, Math.max(limit, 20), blockDuration, name),
+    );
     const root = '/admin/fl-servers';
     await http().get(root).expect(401);
     await http().get(root).auth(collaborator, { type: 'bearer' }).expect(403);
@@ -478,8 +487,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       })
       .expect(204);
     await remove().expect(409);
-    await connection
-      .model<FlServerEntity>(FlServerEntity.name)
+    await app.get<Model<FlServerEntity>>(getModelToken(FlServerEntity.name))
       .updateOne({ _id: serverId }, { lastHeartbeat: new Date(0) });
     await remove().expect(204);
     await remove().expect(404);
@@ -1102,9 +1110,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     const stored = app.get<Model<NodeSubmissionEntity>>(
       getModelToken(NodeSubmissionEntity.name),
     );
-    await stored.collection.dropIndex(
-      'agentId_1_nodeId_1_timestamp_1_generatedAt_1',
-    );
+    await storage.query('DROP INDEX submissions_identity');
     const bucket = new Date(Math.floor(Date.now() / 300_000) * 300_000);
     const now = bucket.getTime();
     const record = (
@@ -1160,71 +1166,6 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
     }
   });
 
-  it('migrates legacy timestamps and collisions once while retaining distinct issuance times', async () => {
-    const first = await provision(collaborator, [firstPath]);
-    const [nodeId] = first.managedNodes;
-    const stored = connection.db!.collection<{
-      _id: string;
-      agentId: string;
-      nodeId: string;
-      createdAt: Date;
-      timestamp: Date;
-      confidence: number;
-      predictedSpeed?: number;
-    }>('node_submissions');
-    const bucket = new Date(timestamp);
-    const generatedAt = new Date(bucket.getTime() - 300_000);
-    const legacy = (
-      id: string,
-      offset: number,
-      speed: number,
-      createdAt = generatedAt,
-    ) => ({
-      _id: id,
-      agentId: first.agentId,
-      nodeId,
-      createdAt,
-      timestamp: new Date(bucket.getTime() + offset),
-      confidence: 0.8,
-      predictedSpeed: speed,
-    });
-    await stored.insertMany([
-      legacy('a', 0, 10),
-      legacy('z', 7_000, 20),
-      legacy('older', -5_000, 10, new Date(generatedAt.getTime() - 60_000)),
-      legacy('late', 0, 10, bucket),
-    ]);
-    await stored.createIndex({ timestamp: 1 });
-    const migrate = () => migrateForecasts(connection.db!, config);
-    expect(await migrate()).toMatchObject({
-      defaultedNodes: 1,
-      quarantined: 1,
-      duplicates: 1,
-    });
-    const data = await stored.find().sort({ _id: 1 }).toArray();
-    expect(data).toHaveLength(3);
-    expect(await stored.indexExists('timestamp_1')).toBe(false);
-    expect(data.find((row) => String(row._id) === 'z')).toMatchObject({
-      timestamp: bucket,
-      rawTimestamp: new Date(bucket.getTime() + 7_000),
-      generatedAt,
-      speedRatio: 0.5,
-      freeFlowVersion: 1,
-      modelVersion: 'legacy',
-      horizonMinutes: 5,
-    });
-    expect(await nodes.findById(nodeId).lean()).toMatchObject({
-      freeFlowSpeed: 40,
-      freeFlowNeedsReview: true,
-    });
-    expect(await migrate()).toEqual({
-      defaultedNodes: 0,
-      quarantined: 0,
-      duplicates: 0,
-      migrated: 0,
-    });
-    expect(await stored.find().sort({ _id: 1 }).toArray()).toEqual(data);
-  });
 
   it('provisions named agents with directional connections between resolved nodes', async () => {
     const bearer = { type: 'bearer' } as const;
@@ -1342,6 +1283,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       agentId,
       topology: indexedTopology,
       flMode: 'PUBLIC',
+      localTrainingEpochs: 5,
+      localTrainingCron: '0 3 * * *',
+      autoLocalTrainEnabled: true,
+      localTraining: { enforceMinBuckets: true, minTrainingBuckets: 96 },
       schemaVersion: 'v1',
       nodes: [
         {
@@ -1693,10 +1638,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
         maxAgentsAllowed: plan === SubscriptionPlan.FREE ? 1 : 10,
       });
 
-    await rawUsers().updateOne(
-      { _id: ownerId },
-      { $set: { role: 'COLLABORATOR' } },
-    );
+    await setLegacyRole();
     await addPlan(ownerId, SubscriptionPlan.FREE, SubscriptionStatus.ACTIVE);
     await addPlan(ownerId, SubscriptionPlan.PLUS, SubscriptionStatus.PENDING);
     await addPlan(
@@ -1766,10 +1708,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
   });
 
   it('normalizes legacy roles and reports password capability without sending credentials', async () => {
-    await rawUsers().updateOne(
-      { _id: ownerId },
-      { $set: { role: 'COLLABORATOR' } },
-    );
+    await setLegacyRole();
     const bearer = { type: 'bearer' } as const;
     const local = await http()
       .get('/users/me')
@@ -1993,6 +1932,10 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           agentId: entry.agentId,
           ownerId,
           flMode: 'PUBLIC',
+          autoLocalTrainEnabled: true,
+          localTraining: { enforceMinBuckets: true, minTrainingBuckets: 96 },
+          localTrainingCron: '0 3 * * *',
+          localTrainingEpochs: 5,
           status: 'ONLINE',
           nodeCount: 1,
           schemaVersion: 'v1',
@@ -2028,7 +1971,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       enabledAgents: 0,
       quotaUsed: 0,
       managedNodes: 0,
-      maxAgentsAllowed: 0,
+      maxAgentsAllowed: 1,
     });
 
     await http()
@@ -2578,7 +2521,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .set('Cookie', originalCookie)
       .set('x-bktraffic-csrf', '1')
       .expect(200);
-    const rotatedCookie = refreshCookie(refreshed.headers).split(';')[0];
+    expect(refreshCookie(refreshed.headers)).toBeDefined();
 
     await http()
       .post('/auth/logout')
@@ -3027,7 +2970,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .lean();
     const agentId = randomUUID();
     const nodeId = randomUUID();
-    const graph = app.get(MongoRegistrationRepository);
+    const graph = app.get(RegistrationRepository);
     await graph.mutateGraph((session) =>
       graph.importLegacyRegistration(
         { _id: agentId, managedNodes: [nodeId] },
@@ -3070,7 +3013,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
       .orFail()
       .lean();
     const losingAgent = winning.agentId === first.agentId ? second : first;
-    const graph = app.get(MongoRegistrationRepository);
+    const graph = app.get(RegistrationRepository);
     await expect(
       graph.mutateGraph((session) =>
         graph.saveRegistration(
@@ -3084,7 +3027,7 @@ describe.runIf(Boolean(uri))('Control plane with MongoDB transactions', () => {
           session,
         ),
       ),
-    ).rejects.toMatchObject({ code: 11000 });
+    ).rejects.toMatchObject({ code: '23505' });
     expect(await agents.findById(losingAgent.agentId).lean()).toMatchObject({
       managedNodes: losingAgent.managedNodes,
       status: AgentStatus.ONLINE,

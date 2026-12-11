@@ -2,7 +2,9 @@ import { Inject, Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { NodeEntity } from '../../topology/entities/node.entity.js';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
+import { json } from '../../storage/postgres-document.js';
+import { postgresFor } from '../../storage/postgres-storage.js';
 import { AgentService } from '../agents/agent.service.js';
 import {
   storedUserRoles,
@@ -10,7 +12,6 @@ import {
   UserStatus,
 } from '../identity/entities/user.entity.js';
 import {
-  SubscriptionEntity,
   SubscriptionPlan,
   SubscriptionStatus,
 } from '../subscriptions/entities/subscription.entity.js';
@@ -25,66 +26,30 @@ export interface UserStatistics {
 export class AdminStatisticsService {
   constructor(
     @InjectModel(UserEntity.name) private readonly users: Model<UserEntity>,
-    @InjectModel(SubscriptionEntity.name)
-    private readonly subscriptions: Model<SubscriptionEntity>,
     @InjectModel(NodeEntity.name) private readonly nodes: Model<NodeEntity>,
-    @Inject(MongoRegistrationRepository)
-    private readonly graph: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly graph: RegistrationRepository,
     @Inject(AgentService) private readonly agents: AgentService,
   ) {}
 
   userOverview() {
     return this.graph.transact(async (session) => {
-      const activePlanCount = (plan: SubscriptionPlan) => ({
-        $sum: {
-          $cond: [
-            {
-              $and: [
-                { $eq: ['$status', UserStatus.ACTIVE] },
-                { $eq: [{ $first: '$subscription.plan' }, plan] },
-              ],
-            },
-            1,
-            0,
-          ],
-        },
-      });
-      const [result] = await this.users
-        .aggregate<UserStatistics>([
-          { $match: { role: { $in: storedUserRoles } } },
-          {
-            $lookup: {
-              from: this.subscriptions.collection.name,
-              localField: '_id',
-              foreignField: 'userId',
-              pipeline: [
-                {
-                  $match: {
-                    status: SubscriptionStatus.ACTIVE,
-                    $or: [
-                      { expiresAt: null },
-                      { expiresAt: { $gt: new Date() } },
-                    ],
-                  },
-                },
-                { $project: { _id: 0, plan: 1 } },
-              ],
-              as: 'subscription',
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              totalUsers: { $sum: 1 },
-              freeUsers: activePlanCount(SubscriptionPlan.FREE),
-              plusUsers: activePlanCount(SubscriptionPlan.PLUS),
-            },
-          },
-          { $project: { _id: 0 } },
-        ])
-        .session(session)
-        .exec();
-      return result ?? { totalUsers: 0, freeUsers: 0, plusUsers: 0 };
+      const [result] = await postgresFor(this.users.db).query<UserStatistics>(`
+        SELECT count(*)::int AS "totalUsers",
+          (count(*) FILTER (WHERE u.document->'status' = $2::jsonb
+            AND s.document->'plan' = $3::jsonb))::int AS "freeUsers",
+          (count(*) FILTER (WHERE u.document->'status' = $2::jsonb
+            AND s.document->'plan' = $4::jsonb))::int AS "plusUsers"
+        FROM users u
+        LEFT JOIN subscriptions s ON s.document->'userId' = u.document->'_id'
+          AND s.document->'status' = $5::jsonb
+          AND (s.document->>'expiresAt' IS NULL OR s.document->'expiresAt' > $6::jsonb)
+        WHERE u.document->'role' = ANY($1::jsonb[])
+      `, [
+        storedUserRoles.map(json), json(UserStatus.ACTIVE), json(SubscriptionPlan.FREE),
+        json(SubscriptionPlan.PLUS), json(SubscriptionStatus.ACTIVE), json(new Date()),
+      ], session);
+      return result;
     });
   }
 

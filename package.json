@@ -26,7 +26,8 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "create:user": "node dist/control-plane/commands/create-user.js",
     "enroll:legacy-agent": "node dist/control-plane/commands/enroll-legacy-agent.js",
-    "migrate:subscriptions": "node dist/control-plane/commands/migrate-subscriptions.js"
+    "migrate:subscriptions": "node dist/control-plane/commands/migrate-subscriptions.js",
+    "migrate:postgres": "node dist/control-plane/commands/migrate-postgres.js"
   },
   "dependencies": {
     "@nestjs/common": "^12.0.1",
@@ -48,6 +49,7 @@
     "ioredis": "^6.1.1",
     "mongoose": "^9.13.2",
     "nodemailer": "^10.6.3",
+    "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1",
     "zod": "^4.6.7"
@@ -61,6 +63,7 @@
     "@types/ioredis": "^4.28.10",
     "@types/node": "^24.0.0",
     "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
     "@types/supertest": "^7.0.0",
     "@vitest/coverage-v8": "^4.1.2",
     "oxlint": "^1.58.0",

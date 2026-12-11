@@ -46,14 +46,32 @@ export function flConfigEtag(serverId: string, version: number) {
   return `"fl-${serverId}-v${version}"`;
 }
 
-function snapshot(server: FlServerEntity): FlConfigSnapshot {
+function snapshot(
+  server: Pick<FlServerEntity, 'configVersion' | 'training_enabled' | 'admissionMode' | 'config'>,
+): FlConfigSnapshot {
+  const { round, fedprox, quality_gate } = server.config;
   return {
     configVersion: server.configVersion,
     training_enabled: server.training_enabled,
     admissionMode: server.admissionMode ?? 'ACCEPT_ALL',
-    round: server.config.round,
-    fedprox: server.config.fedprox,
-    quality_gate: server.config.quality_gate,
+    round: {
+      min_clients: round.min_clients,
+      max_clients: round.max_clients,
+      round_timeout_sec: round.round_timeout_sec,
+      schedule_cron: round.schedule_cron,
+      schedule_timezone: round.schedule_timezone,
+    },
+    fedprox: {
+      proximal_mu: fedprox.proximal_mu,
+      learning_rate: fedprox.learning_rate,
+      local_epochs: fedprox.local_epochs,
+      batch_size: fedprox.batch_size,
+    },
+    quality_gate: {
+      mode: quality_gate.mode,
+      max_abs_loss: quality_gate.max_abs_loss,
+      max_loss_ratio_vs_baseline: quality_gate.max_loss_ratio_vs_baseline,
+    },
   };
 }
 
@@ -324,12 +342,12 @@ export class FlService {
       if (!updated)
         throw new PreconditionFailedException('FL configuration has changed.');
 
-      const newValues = {
+      const newValues = snapshot({
         configVersion: server.configVersion + 1,
         training_enabled: trainingEnabled,
         admissionMode,
-        ...parsed.data,
-      };
+        config: parsed.data,
+      });
       await this.repository.appendAudit(
         {
           serverId,

@@ -9,7 +9,7 @@ import {
 import type { ConfigType } from '@nestjs/config';
 import { applicationConfig } from '../../config/application.config.js';
 import { ForecastService } from '../../forecast/forecast.service.js';
-import { MongoRegistrationRepository } from '../../topology/storage/mongo-registration.repository.js';
+import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
 import { AgentRepository } from '../agents/agent.repository.js';
 import { AuditService } from '../audit/audit.service.js';
 import { ActorType } from '../audit/entities/audit-log.entity.js';
@@ -24,8 +24,8 @@ export class SubmissionService {
   private readonly logger = new Logger(SubmissionService.name);
 
   constructor(
-    @Inject(MongoRegistrationRepository)
-    private readonly graph: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly graph: RegistrationRepository,
     @Inject(AgentRepository) private readonly agents: AgentRepository,
     @Inject(SubmissionRepository)
     private readonly submissions: SubmissionRepository,

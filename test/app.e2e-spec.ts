@@ -50,9 +50,9 @@ import { IdentityRepository } from '../src/control-plane/identity/identity.repos
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
 import type { NodeEntity } from '../src/topology/entities/node.entity.js';
 import {
-  MongoRegistrationRepository,
+  RegistrationRepository,
   type TopologyRegistrationPlan,
-} from '../src/topology/storage/mongo-registration.repository.js';
+} from '../src/topology/storage/registration.repository.js';
 import { RedisCoverageCache } from '../src/topology/storage/redis-coverage.cache.js';
 import { PlaceSuggestionsService } from '../src/map/place-suggestions.service.js';
 import { TomtomService } from '../src/tomtom/tomtom.service.js';
@@ -103,7 +103,7 @@ describe('Topology HTTP API', () => {
       .useValue({ append: async () => undefined })
       .overrideProvider(IdentityRepository)
       .useValue({ findActiveUser: async () => actor })
-      .overrideProvider(MongoRegistrationRepository)
+      .overrideProvider(RegistrationRepository)
       .useValue({
         mutateGraph: async (operation: () => Promise<unknown>) => operation(),
         findActiveAgent: async (agentId: string) => {
@@ -343,7 +343,7 @@ describe('Topology HTTP API', () => {
   });
 
   it('pulls independent Agent settings in PRIVATE mode without an FL server', async () => {
-    const graph = app.get(MongoRegistrationRepository);
+    const graph = app.get(RegistrationRepository);
     const find = vi
       .spyOn(graph, 'findAgent')
       .mockImplementation(async (agentId) => ({

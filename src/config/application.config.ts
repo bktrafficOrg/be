@@ -35,6 +35,15 @@ const mongoUri = z.string().refine((value) => {
   }
 });
 
+const postgresUri = z.string().refine((value) => {
+  const url = URL.parse(value);
+  return Boolean(
+    url?.hostname &&
+    url.pathname.length > 1 &&
+    ['postgres:', 'postgresql:'].includes(url.protocol),
+  );
+});
+
 const redisUrl = z.string().refine((value) => {
   const url = URL.parse(value);
   return Boolean(
@@ -255,6 +264,16 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
       ),
       maxPoints: readInteger('TOPOLOGY_MAX_POINTS', '2000', z.int().min(2)),
       maxTraversedCells: readInteger('TOPOLOGY_MAX_TRAVERSED_CELLS', '20000'),
+    },
+    postgres: {
+      uri: read(
+        'POSTGRES_URL',
+        production
+          ? ''
+          : 'postgresql://bktraffic:bktraffic@127.0.0.1:5432/bktraffic',
+        postgresUri,
+      ),
+      timeoutMs: readInteger('POSTGRES_TIMEOUT_MS', '5000'),
     },
     mongo: {
       uri: read('MONGODB_URI', 'mongodb://127.0.0.1:27017/bktraffic', mongoUri),

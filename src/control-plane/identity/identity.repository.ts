@@ -36,11 +36,7 @@ export class IdentityRepository {
   ) {}
 
   async transact<T>(operation: (session: ClientSession) => Promise<T>) {
-    return this.connection.transaction(operation, {
-      readPreference: 'primary',
-      readConcern: { level: 'snapshot' },
-      writeConcern: { w: 'majority' },
-    });
+    return this.connection.transaction(operation);
   }
 
   listUsers(after?: string) {

@@ -15,14 +15,14 @@ import { IdentityRepository } from '../control-plane/identity/identity.repositor
 import { quotaAgentStatuses } from '../control-plane/agents/entities/agent.entity.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import { TopologyPlanner } from './topology-planner.js';
-import { MongoRegistrationRepository } from './storage/mongo-registration.repository.js';
+import { RegistrationRepository } from './storage/registration.repository.js';
 
 @Injectable()
 export class TopologyService {
   constructor(
     @Inject(TopologyPlanner) private readonly planner: TopologyPlanner,
-    @Inject(MongoRegistrationRepository)
-    private readonly registrations: MongoRegistrationRepository,
+    @Inject(RegistrationRepository)
+    private readonly registrations: RegistrationRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
   ) {}
