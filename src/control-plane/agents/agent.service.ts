@@ -99,6 +99,7 @@ export class AgentService {
       nodeCount: agent.managedNodes.length,
       schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       flMode: agent.flMode ?? 'PUBLIC',
+      ...(agent.privateByPlanQuota && { privateByPlanQuota: true }),
       localTrainingEpochs:
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
@@ -237,8 +238,11 @@ export class AgentService {
   }
 
   async pullTopology(agentId: string, apiKeyHash: string) {
-    const servers = await this.flServers.eligibleServers(agentId);
     const graph = await this.getTopology(agentId, { apiKeyHash });
+    const servers =
+      graph.flMode === 'PRIVATE'
+        ? []
+        : await this.flServers.eligibleServers(agentId);
     const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
     const nodes = Object.fromEntries(
       Object.entries(graph.topology.nodes).map(([index, node]) => {
@@ -426,6 +430,11 @@ export class AgentService {
         session,
       );
       if (!agent) throw new NotFoundException('Agent not found.');
+      if (patch.flMode === 'PUBLIC' && agent.flMode === 'PRIVATE') {
+        if (!agent.ownerId || agent.status === AgentStatus.REVOKED)
+          throw new ConflictException('Agent must have an active owner.');
+        await this.requirePublicAgentQuota(agent.ownerId, session);
+      }
       await this.agents.updateConfig(agentId, patch, session);
       return {
         agentId,
@@ -468,7 +477,13 @@ export class AgentService {
           message: 'An agent already uses this name.',
         });
       }
-      await this.requireAgentQuota(actor.userId, session, actor.authVersion);
+      if (payload.flMode !== 'PRIVATE') {
+        await this.requirePublicAgentQuota(
+          actor.userId,
+          session,
+          actor.authVersion,
+        );
+      }
       const agentId = randomUUID();
       await this.agents.createDraft(
         { _id: agentId, ownerId: actor.userId, ...payload },
@@ -621,12 +636,6 @@ export class AgentService {
         throw new ConflictException(
           'Add at least one node before activating the agent.',
         );
-      await this.requireAgentQuota(
-        actor.userId,
-        session,
-        actor.authVersion,
-        true,
-      );
       const apiKey = generateApiKey(agentId);
       await this.graph.applyDraftCoverage(agent.draftCoverage, session);
       for (const [nodeId, freeFlowSpeed] of Object.entries(
@@ -768,7 +777,20 @@ export class AgentService {
   async provision(actor: HumanPrincipal, payload: ProvisionAgentDto) {
     const cells = await this.planner.prepare(payload);
     return this.graph.mutateGraph(async (session) => {
-      await this.requireAgentQuota(actor.userId, session, actor.authVersion);
+      if (payload.flMode === 'PRIVATE') {
+        await this.users.requireCurrentRole(
+          actor.userId,
+          UserRole.USER,
+          session,
+          actor.authVersion,
+        );
+      } else {
+        await this.requirePublicAgentQuota(
+          actor.userId,
+          session,
+          actor.authVersion,
+        );
+      }
       const plan = await this.planner.match(payload, cells, session);
       const { nodeIds, pathNodeIds, newNodes, extendedNodes } = plan;
       const nodeAliases = payload.aliases.map((alias, index) => ({
@@ -929,7 +951,7 @@ export class AgentService {
     const apiKeyHash = hashApiKey(apiKey);
     await this.graph.mutateGraph(async (session) => {
       await this.users.requireCurrentRole(actorId, UserRole.ADMIN, session);
-      await this.requireAgentQuota(ownerId, session);
+      await this.requirePublicAgentQuota(ownerId, session);
       if (
         !(await this.agents.enrollLegacyAgent(
           agentId,
@@ -969,11 +991,10 @@ export class AgentService {
     );
   }
 
-  private async requireAgentQuota(
+  private async requirePublicAgentQuota(
     ownerId: string,
     session: ClientSession,
     authVersion?: number,
-    reservedSlot = false,
   ) {
     const owner = await this.users.requireCurrentRole(
       ownerId,
@@ -981,9 +1002,10 @@ export class AgentService {
       session,
       authVersion,
     );
-    const activeCount = await this.agents.countActive(ownerId, session);
-    if (activeCount + (reservedSlot ? 0 : 1) > owner.maxAgentsAllowed) {
-      throw new ForbiddenException('Agent quota reached.');
-    }
+    const used = await this.agents.countPublic(ownerId, session);
+    if (used >= owner.maxAgentsAllowed)
+      throw new ForbiddenException(
+        'Public agent quota exceeded for your current plan',
+      );
   }
 }

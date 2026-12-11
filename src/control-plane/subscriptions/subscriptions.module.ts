@@ -1,4 +1,10 @@
-import { Module, type OnModuleInit } from '@nestjs/common';
+import {
+  Logger,
+  Module,
+  type OnApplicationBootstrap,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from '@nestjs/common';
 import { InjectModel, MongooseModule } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { TopologyStorageModule } from '../../topology/storage/topology-storage.module.js';
@@ -26,13 +32,42 @@ import { SubscriptionsService } from './subscriptions.service.js';
   providers: [SubscriptionsService, PayosClient],
   exports: [MongooseModule],
 })
-export class SubscriptionsModule implements OnModuleInit {
+export class SubscriptionsModule
+  implements OnModuleInit, OnApplicationBootstrap, OnModuleDestroy
+{
+  private readonly logger = new Logger(SubscriptionsModule.name);
+  private expiryTimer?: NodeJS.Timeout;
+  private expiryTask?: Promise<void>;
+
   constructor(
     @InjectModel(SubscriptionEntity.name)
     private readonly subscriptions: Model<SubscriptionEntity>,
+    private readonly service: SubscriptionsService,
   ) {}
 
   async onModuleInit() {
     await this.subscriptions.init();
+  }
+
+  async onApplicationBootstrap() {
+    await this.runExpiry();
+    this.expiryTimer = setInterval(() => void this.runExpiry(), 30_000).unref();
+  }
+
+  async onModuleDestroy() {
+    clearInterval(this.expiryTimer);
+    await this.expiryTask;
+  }
+
+  private runExpiry() {
+    this.expiryTask ??= this.service
+      .expirePaidSubscriptions()
+      .catch((error: unknown) =>
+        this.logger.error('Could not expire subscriptions.', error),
+      )
+      .finally(() => {
+        this.expiryTask = undefined;
+      });
+    return this.expiryTask;
   }
 }

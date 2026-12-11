@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { escapeIdentifier } from 'pg';
 import type { PoolClient } from 'pg';
+import { json } from './postgres-document.js';
+import { reconcilePublicAgentQuota } from './public-agent-quota.js';
 
 const collections = [
   'users',
@@ -40,14 +43,61 @@ export async function createSchema(client: PoolClient) {
   );
   if (!rows.some(({ version }) => version === 1))
     await createInitialSchema(client);
-  if (rows.some(({ version }) => version === 2)) return;
+  if (!rows.some(({ version }) => version === 2)) {
+    // Earlier checkout code allocated random order codes below 2^47.
+    await client.query(`
+      CREATE SEQUENCE subscription_payment_order_code
+        START WITH 140737488355328 MAXVALUE 9007199254740991;
+      INSERT INTO bktraffic_schema (version) VALUES (2);
+    `);
+  }
+  if (!rows.some(({ version }) => version === 3)) {
+    await repairZeroQuotaAccounts(client);
+    await client.query(`
+      CREATE INDEX subscriptions_paid_expiry ON subscriptions
+        ((document #>> '{expiresAt,$date}'), id)
+        WHERE document->'status' = '"ACTIVE"'::jsonb
+          AND document->>'plan' = 'PLUS';
+      INSERT INTO bktraffic_schema (version) VALUES (3);
+    `);
+  }
+}
 
-  // Earlier checkout code allocated random order codes below 2^47.
-  await client.query(`
-    CREATE SEQUENCE subscription_payment_order_code
-      START WITH 140737488355328 MAXVALUE 9007199254740991;
-    INSERT INTO bktraffic_schema (version) VALUES (2);
+export async function repairZeroQuotaAccounts(client: PoolClient) {
+  const { rows: users } = await client.query<{ id: string }>(`
+    UPDATE users
+    SET document = (document - 'freeTierRequestedAt') || '{"maxAgentsAllowed":1}'
+    WHERE document->'maxAgentsAllowed' = '0'::jsonb
+    RETURNING id
   `);
+  const now = new Date();
+  for (const { id: userId } of users) {
+    await client.query(
+      `UPDATE subscriptions SET document = document || jsonb_build_object(
+         'status', 'CANCELLED', 'endedAt', COALESCE(document->'endedAt', $2::jsonb))
+       WHERE document->'userId' = to_jsonb($1::text)
+         AND document->>'status' IS DISTINCT FROM 'CANCELLED'`,
+      [userId, json(now)],
+    );
+    const id = randomUUID();
+    await client.query(
+      'INSERT INTO subscriptions (id, document) VALUES ($1, $2::jsonb)',
+      [
+        id,
+        json({
+          _id: id,
+          userId,
+          plan: 'FREE',
+          status: 'ACTIVE',
+          maxAgentsAllowed: 1,
+          requestedAt: now,
+          approvedAt: now,
+          expiresAt: null,
+        }),
+      ],
+    );
+    await client.query(reconcilePublicAgentQuota, [userId, 1]);
+  }
 }
 
 async function createInitialSchema(client: PoolClient) {

@@ -70,7 +70,7 @@ The Compose stack supplies local PostgreSQL and Redis on ports 5432 and 6379. Po
    npm run migrate:postgres
    ```
 
-   The command reads MongoDB through a snapshot, copies documents in batches, and compares per-collection counts before committing the PostgreSQL transaction. It preserves IDs, credentials, dates, BSON values and historical records. Active collections have PostgreSQL tables with indexed JSONB data. Additional collections are preserved in `mongo_archive` under their original names. A failure rolls back the imported rows. The command requires an empty destination, so run it before starting the API on that database.
+   The command reads MongoDB through a snapshot, copies documents in batches, and compares per-collection counts before committing the PostgreSQL transaction. It preserves IDs, credentials, dates, BSON values and historical records. Active collections have PostgreSQL tables with indexed JSONB data. Additional collections are preserved in `mongo_archive` under their original names. A failure rolls back the imported rows. After validating the source counts, the importer applies the same Free-plan repair to quota-zero accounts as the PostgreSQL startup migration. The command requires an empty destination, so run it before starting the API on that database.
 4. If older data still contains pending Free Tier requests or documents in the `client` collection, run `npm run migrate:subscriptions` or `npm run migrate:topology` against PostgreSQL after the import, as applicable. Verify login, existing agent keys and topology, forecasts, subscriptions and the import counts before accepting writes. Keep the MongoDB backup available until the new deployment is verified.
 
 For staging, set `POSTGRES_PASSWORD` and set `POSTGRES_URL` to the same credentials with host `postgres`. The Compose PostgreSQL service uses a separate volume from MongoDB.
@@ -171,18 +171,18 @@ Account deletion removes the user and their refresh sessions and agents in one t
 
 New user accounts receive Free during account creation. A welcome email is attempted once after the transaction commits when SMTP is configured. Set `WELCOME_DASHBOARD_URL` to the public dashboard URL when it differs from `/console` on the Google OAuth origin. Without either setting, the link defaults to `http://localhost:3000/console`.
 
-| Plan | Agent quota | Duration |
+| Plan | Public agent quota | Duration |
 | --- | ---: | --- |
-| Free (`FREE`) | 1 | Until cancelled or upgraded |
-| Plus (`PLUS`) | 10 | Until cancelled |
+| Free (`FREE`) | 1 | Until upgraded |
+| Plus (`PLUS`) | 10 | Until cancelled or the stored expiration is reached |
 
 | Endpoint | Contract |
 | --- | --- |
 | `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
 | `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, `PENDING`, and the account's current quota. If Free is already active, a Free request returns the existing subscription as `ACTIVE`. One request can be pending at a time. |
 | `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
-| `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled and replaced records. Pass `nextCursor` as `before` for the next page. |
-| `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active plan. Cancelling a pending upgrade preserves the active plan. Cancelling an active plan sets the quota to zero. |
+| `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled, expired and replaced records. Pass `nextCursor` as `before` for the next page. |
+| `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active Plus plan. Cancelling a pending request preserves the active plan. Cancelling Plus returns the new active Free subscription and a quota of one. |
 | `GET /users/subscription-requests` | Admin only. Lists pending requests from active accounts. Pass `nextCursor` as `after` for the next page. |
 | `POST /users/subscription-requests/:subscriptionId/approve` | Admin only. Activates the plan immediately when no payment is due. For payOS Plus, returns `paymentRequired: true` and the request stays `PENDING` until payment settles. |
 | `POST /users/subscription-requests/:subscriptionId/reject` | Admin only. Marks a pending request `REJECTED`. |
@@ -190,7 +190,7 @@ New user accounts receive Free during account creation. A welcome email is attem
 | `POST /users/me/subscriptions/:subscriptionId/payment/sync` | The requester or admin refreshes the payment status directly from payOS. |
 | `POST /payments/payos/webhook` | payOS notification. BKTraffic validates the checksum signature and checks the payment link status and amount with payOS before granting quota. |
 
-Request the target plan through the same subscription API to upgrade or downgrade. Activation moves the previous plan to `SUPERSEDED` and switches the quota in the same transaction. A downgrade keeps existing agents operating. New agent creation requires available quota.
+Approval of a plan change marks the previous plan `SUPERSEDED`. Cancelling Plus marks it `CANCELLED`. The backend checks for paid plans past their stored expiration at startup and every 30 seconds and marks them `EXPIRED`. Cancelling or expiring Plus activates Free in the same PostgreSQL transaction. When quota drops, the oldest non-revoked agents keep eligibility for Public mode. Agents beyond the quota switch to Private, lose FL grants and whitelist entries, and can keep running locally. Creating a Public agent or switching an agent to Public requires an available public slot.
 
 ### Plus checkout
 
@@ -202,11 +202,11 @@ Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user 
 
 See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
 
-The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. For legacy accounts requesting Free manually, the quota takes effect after admin approval. Existing agents continue operating after cancellation or a quota decrease, and their original slots count toward any new quota. Cancellation of Plus sets the quota to zero until another request is approved.
+The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. A Free enrollment request returns the existing plan when Free is already active.
 
 Request emails go to active admins and activation emails go to applicants. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
 
-For an existing deployment, pause writes and run `npm run build` followed by `npm run migrate:subscriptions` before reopening the API. The command converts legacy pending requests and uses the approval audit log to identify existing Free Tier accounts with the old quota of five. Those accounts receive quota one. It preserves manually assigned quotas and can be safely rerun.
+PostgreSQL schema migration 3 runs on backend startup. It activates Free for accounts with quota zero, marks all prior subscriptions for those accounts `CANCELLED`, and moves excess agents to Private. Run the new backend against the deployment database after stopping older instances that can still set quota to zero. The older `migrate:subscriptions` command can identify Free Tier accounts with a legacy quota of five from the approval audit log.
 
 ## Federated learning control plane
 
@@ -244,7 +244,7 @@ The FL controllers and DTOs include Swagger metadata. When generating an OpenAPI
 
 ## Agent workflows
 
-The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. A draft reserves one quota slot and can be reopened from the agents list.
+The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. A public draft reserves one public quota slot and can be reopened from the agents list.
 
 - `POST /agents/:agentId/nodes` accepts `{ name, path }` and returns the agent-local alias, the resolved graph node ID and whether it matched. `GET /agents/:agentId/nodes` returns node labels and connections. `DELETE /agents/:agentId/nodes/:nodeId` removes a draft node and its incident connections.
 - `POST /agents/:agentId/connections` accepts graph node IDs as `{ source, target, twoWay }`. `DELETE /agents/:agentId/connections` removes the specified direction.
@@ -318,7 +318,7 @@ All routes below use the human bearer token. Agent machines continue to use `x-a
 | Endpoint | Who can call it | Effect |
 | --- | --- | --- |
 | `GET /agents?after=<cursor>` | User or admin | Returns up to 50 agent summaries and a `nextCursor`. Users see only their own agents. |
-| `GET /agents/stats` | User or admin | Returns total and enabled agents, quota usage and distinct managed node count over the caller’s scope. Users also receive their quota limit. |
+| `GET /agents/stats` | User or admin | Returns total and enabled agents, public quota usage and distinct managed node count over the caller’s scope. Users also receive their quota limit. |
 | `GET /admin/stats/users` | Admin | Returns the number of user accounts, including suspended users, and separate counts for active accounts with an active FREE or PLUS subscription. |
 | `GET /admin/stats/topology` | Admin | Returns system-wide total agents, enabled agents with routes, node documents and agent counts by heartbeat health. |
 | `GET /agents/health` | User | Counts owned agents by heartbeat status for the dashboard. |

@@ -255,6 +255,7 @@ export class RegistrationRepository implements OnModuleInit {
         ...(ownerId && { ownerId }),
       })
       .select({
+        ownerId: 1,
         managedNodes: 1,
         status: 1,
         flMode: 1,

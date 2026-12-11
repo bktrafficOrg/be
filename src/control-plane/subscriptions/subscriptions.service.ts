@@ -247,7 +247,13 @@ export class SubscriptionsService {
         };
       }
 
-      await this.activate(pending, active, actor.userId, session);
+      await this.activate(
+        pending,
+        active,
+        user.maxAgentsAllowed,
+        actor.userId,
+        session,
+      );
       return {
         subscriptionId: pending._id,
         userId: user._id,
@@ -267,6 +273,7 @@ export class SubscriptionsService {
   private async activate(
     pending: SubscriptionEntity,
     active: SubscriptionEntity | null,
+    previousQuota: number,
     approvedBy: string,
     session: ClientSession,
     paid = false,
@@ -291,6 +298,13 @@ export class SubscriptionsService {
       pending.maxAgentsAllowed,
       session,
     );
+    if (pending.maxAgentsAllowed < previousQuota) {
+      await this.subscriptions.reconcileAgentQuota(
+        pending.userId,
+        pending.maxAgentsAllowed,
+        session,
+      );
+    }
     await this.audit.append(
       {
         actorId: approvedBy,
@@ -560,6 +574,10 @@ export class SubscriptionsService {
           SubscriptionStatus.ACTIVE,
           session,
         );
+        const user = await this.identities.findActiveUser(
+          subscription.userId,
+          session,
+        );
         await this.subscriptions.updatePayment(
           subscription._id,
           {
@@ -572,13 +590,12 @@ export class SubscriptionsService {
         await this.activate(
           subscription,
           active,
+          user?.maxAgentsAllowed ??
+            active?.maxAgentsAllowed ??
+            PLAN_QUOTAS.FREE,
           subscription.approvedBy,
           session,
           true,
-        );
-        const user = await this.identities.findActiveUser(
-          subscription.userId,
-          session,
         );
         return {
           status: SubscriptionStatus.ACTIVE,
@@ -658,28 +675,40 @@ export class SubscriptionsService {
         throw new NotFoundException('Subscription not found');
 
       if (subscription.status === SubscriptionStatus.CANCELLED) {
+        const active = await this.subscriptions.findForUser(
+          user._id,
+          SubscriptionStatus.ACTIVE,
+          session,
+        );
         return {
           subscriptionId,
           status: subscription.status,
           maxAgentsAllowed: user.maxAgentsAllowed,
+          ...(active && { active: this.toResponse(active) }),
         };
       }
       if (
         subscription.status === SubscriptionStatus.SUPERSEDED ||
-        subscription.status === SubscriptionStatus.REJECTED
+        subscription.status === SubscriptionStatus.REJECTED ||
+        subscription.status === SubscriptionStatus.EXPIRED
       ) {
         throw new ConflictException('Subscription has already ended');
       }
 
       this.requireCheckoutClosed(subscription);
       const wasActive = subscription.status === SubscriptionStatus.ACTIVE;
+      if (wasActive && subscription.plan === SubscriptionPlan.FREE)
+        throw new ConflictException('The Free plan stays active.');
+      const now = new Date();
       await this.subscriptions.end(
         subscriptionId,
         SubscriptionStatus.CANCELLED,
-        new Date(),
+        now,
         session,
       );
-      if (wasActive) await this.subscriptions.setQuota(user._id, 0, session);
+      const active = wasActive
+        ? await this.fallbackToFree(user._id, now, session)
+        : undefined;
       await this.audit.append(
         {
           actorId: user._id,
@@ -697,9 +726,69 @@ export class SubscriptionsService {
       return {
         subscriptionId,
         status: SubscriptionStatus.CANCELLED,
-        maxAgentsAllowed: wasActive ? 0 : user.maxAgentsAllowed,
+        maxAgentsAllowed: active?.maxAgentsAllowed ?? user.maxAgentsAllowed,
+        ...(active && { active: this.toResponse(active) }),
       };
     });
+  }
+
+  async expirePaidSubscriptions() {
+    const now = new Date();
+    for (const { id } of await this.subscriptions.expiredPaidSubscriptions(now)) {
+      await this.graph.mutateGraph(async (session) => {
+        const subscription = await this.subscriptions.findById(id, session);
+        if (
+          subscription?.status !== SubscriptionStatus.ACTIVE ||
+          subscription.plan === SubscriptionPlan.FREE ||
+          !subscription.expiresAt ||
+          subscription.expiresAt > now
+        )
+          return;
+
+        await this.subscriptions.end(
+          id,
+          SubscriptionStatus.EXPIRED,
+          now,
+          session,
+        );
+        await this.fallbackToFree(subscription.userId, now, session);
+        await this.audit.append(
+          {
+            actorId: 'subscription-expiry',
+            actorType: ActorType.MACHINE,
+            targetId: subscription.userId,
+            action: 'SUBSCRIPTION_EXPIRED',
+            metadata: { subscriptionId: id, plan: subscription.plan },
+          },
+          session,
+        );
+      });
+    }
+  }
+
+  private async fallbackToFree(
+    userId: string,
+    now: Date,
+    session: ClientSession,
+  ) {
+    const subscription: SubscriptionEntity = {
+      _id: randomUUID(),
+      userId,
+      plan: SubscriptionPlan.FREE,
+      status: SubscriptionStatus.ACTIVE,
+      maxAgentsAllowed: PLAN_QUOTAS.FREE,
+      requestedAt: now,
+      approvedAt: now,
+      expiresAt: null,
+    };
+    await this.subscriptions.create(subscription, session);
+    await this.subscriptions.setQuota(userId, PLAN_QUOTAS.FREE, session);
+    await this.subscriptions.reconcileAgentQuota(
+      userId,
+      PLAN_QUOTAS.FREE,
+      session,
+    );
+    return subscription;
   }
 
   async reject(actor: HumanPrincipal, subscriptionId: string) {

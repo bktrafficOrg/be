@@ -12,6 +12,7 @@ import {
   SubscriptionPlan,
   SubscriptionStatus,
 } from '../subscriptions/entities/subscription.entity.js';
+import { SubscriptionsRepository } from '../subscriptions/subscriptions.repository.js';
 
 const app = await NestFactory.createApplicationContext(AppModule);
 try {
@@ -23,64 +24,46 @@ try {
     getModelToken(AuditLogEntity.name),
   );
   const graph = app.get(RegistrationRepository);
+  const repository = app.get(SubscriptionsRepository);
   let migrated = 0;
 
   for await (const { _id } of users
-    .find({
-      $or: [
-        { maxAgentsAllowed: 5 },
-        { maxAgentsAllowed: 0, freeTierRequestedAt: { $exists: true } },
-      ],
-    })
+    .find({ maxAgentsAllowed: 5 })
     .select('_id')
     .lean()
     .cursor()) {
     const changed = await graph.mutateGraph(async (session) => {
       const user = await users.findById(_id).session(session).lean().exec();
       if (
-        !user ||
+        user?.maxAgentsAllowed !== 5 ||
         (await subscriptions.exists({ userId: _id }).session(session))
       )
         return false;
 
-      const requestedAt =
-        user.maxAgentsAllowed === 0 ? user.freeTierRequestedAt : undefined;
-      const approval =
-        user.maxAgentsAllowed === 5
-          ? await logs
-              .findOne({
-                action: 'FREE_TIER_ENROLLED',
-                targetId: _id,
-                'metadata.subscriptionId': { $exists: false },
-              })
-              .sort({ createdAt: -1 })
-              .session(session)
-              .lean()
-              .exec()
-          : null;
-      if (!requestedAt && !approval) return false;
+      const approval = await logs
+        .findOne({
+          action: 'FREE_TIER_ENROLLED',
+          targetId: _id,
+          'metadata.subscriptionId': { $exists: false },
+        })
+        .sort({ createdAt: -1 })
+        .session(session)
+        .lean()
+        .exec();
+      if (!approval) return false;
 
       const data: Omit<SubscriptionEntity, 'expiresAt'> = {
         _id: randomUUID(),
         userId: _id,
         plan: SubscriptionPlan.FREE,
         maxAgentsAllowed: PLAN_QUOTAS.FREE,
-        status: approval
-          ? SubscriptionStatus.ACTIVE
-          : SubscriptionStatus.PENDING,
-        ...(approval
-          ? { approvedAt: approval.createdAt, approvedBy: approval.actorId }
-          : { requestedAt }),
+        status: SubscriptionStatus.ACTIVE,
+        approvedAt: approval.createdAt,
+        approvedBy: approval.actorId,
       };
-      await new subscriptions(data).save({ session });
-      await users.updateOne(
-        { _id },
-        {
-          $set: { maxAgentsAllowed: approval ? PLAN_QUOTAS.FREE : 0 },
-          $unset: { freeTierRequestedAt: 1 },
-        },
-        { session },
-      );
+      await repository.create(data, session);
+      await repository.setQuota(_id, PLAN_QUOTAS.FREE, session);
+      await repository.reconcileAgentQuota(_id, PLAN_QUOTAS.FREE, session);
       return true;
     });
     if (changed) migrated++;

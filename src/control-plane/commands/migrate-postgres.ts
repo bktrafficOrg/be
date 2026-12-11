@@ -6,6 +6,7 @@ import { parseApplicationConfig } from '../../config/application.config.js';
 import { json, rowId } from '../../storage/postgres-document.js';
 import {
   applicationCollections,
+  repairZeroQuotaAccounts,
   tableName,
 } from '../../storage/postgres-schema.js';
 import { PostgresStorage } from '../../storage/postgres-storage.js';
@@ -110,6 +111,7 @@ export async function migratePostgres(
       }
       if (!Object.values(counts).some(Boolean))
         throw new Error('The MongoDB source contains no documents.');
+      await repairZeroQuotaAccounts(client);
       return counts;
     }, false);
   } finally {

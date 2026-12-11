@@ -1,5 +1,6 @@
 import { decode, json } from '../../storage/postgres-document.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
+import { reconcilePublicAgentQuota } from '../../storage/public-agent-quota.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
@@ -139,6 +140,7 @@ export class SubscriptionsRepository {
     subscriptionId: string,
     status:
       | SubscriptionStatus.CANCELLED
+      | SubscriptionStatus.EXPIRED
       | SubscriptionStatus.SUPERSEDED
       | SubscriptionStatus.REJECTED,
     endedAt: Date,
@@ -176,6 +178,29 @@ export class SubscriptionsRepository {
         $unset: { freeTierRequestedAt: 1 },
       },
       { session },
+    );
+  }
+
+  async reconcileAgentQuota(
+    userId: string,
+    maxAgentsAllowed: number,
+    session: ClientSession,
+  ) {
+    await postgresFor(this.users.db).query(
+      reconcilePublicAgentQuota,
+      [userId, maxAgentsAllowed],
+      session,
+    );
+  }
+
+  expiredPaidSubscriptions(now: Date) {
+    return postgresFor(this.subscriptions.db).query<{ id: string }>(
+      `SELECT id FROM subscriptions
+       WHERE document->'status' = '"ACTIVE"'::jsonb
+         AND document->>'plan' = 'PLUS'
+         AND document #>> '{expiresAt,$date}' <= $1
+       ORDER BY document #>> '{expiresAt,$date}', id`,
+      [now.toISOString()],
     );
   }
 

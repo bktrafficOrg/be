@@ -8,7 +8,7 @@ BKTraffic quản lý graph vùng đường bộ mà các agent phụ trách tron
 
 | Entity | Dữ liệu và vai trò |
 | --- | --- |
-| [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản mới bắt đầu với hạn mức 0. |
+| [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản người dùng mới có gói Free và một suất agent công khai. |
 | [`AgentEntity`](src/control-plane/agents/entities/agent.entity.ts) | Collection `agents`. `_id` là UUID do server cấp. `managedNodes` chứa các UUID của node mà agent quản lý. API lưu thêm `createdAt` và `updatedAt`. Agent đã cấp có chủ sở hữu, SHA-256 của API key ngẫu nhiên 256 bit và trạng thái. |
 | [`NodeEntity`](src/topology/entities/node.entity.ts) | Collection `nodes`. Mỗi node lưu UUID trong `_id`. `h3Cells` chứa chuỗi ô H3 của tuyến gốc, sau đó là các ô được bổ sung qua đăng ký. `coordinates` lưu tọa độ tuyến gốc nếu có. |
 | [`AuditLogEntity`](src/control-plane/audit/entities/audit-log.entity.ts) | Collection `audit_logs`. Ghi nối tiếp sự kiện cho các thay đổi thành công. |
@@ -47,7 +47,7 @@ PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm gi
 
 ### Gói sử dụng
 
-`subscriptions` lưu lịch sử đăng ký. Hai gói `FREE` (1 agent) và `PLUS` (10 agent) chờ admin duyệt và hiện không có thời hạn. Mỗi người dùng có tối đa một gói đang hoạt động và một yêu cầu chờ. Khi đổi gói, giữ bản ghi cũ ở trạng thái `SUPERSEDED` và cập nhật quota theo gói mới trong cùng transaction. Nếu cấu hình payOS, Plus thu 1.000 VND một lần. Admin duyệt trước và server chỉ kích hoạt sau khi xác nhận đã thanh toán qua payOS. Hủy gói đang hoạt động đưa quota về 0. Các agent đã cấp giữ quyền hoạt động.
+`subscriptions` lưu lịch sử đăng ký. Gói `FREE` có một suất agent công khai và được kích hoạt khi tạo tài khoản. Gói `PLUS` có mười suất và yêu cầu admin duyệt. Mỗi người dùng có tối đa một gói đang hoạt động và một yêu cầu chờ. Khi đổi gói, giữ bản ghi cũ ở trạng thái `SUPERSEDED` và cập nhật quota theo gói mới trong cùng transaction. Nếu cấu hình payOS, Plus thu 1.000 VND một lần. Admin duyệt trước và server chỉ kích hoạt sau khi xác nhận đã thanh toán qua payOS. Khi hủy hoặc hết hạn gói Plus, kích hoạt Free trong cùng transaction và chuyển các agent mới hơn vượt hạn mức sang Private để chạy cục bộ. Hủy yêu cầu đang chờ giữ nguyên gói hiện tại.
 
 ### HTTP API
 

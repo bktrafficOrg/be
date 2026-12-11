@@ -27,17 +27,19 @@ export class AgentRepository {
       managedNodes: number;
     }>(`
       WITH owned AS (
-        SELECT document->'status' AS status, document->'managedNodes' AS nodes
+        SELECT document->'status' AS status, document->'managedNodes' AS nodes,
+          document->>'flMode' AS mode
         FROM agents WHERE $1::jsonb IS NULL OR document->'ownerId' = $1
       )
       SELECT
         count(*)::int AS "totalAgents",
         (count(*) FILTER (WHERE status = ANY($2::jsonb[])
           AND jsonb_array_length(COALESCE(nodes, '[]'::jsonb)) > 0))::int AS "enabledAgents",
-        (count(*) FILTER (WHERE status = ANY($3::jsonb[])))::int AS "quotaUsed",
+        (count(*) FILTER (WHERE status IS DISTINCT FROM '"REVOKED"'::jsonb
+          AND mode IS DISTINCT FROM 'PRIVATE'))::int AS "quotaUsed",
         (SELECT count(DISTINCT node)::int FROM owned, jsonb_array_elements(nodes) AS node) AS "managedNodes"
       FROM owned
-    `, [ownerId ? json(ownerId) : null, activeAgentStatuses.map(json), quotaAgentStatuses.map(json)], session);
+    `, [ownerId ? json(ownerId) : null, activeAgentStatuses.map(json)], session);
     return result;
   }
 
@@ -67,6 +69,7 @@ export class AgentRepository {
         name: 1,
         description: 1,
         flMode: 1,
+        privateByPlanQuota: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
         autoLocalTrainEnabled: 1,
@@ -102,6 +105,7 @@ export class AgentRepository {
           description: 1,
           status: 1,
           flMode: 1,
+          privateByPlanQuota: 1,
           localTrainingEpochs: 1,
           localTrainingCron: 1,
           autoLocalTrainEnabled: 1,
@@ -287,11 +291,14 @@ export class AgentRepository {
     return result.matchedCount === 1;
   }
 
-  countActive(ownerId: string, session: ClientSession) {
-    return this.agents
-      .countDocuments({ ownerId, status: { $in: quotaAgentStatuses } })
-      .session(session)
-      .exec();
+  async countPublic(ownerId: string, session: ClientSession) {
+    const [row] = await postgresFor(this.agents.db).query<{ count: number }>(`
+      SELECT count(*)::int AS count FROM agents
+      WHERE document->'ownerId' = $1::jsonb
+        AND document->>'status' IS DISTINCT FROM 'REVOKED'
+        AND document->>'flMode' IS DISTINCT FROM 'PRIVATE'
+    `, [json(ownerId)], session);
+    return row.count;
   }
 
   async createAgent(
@@ -340,15 +347,20 @@ export class AgentRepository {
     const { localTraining, ...settings } = patch;
     await this.agents.updateOne(
       { _id: agentId },
-      { $set: {
-        ...settings,
-        ...(localTraining?.enforceMinBuckets !== undefined && {
-          'localTraining.enforceMinBuckets': localTraining.enforceMinBuckets,
+      {
+        ...(settings.flMode === 'PUBLIC' && {
+          $unset: { privateByPlanQuota: 1 },
         }),
-        ...(localTraining?.minTrainingBuckets !== undefined && {
-          'localTraining.minTrainingBuckets': localTraining.minTrainingBuckets,
-        }),
-      } },
+        $set: {
+          ...settings,
+          ...(localTraining?.enforceMinBuckets !== undefined && {
+            'localTraining.enforceMinBuckets': localTraining.enforceMinBuckets,
+          }),
+          ...(localTraining?.minTrainingBuckets !== undefined && {
+            'localTraining.minTrainingBuckets': localTraining.minTrainingBuckets,
+          }),
+        },
+      },
       { session, runValidators: true },
     );
   }

@@ -27,6 +27,7 @@ import { SubmissionService } from '../src/control-plane/submissions/submission.s
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
 import { CheckoutIdempotencyInterceptor } from '../src/control-plane/subscriptions/checkout-idempotency.interceptor.js';
+import { SubscriptionsService } from '../src/control-plane/subscriptions/subscriptions.service.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
 import { FlServerEntity } from '../src/control-plane/fl/fl.entities.js';
@@ -2914,6 +2915,16 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         });
       });
     await approve(withdrawnId).expect(404);
+    await http()
+      .get('/users/me/subscriptions/current')
+      .auth(token, bearer)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({
+          active: { subscriptionId: freeId },
+          pending: null,
+        });
+      });
 
     const plus = await requestPlan('PLUS').expect(202);
     const plusId = plus.body.subscriptionId as string;
@@ -2947,7 +2958,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       expiresAt: null,
       status: 'ACTIVE',
     });
-    for (let active = 1; active < 10; active++) await provision(token);
+    const newer = await provision(token);
+    for (let active = 2; active < 10; active++) await provision(token);
     await http()
       .post('/agents')
       .auth(token, bearer)
@@ -2955,15 +2967,118 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .expect(403);
 
     await cancel(plusId, collaborator).expect(404);
+    const flServer = await registerFlServer('Quota test');
+    const servers = app.get<Model<FlServerEntity>>(
+      getModelToken(FlServerEntity.name),
+    );
+    await servers.updateOne(
+      { _id: flServer.serverId },
+      {
+        $set: {
+          training_enabled: true,
+          admissionMode: 'MANUAL',
+          accessPolicy: 'WHITELIST',
+          grantedAgentIds: [firstAgent.agentId, newer.agentId],
+          whitelistedAgentIds: [firstAgent.agentId, newer.agentId],
+        },
+      },
+    );
+    await agents.updateOne(
+      { _id: newer.agentId },
+      { $set: { flTrainingAllowed: true } },
+    );
+    vi.spyOn(app.get(AuditService), 'append').mockRejectedValueOnce(
+      new Error('subscription cancellation audit failure'),
+    );
+    await cancel(plusId).expect(500);
+    expect(await subscriptions.findById(plusId).lean()).toMatchObject({
+      status: 'ACTIVE',
+    });
+    expect(await agents.findById(newer.agentId).lean()).toMatchObject({
+      flMode: 'PUBLIC',
+    });
     await cancel(plusId)
       .expect(200)
       .expect(({ body }) => {
         expect(body).toMatchObject({
           status: 'CANCELLED',
-          maxAgentsAllowed: 0,
+          maxAgentsAllowed: 1,
+          active: { plan: 'FREE', status: 'ACTIVE', maxAgentsAllowed: 1 },
         });
       });
     await cancel(plusId).expect(200);
+    expect(await agents.findById(firstAgent.agentId).lean()).toMatchObject({
+      flMode: 'PUBLIC',
+    });
+    expect(
+      await agents
+        .findById(newer.agentId)
+        .select('flMode privateByPlanQuota flTrainingAllowed')
+        .lean(),
+    ).toMatchObject({
+      flMode: 'PRIVATE',
+      flTrainingAllowed: false,
+      privateByPlanQuota: true,
+    });
+    expect(await servers.findById(flServer.serverId).lean()).toMatchObject({
+      grantedAgentIds: [firstAgent.agentId],
+      whitelistedAgentIds: [firstAgent.agentId],
+    });
+    await http()
+      .post(`/internal/fl/servers/${flServer.serverId}/agents/verify`)
+      .auth(flServer.apiKey, bearer)
+      .send({ apiKey: newer.apiKey })
+      .expect(403)
+      .expect(({ body }) => {
+        expect(body.code).toBe('AGENT_PRIVATE_MODE');
+      });
+    await http()
+      .get('/api/agents/me/topology')
+      .set('x-api-key', newer.apiKey)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({ flMode: 'PRIVATE', fl_servers: [] });
+      });
+    await http()
+      .post('/nodes/observations')
+      .set('x-api-key', newer.apiKey)
+      .send({
+        observations: [
+          {
+            nodeId: newer.managedNodes[0],
+            observedSpeed: 20,
+            bucketStart: '2026-01-01T00:00:00Z',
+            validUntil: '2026-01-01T00:15:00Z',
+          },
+        ],
+      })
+      .expect(403);
+    await http()
+      .patch(`/agents/${newer.agentId}/config`)
+      .auth(token, bearer)
+      .send({ flMode: 'PUBLIC' })
+      .expect(403)
+      .expect(({ body }) => {
+        expect(body.message).toBe(
+          'Public agent quota exceeded for your current plan',
+        );
+      });
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ name: 'Local draft', flMode: 'PRIVATE' })
+      .expect(201);
+    await http()
+      .get('/agents/stats')
+      .auth(token, bearer)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body).toMatchObject({
+          quotaUsed: 1,
+          totalAgents: 11,
+          maxAgentsAllowed: 1,
+        });
+      });
     await http()
       .post('/agents')
       .auth(token, bearer)
@@ -2992,16 +3107,134 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       ]),
     );
     const newFree = await requestPlan('FREE').expect(202);
-    const newFreeId = newFree.body.subscriptionId as string;
-    await approve(newFreeId).expect(200);
-    await cancel(newFreeId)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          status: 'CANCELLED',
-          maxAgentsAllowed: 0,
-        });
-      });
+    expect(newFree.body).toMatchObject({
+      status: 'ACTIVE',
+      maxAgentsAllowed: 1,
+    });
+    await cancel(newFree.body.subscriptionId as string).expect(409);
+
+    await http()
+      .patch(`/agents/${firstAgent.agentId}/config`)
+      .auth(token, bearer)
+      .send({ flMode: 'PRIVATE' })
+      .expect(200);
+    await http()
+      .patch(`/agents/${newer.agentId}/config`)
+      .auth(token, bearer)
+      .send({ flMode: 'PUBLIC' })
+      .expect(200);
+    expect(await agents.findById(newer.agentId).lean()).not.toHaveProperty(
+      'privateByPlanQuota',
+    );
+  });
+
+  it('expires a paid plan and restores Free without ending the pending request', async () => {
+    const subscriptions = app.get<Model<SubscriptionEntity>>(
+      getModelToken(SubscriptionEntity.name),
+    );
+    const id = randomUUID();
+    const pending = randomUUID();
+    await users.updateOne({ _id: ownerId }, { $set: { maxAgentsAllowed: 10 } });
+    await subscriptions.create([
+      {
+        _id: id,
+        userId: ownerId,
+        plan: 'PLUS',
+        status: 'ACTIVE',
+        maxAgentsAllowed: 10,
+        expiresAt: new Date(0),
+      },
+      {
+        _id: pending,
+        userId: ownerId,
+        plan: 'FREE',
+        status: 'PENDING',
+        maxAgentsAllowed: 1,
+      },
+    ]);
+    const newer = await provision();
+    const older = await provision();
+    await storage.query(
+      "UPDATE agents SET document = jsonb_set(document, '{createdAt}', $2::jsonb) WHERE id = $1",
+      [older.agentId, json(new Date(0))],
+    );
+    await app.get(SubscriptionsService).expirePaidSubscriptions();
+    expect(await subscriptions.findById(id).lean()).toMatchObject({
+      status: 'EXPIRED',
+    });
+    expect(await subscriptions.findById(pending).lean()).toMatchObject({
+      status: 'PENDING',
+    });
+    expect(
+      await subscriptions.findOne({ userId: ownerId, status: 'ACTIVE' }).lean(),
+    ).toMatchObject({ plan: 'FREE' });
+    expect(await users.findById(ownerId).lean()).toMatchObject({
+      maxAgentsAllowed: 1,
+    });
+    expect(await agents.findById(newer.agentId).lean()).toMatchObject({
+      flMode: 'PRIVATE',
+    });
+    expect(await agents.findById(older.agentId).lean()).toMatchObject({
+      flMode: 'PUBLIC',
+    });
+  });
+
+  it('repairs quota-zero accounts and cancels all prior subscription history on migration', async () => {
+    const subscriptions = app.get<Model<SubscriptionEntity>>(
+      getModelToken(SubscriptionEntity.name),
+    );
+    const old = await provision();
+    const excess = await provision();
+    const unchanged = (await users.findOne({ role: 'ADMIN' }).orFail())._id;
+    await users.updateOne(
+      { _id: unchanged },
+      { $set: { maxAgentsAllowed: 5 } },
+    );
+    await users.updateOne({ _id: ownerId }, { $set: { maxAgentsAllowed: 0 } });
+    const history = [
+      'REJECTED',
+      'SUPERSEDED',
+      'CANCELLED',
+      'ACTIVE',
+      'PENDING',
+    ].map((status) => ({
+      _id: randomUUID(),
+      userId: ownerId,
+      plan: 'PLUS',
+      status,
+      maxAgentsAllowed: 10,
+    }));
+    await subscriptions.create(history);
+    await storage.query('DROP INDEX subscriptions_paid_expiry');
+    await storage.query('DELETE FROM bktraffic_schema WHERE version = 3');
+    await storage.initialize();
+    await storage.initialize();
+    expect(await users.findById(ownerId).lean()).toMatchObject({
+      maxAgentsAllowed: 1,
+    });
+    expect(await users.findById(unchanged).lean()).toMatchObject({
+      maxAgentsAllowed: 5,
+    });
+    expect(
+      await subscriptions.countDocuments({
+        userId: ownerId,
+        status: 'CANCELLED',
+      }),
+    ).toBe(history.length);
+    expect(
+      await subscriptions.countDocuments({
+        userId: ownerId,
+        status: 'ACTIVE',
+        plan: 'FREE',
+      }),
+    ).toBe(1);
+    expect(await agents.findById(old.agentId).lean()).toMatchObject({
+      flMode: 'PUBLIC',
+    });
+    expect(await agents.findById(excess.agentId).lean()).toMatchObject({
+      flMode: 'PRIVATE',
+      privateByPlanQuota: true,
+    });
   });
 
   it('signs in a pre-linked Google account by its verified subject', async () => {
