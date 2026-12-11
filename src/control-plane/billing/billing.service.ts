@@ -139,25 +139,22 @@ export class BillingService {
       }).save({ session });
     });
 
-    // Reserve the code before contacting payOS so callbacks and retries can locate it.
-    let created;
-    try {
-      created = await this.payos.createLink(
-        order.orderCode,
-        totalAmount,
-        order.expiresAt,
-      );
-    } catch (error) {
-      const recovered = await this.lookup(order).catch(() => null);
-      if (!recovered) throw error;
-      return orderResponse(await this.applyLink(order, recovered));
-    }
+    // If payOS accepted the request before a timeout, the reserved code lets
+    // a later webhook or sync reconcile the order.
+    const created = await this.payos
+      .createLink(order.orderCode, totalAmount, order.expiresAt)
+      .catch((error: unknown) => {
+        if (!(error instanceof BadGatewayException)) throw error;
+        throw new ServiceUnavailableException(
+          'Could not create a payOS payment link.',
+        );
+      });
     if (
       !created ||
       created.orderCode !== order.orderCode ||
       created.amount !== totalAmount
     ) {
-      throw new BadGatewayException(
+      throw new ServiceUnavailableException(
         'payOS returned a different order or amount.',
       );
     }
@@ -181,19 +178,22 @@ export class BillingService {
       )
       .lean()
       .exec();
-    return orderResponse(
-      linked ?? (await this.orders.findById(order._id).lean().orFail().exec()),
-    );
+    if (!linked || linked.expiresAt <= new Date()) {
+      throw new ConflictException(
+        'Order is no longer awaiting checkout. Refresh order history.',
+      );
+    }
+    return orderResponse(linked);
   }
 
   async sync(actor: HumanPrincipal, orderCode: number) {
     const order = await this.findOwnedOrder(actor, orderCode);
-    return orderResponse(await this.reconcile(order));
+    return orderResponse(await this.reconcile(order, 'sync'));
   }
 
   async cancel(actor: HumanPrincipal, orderCode: number) {
     const order = await this.findOwnedOrder(actor, orderCode);
-    return orderResponse(await this.reconcile(order, true));
+    return orderResponse(await this.reconcile(order, 'cancel'));
   }
 
   async webhook(body: unknown) {
@@ -217,7 +217,7 @@ export class BillingService {
     if (!link || link.id !== transfer.paymentLinkId || link.status !== 'PAID') {
       throw new BadGatewayException('payOS has not confirmed the payment.');
     }
-    await this.applyLink(order, link);
+    await this.confirmPayment(order, link);
   }
 
   async expireOrders() {
@@ -235,7 +235,7 @@ export class BillingService {
     this.expiryCursor = orders.length === 10 ? orders[9].orderCode : 0;
     await Promise.all(
       orders.map((order) =>
-        this.reconcile(order).catch(() => {
+        this.reconcile(order, 'expire').catch(() => {
           this.logger.warn(
             `Could not reconcile expired quota order ${order.orderCode}.`,
           );
@@ -274,10 +274,14 @@ export class BillingService {
     return link;
   }
 
-  private async reconcile(order: QuotaOrderEntity, cancel = false) {
+  private async reconcile(
+    order: QuotaOrderEntity,
+    intent: 'sync' | 'cancel' | 'expire',
+  ) {
     if (order.status !== PENDING_PAYMENT) return order;
     const expired = order.expiresAt <= new Date();
-    const link = await this.lookup(order);
+    const cancel = intent === 'cancel';
+    let link = await this.lookup(order);
     if (!link) {
       if (expired) return this.transition(order, EXPIRED);
       if (cancel)
@@ -303,42 +307,35 @@ export class BillingService {
         if (!cancelled || ['PENDING', 'PROCESSING'].includes(cancelled.status))
           throw error;
       }
-      if (cancelled) {
-        this.validateLink(order, cancelled);
-        if (cancelled.id !== link.id) {
-          throw new BadGatewayException(
-            'payOS returned a different payment link.',
-          );
-        }
-        return this.applyLink(order, cancelled, expired && !cancel);
-      }
-      return order;
-    }
-    return this.applyLink(order, link);
-  }
-
-  private async applyLink(
-    order: QuotaOrderEntity,
-    link: PaymentLink,
-    expired = false,
-  ) {
-    if (link.status === 'PAID') {
-      if (link.amountPaid !== order.totalAmount || link.amountRemaining !== 0) {
+      if (!cancelled) return order;
+      this.validateLink(order, cancelled);
+      if (cancelled.id !== link.id) {
         throw new BadGatewayException(
-          'payOS has not confirmed the full order amount.',
+          'payOS returned a different payment link.',
         );
       }
-      return this.transition(order, PAID, link.id);
+      link = cancelled;
+      if (
+        expired &&
+        !cancel &&
+        link.status === 'CANCELLED' &&
+        link.amountPaid === 0
+      )
+        return this.transition(order, EXPIRED, link.id);
     }
-    if (
-      link.amountPaid === 0 &&
-      ['CANCELLED', 'EXPIRED', 'FAILED'].includes(link.status)
-    ) {
-      return this.transition(
-        order,
-        expired || link.status === 'EXPIRED' ? EXPIRED : CANCELLED,
-        link.id,
-      );
+
+    if (link.status === 'PAID') {
+      if (cancel)
+        throw new ConflictException(
+          'Payment already completed. Sync the order to update your quota.',
+        );
+      return intent === 'sync' ? this.confirmPayment(order, link) : order;
+    }
+    if (link.amountPaid === 0) {
+      if (link.status === 'EXPIRED' || (expired && link.status === 'FAILED'))
+        return this.transition(order, EXPIRED, link.id);
+      if (link.status === 'CANCELLED')
+        return this.transition(order, CANCELLED, link.id);
     }
     if (
       link.status === 'PENDING' &&
@@ -369,6 +366,15 @@ export class BillingService {
     return order;
   }
 
+  private confirmPayment(order: QuotaOrderEntity, link: PaymentLink) {
+    if (link.amountPaid < order.totalAmount || link.amountRemaining !== 0) {
+      throw new BadGatewayException(
+        'payOS has not confirmed the full order amount.',
+      );
+    }
+    return this.transition(order, PAID, link.id);
+  }
+
   private transition(
     order: QuotaOrderEntity,
     status: QuotaOrderStatus,
@@ -377,7 +383,7 @@ export class BillingService {
     return this.identities.transact(async (session) => {
       const updated = await this.orders
         .findOneAndUpdate(
-          { _id: order._id, status: PENDING_PAYMENT },
+          { orderCode: order.orderCode, status: PENDING_PAYMENT },
           {
             $set: {
               status,

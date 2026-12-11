@@ -2242,6 +2242,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       return Response.json({ code: '00', data, signature });
     };
     let invalidLookupSignature = false;
+    let failedCreationCode: number | undefined;
+    let failCreation = false;
     const fetchPayos = vi.fn(async (url: string, init?: RequestInit) => {
       const { pathname } = new URL(url);
       if (pathname === '/v2/payment-requests' && init?.method === 'POST') {
@@ -2271,7 +2273,18 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           amountPaid: 0,
           amountRemaining: body.amount,
         });
+        if (failCreation) {
+          failedCreationCode = body.orderCode;
+          const link = links.get(body.orderCode)!;
+          Object.assign(link, {
+            status: 'PAID',
+            amountPaid: body.amount,
+            amountRemaining: 0,
+          });
+          throw new Error('Connection lost after payOS created a link');
+        }
         return paymentResponse({
+          status: 'PENDING',
           orderCode: body.orderCode,
           amount: body.amount,
           currency: 'VND',
@@ -2310,7 +2323,28 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await create('2').expect(400);
     expect(fetchPayos).not.toHaveBeenCalled();
 
-    const { body } = await create(3).expect(201);
+    const payosConfig = config.payos;
+    config.payos = undefined;
+    await create(1).expect(503);
+    expect(fetchPayos).not.toHaveBeenCalled();
+    config.payos = payosConfig;
+
+    failCreation = true;
+    await create(1).expect(503);
+    expect(fetchPayos).toHaveBeenCalledTimes(1);
+    const failedCode = failedCreationCode!;
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 1,
+    });
+    failCreation = false;
+
+    const [{ body }, second] = await Promise.all([
+      create(3).expect(201),
+      create(2).expect(201),
+    ]);
+    const cancelled = second.body.orderCode as number;
+    expect(second.body.status).toBe('PENDING_PAYMENT');
+    expect(links.get(cancelled)?.status).toBe('PENDING');
     const orderCode = body.orderCode as number;
     const link = links.get(orderCode)!;
     expect(body).toMatchObject({
@@ -2337,6 +2371,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .expect(({ body }) => expect(body.code).toBe('PENDING_QUOTA_ORDERS'));
 
     const path = `/billing/orders/${orderCode}`;
+    expect(cancelled).not.toBe(orderCode);
+    await http()
+      .post(path + '/sync')
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) => expect(body.status).toBe('PENDING_PAYMENT'));
     const other = await http()
       .post('/auth/register')
       .send({
@@ -2382,13 +2422,20 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
     Object.assign(link, {
       status: 'PAID',
-      amountPaid: 6000,
+      amountPaid: 6500,
       amountRemaining: 0,
     });
     const sync = () =>
       http()
         .post(path + '/sync')
         .auth(payerToken, bearer);
+    await http()
+      .post(path + '/cancel')
+      .auth(payerToken, bearer)
+      .expect(409);
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 1,
+    });
     invalidLookupSignature = true;
     await sync().expect(502);
     invalidLookupSignature = false;
@@ -2440,7 +2487,6 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         expect(body).toMatchObject({ agentQuota: 4, quotaUsed: 1 }),
       );
 
-    const cancelled = (await create(2).expect(201)).body.orderCode as number;
     await http()
       .post(`/billing/orders/${cancelled}/cancel`)
       .auth(payerToken, bearer)
@@ -2471,13 +2517,33 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           usedAgents: 1,
           availableSlots: 3,
           unitPrice: 2000,
-          ordersHistory: [
-            { orderCode: expired, status: 'EXPIRED' },
-            { orderCode: cancelled, status: 'CANCELLED' },
-            { orderCode, status: 'PAID' },
-          ],
+          ordersHistory: expect.arrayContaining([
+            expect.objectContaining({ orderCode: expired, status: 'EXPIRED' }),
+            expect.objectContaining({
+              orderCode: cancelled,
+              status: 'CANCELLED',
+            }),
+            expect.objectContaining({ orderCode, status: 'PAID' }),
+            expect.objectContaining({
+              orderCode: failedCode,
+              status: 'PENDING_PAYMENT',
+            }),
+          ]),
         }),
       );
+    const syncRecoveredOrder = () =>
+      http()
+        .post(`/billing/orders/${failedCode}/sync`)
+        .auth(payerToken, bearer);
+    await syncRecoveredOrder()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'PAID', quantity: 1 }),
+      );
+    await syncRecoveredOrder().expect(200);
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 5,
+    });
     await http().delete('/users/me').auth(payerToken, bearer).expect(204);
   });
 

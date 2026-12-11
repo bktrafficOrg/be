@@ -175,10 +175,10 @@ Every new user receives one Agent slot. Public and Private agents in `DRAFT`, `O
 | `GET /billing/quota` | Returns `agentQuota`, `usedAgents`, `availableSlots`, pricing and up to 50 entries in `ordersHistory`. Pass `nextCursor` as `before` for the next page. |
 | `POST /billing/orders` | Accepts `{"quantity":3}` with an integer from 1 to 50. Reserves the order code and returns the payOS checkout URL, quantity and total. The checkout expires after 15 minutes. |
 | `POST /billing/orders/:orderCode/sync` | Looks up the caller's order with payOS and applies the confirmed status. |
-| `POST /billing/orders/:orderCode/cancel` | Requests cancellation of the caller's unpaid link with payOS. If payment already completed, it settles the purchase. |
+| `POST /billing/orders/:orderCode/cancel` | Requests cancellation of the caller's unpaid link with payOS. If payment already completed, the caller can sync the order. |
 | `POST /billing/webhook/payos` | Verifies the signed payOS callback and checks the order and amount with payOS. |
 
-An order starts in `PENDING_PAYMENT`. A confirmed full payment changes it to `PAID` and increments the user's quota in the same transaction. Repeated callbacks and syncs credit each order once. An unpaid order can become `CANCELLED` or `EXPIRED` without changing the user's quota.
+Each checkout starts in `PENDING_PAYMENT` independently. A full payment verified by webhook or sync changes it to `PAID` and increments the user's quota in the same transaction. Repeated callbacks and syncs credit each order once. An unpaid order can become `CANCELLED` or `EXPIRED` without changing the user's quota.
 
 Set `AGENT_SLOT_PRICE_VND` to the price per slot (default 2,000 VND). Set all five `PAYOS_*` variables and register the backend's HTTPS `/billing/webhook/payos` URL in the payOS dashboard. Set the return and cancel URLs to the frontend origin. Checkout always sends the browser to `/console/billing` on that origin. See the [payOS API](https://payos.vn/docs/api/).
 

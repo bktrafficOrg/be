@@ -35,6 +35,7 @@ const linkDetails = z.object({
   status: z.string(),
 });
 const createdLink = z.object({
+  status: z.literal('PENDING'),
   checkoutUrl: z
     .url()
     .refine((value) => new URL(value).origin === 'https://pay.payos.vn'),
