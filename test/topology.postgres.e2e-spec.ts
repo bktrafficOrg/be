@@ -26,19 +26,13 @@ import {
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
-import { CheckoutIdempotencyInterceptor } from '../src/control-plane/subscriptions/checkout-idempotency.interceptor.js';
-import { SubscriptionsService } from '../src/control-plane/subscriptions/subscriptions.service.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
 import { FlServerEntity } from '../src/control-plane/fl/fl.entities.js';
 import { FlModule } from '../src/control-plane/fl/fl.module.js';
 import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
-import {
-  SubscriptionEntity,
-  SubscriptionPlan,
-  SubscriptionStatus,
-} from '../src/control-plane/subscriptions/entities/subscription.entity.js';
+import { QuotaOrderEntity } from '../src/control-plane/billing/quota-order.entity.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import {
   UserEntity,
@@ -61,7 +55,6 @@ vi.mock('nodemailer', () => ({
 }));
 
 const uri = process.env.BKTRAFFIC_TEST_POSTGRES_URL;
-const checkoutRedisUrl = process.env.BKTRAFFIC_TEST_REDIS_URL;
 const firstPath = [
   [10.771, 106.657],
   [10.7711, 106.6571],
@@ -159,7 +152,6 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     rateLimiter = new ThrottlerStorageService();
     config = parseApplicationConfig({
       ...process.env,
-      ...(checkoutRedisUrl && { REDIS_URL: checkoutRedisUrl }),
       SMTP_URL: 'smtps://smtp.example.com:465',
       SMTP_FROM: 'welcome@example.com',
     });
@@ -183,12 +175,6 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           return { subject: '555555555', email: 'new-google@example.com' };
         },
       });
-    if (!checkoutRedisUrl) {
-      builder.overrideInterceptor(CheckoutIdempotencyInterceptor).useValue({
-        intercept: (_context: unknown, next: { handle: () => unknown }) =>
-          next.handle(),
-      });
-    }
     const fixture = await builder.compile();
     users = fixture.get(getModelToken(UserEntity.name));
     agents = fixture.get(getModelToken(AgentEntity.name));
@@ -204,7 +190,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         email: 'owner@example.com',
         passwordHash,
         role: UserRole.USER,
-        maxAgentsAllowed: 5,
+        agentQuota: 5,
       },
       {
         _id: randomUUID(),
@@ -1618,61 +1604,31 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     expect(snap).toHaveBeenCalledWith(10.1, 106.1);
   });
 
-  it('reports user and active subscription counts only to admins', async () => {
-    const bearer = { type: 'bearer' } as const;
-    const addUser = async (status: UserStatus) => {
-      const userId = randomUUID();
-      await users.create({
-        _id: userId,
-        email: `${userId}@example.com`,
-        role: UserRole.USER,
-        status,
-      });
-      return userId;
-    };
-    const subscriptions = app.get<Model<SubscriptionEntity>>(
-      getModelToken(SubscriptionEntity.name),
-    );
-    const addPlan = (
-      userId: string,
-      plan: SubscriptionPlan,
-      status: SubscriptionStatus,
-      expiresAt: Date | null = null,
-    ) =>
-      subscriptions.create({
-        _id: randomUUID(),
-        userId,
-        plan,
-        status,
-        expiresAt,
-        maxAgentsAllowed: plan === SubscriptionPlan.FREE ? 1 : 10,
-      });
-
+  it('reports user counts and total quota only to admins', async () => {
     await setLegacyRole();
-    await addPlan(ownerId, SubscriptionPlan.FREE, SubscriptionStatus.ACTIVE);
-    await addPlan(ownerId, SubscriptionPlan.PLUS, SubscriptionStatus.PENDING);
-    await addPlan(
-      await addUser(UserStatus.ACTIVE),
-      SubscriptionPlan.PLUS,
-      SubscriptionStatus.ACTIVE,
-    );
-    await addPlan(
-      await addUser(UserStatus.SUSPENDED),
-      SubscriptionPlan.PLUS,
-      SubscriptionStatus.ACTIVE,
-    );
-    await addPlan(
-      await addUser(UserStatus.ACTIVE),
-      SubscriptionPlan.FREE,
-      SubscriptionStatus.ACTIVE,
-      new Date(0),
-    );
+    await users.create([
+      {
+        _id: randomUUID(),
+        email: 'active@example.com',
+        role: UserRole.USER,
+        agentQuota: 8,
+      },
+      {
+        _id: randomUUID(),
+        email: 'suspended@example.com',
+        role: UserRole.USER,
+        status: UserStatus.SUSPENDED,
+      },
+    ]);
     const stats = () => http().get('/admin/stats/users');
+    const bearer = { type: 'bearer' } as const;
     await stats().expect(401);
     await stats().auth(collaborator, bearer).expect(403);
-    await stats()
-      .auth(admin, bearer)
-      .expect(200, { totalUsers: 4, freeUsers: 1, plusUsers: 1 });
+    await stats().auth(admin, bearer).expect(200, {
+      totalUsers: 3,
+      activeUsers: 2,
+      totalAgentQuota: 14,
+    });
   });
 
   it('reports system-wide health and counts nodes once through an admin-only GET', async () => {
@@ -1918,7 +1874,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
   it('lists agents by scope and pauses machine access without releasing quota', async () => {
     const bearer = { type: 'bearer' } as const;
-    await users.updateOne({ _id: ownerId }, { maxAgentsAllowed: 1 });
+    await users.updateOne({ _id: ownerId }, { agentQuota: 1 });
     const entry = await provision();
     const [nodeId] = entry.managedNodes;
 
@@ -1974,14 +1930,14 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       enabledAgents: 0,
       quotaUsed: 1,
       managedNodes: 1,
-      maxAgentsAllowed: 1,
+      agentQuota: 1,
     });
     await http().get('/agents/stats').auth(otherToken, bearer).expect(200, {
       totalAgents: 0,
       enabledAgents: 0,
       quotaUsed: 0,
       managedNodes: 0,
-      maxAgentsAllowed: 1,
+      agentQuota: 1,
     });
 
     await http()
@@ -2045,7 +2001,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       role: 'USER',
       status: 'ACTIVE',
       displayName: null,
-      maxAgentsAllowed: 1,
+      agentQuota: 1,
     };
     expect(created.body).toEqual(expected);
     await http().post('/users').auth(admin, bearer).send(payload).expect(409);
@@ -2102,7 +2058,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const payload = { email: ' New-User@Example.com ', password: 'abc123' };
     await http()
       .post('/auth/register')
-      .send({ ...payload, role: 'ADMIN', maxAgentsAllowed: 10 })
+      .send({ ...payload, role: 'ADMIN', agentQuota: 10 })
       .expect(400);
     for (const invalid of ['ab123', 'abcdef', '123456']) {
       await http()
@@ -2120,7 +2076,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       displayName: null,
       role: UserRole.USER,
       status: 'ACTIVE',
-      maxAgentsAllowed: 1,
+      agentQuota: 1,
     });
     await http().post('/auth/register').send(payload).expect(409);
     const { body: tokens } = await login(email, payload.password);
@@ -2129,15 +2085,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .auth(tokens.access_token as string, { type: 'bearer' })
       .expect(200);
     expect(profile.body).toEqual({ ...body, hasLocalPassword: true });
-    const subscriptions = await http()
-      .get('/users/me/subscriptions/current')
+    await http().get('/billing/quota')
       .auth(tokens.access_token as string, { type: 'bearer' })
-      .expect(200);
-    expect(subscriptions.body.active).toMatchObject({
-      plan: SubscriptionPlan.FREE,
-      status: SubscriptionStatus.ACTIVE,
-      maxAgentsAllowed: 1,
-    });
+      .expect(200)
+      .expect(({ body }) => expect(body).toMatchObject({
+        agentQuota: 1, usedAgents: 0, availableSlots: 1, ordersHistory: [],
+      }));
     expect(sendMail).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ to: email, subject: 'Welcome to BKTraffic' }),
     );
@@ -2255,230 +2208,353 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await submitCode(code!).expect(401);
   });
 
-  it('starts Plus checkout without approval, replaces missing links and settles payment once', async () => {
+  it('creates a payOS top-up, checks ownership and credits a new user from one slot to four exactly once', async () => {
     config.payos = {
-      clientId: 'test-client-id',
-      apiKey: 'test-api-key',
-      checksumKey: 'test-checksum',
-      returnUrl: 'https://example.test/success',
-      cancelUrl: 'https://example.test/cancel',
+      clientId: 'client',
+      apiKey: 'key',
+      checksumKey: 'payment-checksum',
+      returnUrl: 'https://example.com/old-checkout?view=tiers',
+      cancelUrl: 'https://example.com/old-cancellation',
     };
-    const bearer = { type: 'bearer' } as const;
-    const { body } = await googleCallback('google-new-code').expect(200);
-    const token = body.access_token as string;
-    await http()
-      .get('/users/subscription-plans')
-      .auth(token, bearer)
-      .expect(200)
-      .expect(({ body }) =>
-        expect(body.plans).toContainEqual({
-          plan: 'PLUS',
-          maxAgentsAllowed: 10,
-          requiresApproval: false,
-          payment: {
-            provider: 'payOS',
-            amount: 2000,
-            currency: 'VND',
-            recurring: false,
-          },
-        }),
-      );
-    const requested = await http()
-      .post('/users/me/subscriptions')
-      .auth(token, bearer)
-      .send({ plan: 'PLUS' })
-      .expect(202);
-    expect(requested.body).toMatchObject({
-      status: 'AWAITING_PAYMENT',
-      maxAgentsAllowed: 1,
-    });
-    const retried = await http()
-      .post('/users/me/subscriptions')
-      .auth(token, bearer)
-      .send({ plan: 'PLUS' })
-      .expect(202);
-    expect(retried.body).toEqual(requested.body);
-    const subscriptionId = requested.body.subscriptionId as string;
-    const path = `/users/me/subscriptions/${subscriptionId}`;
-    const sync = () =>
-      http()
-        .post(path + '/payment/sync')
-        .auth(token, bearer);
-    await sync().expect(409);
-    await http()
-      .post(`/users/subscription-requests/${subscriptionId}/approve`)
-      .auth(admin, bearer)
-      .expect(404);
-
-    let orderCode: number | undefined;
-    let paid = false;
-    let lookupByLinkIdOnly = false;
-    let amount = 2000;
-    let failCreation = true;
-    const attemptedCodes: number[] = [];
-    const creationStarted = Promise.withResolvers<void>();
-    const allowCreation = Promise.withResolvers<void>();
-    const linkId = (code: number) => code.toString(16).padStart(32, '0');
-    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
-      if (init?.method === 'POST') {
-        if (typeof init.body !== 'string')
-          throw new Error('Expected a JSON checkout request.');
-        const submitted = JSON.parse(init.body) as {
+    config.agentSlotPriceVnd = 2000;
+    type Link = {
+      id: string;
+      orderCode: number;
+      amount: number;
+      status: string;
+      amountPaid: number;
+      amountRemaining: number;
+    };
+    const links = new Map<number, Link>();
+    const paymentResponse = (
+      data: Record<string, string | number>,
+      invalidSignature = false,
+    ) => {
+      const fields = Object.keys(data)
+        .sort()
+        .map((key) => `${key}=${data[key]}`)
+        .join('&');
+      const signature = invalidSignature
+        ? '0'.repeat(64)
+        : createHmac('sha256', config.payos!.checksumKey)
+            .update(fields)
+            .digest('hex');
+      return Response.json({ code: '00', data, signature });
+    };
+    let invalidLookupSignature = false;
+    const fetchPayos = vi.fn(async (url: string, init?: RequestInit) => {
+      const { pathname } = new URL(url);
+      if (pathname === '/v2/payment-requests' && init?.method === 'POST') {
+        const body = JSON.parse(init.body as string) as {
           orderCode: number;
           amount: number;
+          expiredAt: number;
+          returnUrl: string;
+          cancelUrl: string;
           signature: string;
         };
-        attemptedCodes.push(submitted.orderCode);
-        expect(submitted.amount).toBe(2000);
-        expect(submitted.signature).toMatch(/^[a-f\d]{64}$/);
-        if (failCreation) {
-          failCreation = false;
-          return new Response(null, { status: 502 });
-        }
-        creationStarted.resolve();
-        await allowCreation.promise;
-        orderCode = submitted.orderCode;
-        return Response.json({
-          code: '00',
-          data: {
-            paymentLinkId: linkId(orderCode),
-            orderCode,
-            amount: 2000,
-            currency: 'VND',
-          },
+        expect(body.expiredAt).toBeGreaterThan(
+          Math.floor(Date.now() / 1000) + 895,
+        );
+        expect(body.expiredAt).toBeLessThanOrEqual(
+          Math.floor(Date.now() / 1000) + 900,
+        );
+        expect(body.returnUrl).toBe('https://example.com/console/billing');
+        expect(body.cancelUrl).toBe('https://example.com/console/billing');
+        expect(body.signature).toMatch(/^[a-f0-9]{64}$/);
+        const id = randomBytes(16).toString('hex');
+        links.set(body.orderCode, {
+          id,
+          orderCode: body.orderCode,
+          amount: body.amount,
+          status: 'PENDING',
+          amountPaid: 0,
+          amountRemaining: body.amount,
+        });
+        return paymentResponse({
+          orderCode: body.orderCode,
+          amount: body.amount,
+          currency: 'VND',
+          paymentLinkId: id,
+          checkoutUrl: `https://pay.payos.vn/web/${id}`,
         });
       }
-      const lookupId = orderCode &&
-        (lookupByLinkIdOnly ? linkId(orderCode) : orderCode.toString());
-      if (!lookupId || !input.endsWith('/' + lookupId)) {
-        return Response.json({ code: '101', data: null }, { status: 400 });
-      }
-      return Response.json({
-        code: '00',
-        data: {
-          id: linkId(orderCode),
-          orderCode,
-          amount,
-          amountPaid: paid ? amount : 0,
-          amountRemaining: paid ? 0 : amount,
-          status: paid ? 'PAID' : 'PENDING',
-        },
-      });
+      const [, , , key, action] = pathname.split('/');
+      const link =
+        links.get(Number(key)) ??
+        [...links.values()].find(({ id }) => id === key);
+      if (!link) return Response.json({ code: '101' });
+      if (action === 'cancel' && link.status === 'PENDING')
+        link.status = 'CANCELLED';
+      return paymentResponse(link, invalidLookupSignature);
     });
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', fetchPayos);
+    const bearer = { type: 'bearer' } as const;
+    const payer = await http()
+      .post('/auth/register')
+      .send({ email: 'payer@example.com', password: 'abc123' })
+      .expect(201);
+    expect(payer.body.agentQuota).toBe(1);
+    const payerId = payer.body.userId as string;
+    const payerTokens = await login('payer@example.com', 'abc123');
+    const payerToken = payerTokens.body.access_token as string;
+    await provision(payerToken);
+    const create = (quantity: unknown) =>
+      http()
+        .post('/billing/orders')
+        .auth(payerToken, bearer)
+        .send({ quantity });
+    await create(0).expect(400);
+    await create(1.2).expect(400);
+    await create(51).expect(400);
+    await create('2').expect(400);
+    expect(fetchPayos).not.toHaveBeenCalled();
 
-    const checkout = (key?: string) => {
-      const operation = http()
-        .post(path + '/checkout')
-        .auth(token, bearer);
-      return key ? operation.set('Idempotency-Key', key) : operation;
-    };
-    await checkout().expect(502);
-    const inFlight = checkout('repeatable')
-      .expect(200)
-      .then((reply) => reply);
-    try {
-      await Promise.race([creationStarted.promise, inFlight]);
-      for (const key of [undefined, 'repeatable', 'parallel']) {
-        await checkout(key)
-          .expect(409)
-          .expect(({ body }) => {
-            expect(body.message).toBe('Checkout is already in progress');
-          });
-      }
-    } finally {
-      allowCreation.resolve();
-      await inFlight;
-    }
-    const original = (await inFlight).body;
-    expect(attemptedCodes).toEqual([original.orderCode, original.orderCode]);
-    expect(original).toMatchObject({
+    const { body } = await create(3).expect(201);
+    const orderCode = body.orderCode as number;
+    const link = links.get(orderCode)!;
+    expect(body).toMatchObject({
+      orderId: expect.any(String),
       orderCode,
-      amount: 2000,
-      checkoutUrl: `https://pay.payos.vn/web/${linkId(orderCode!)}`,
+      quantity: 3,
+      unitPrice: 2000,
+      totalAmount: 6000,
+      status: 'PENDING_PAYMENT',
+      checkoutUrl: `https://pay.payos.vn/web/${link.id}`,
     });
-    const current = await http()
-      .get('/users/me/subscriptions/current')
-      .auth(token, bearer)
-      .expect(200);
-    expect(current.body).toMatchObject({
-      active: { plan: SubscriptionPlan.FREE, maxAgentsAllowed: 1 },
-      pending: {
-        subscriptionId,
-        status: 'AWAITING_PAYMENT',
-        paymentOrderCode: orderCode,
-      },
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 1,
     });
-    for (const key of ['repeatable', 'another-key']) {
-      expect((await checkout(key).expect(200)).body).toEqual(original);
-    }
-    expect(attemptedCodes).toHaveLength(2);
-    lookupByLinkIdOnly = true;
-    expect((await checkout('repeatable').expect(200)).body).toEqual(original);
-    expect(attemptedCodes).toHaveLength(2);
-
-    // The previously returned URL can disappear at payOS, even for the same idempotency key.
-    orderCode = undefined;
-    const recovered = (await checkout('repeatable').expect(200)).body;
-    expect(recovered.orderCode).not.toBe(original.orderCode);
-    expect(recovered.checkoutUrl).not.toBe(original.checkoutUrl);
-    expect(attemptedCodes).toEqual([
-      original.orderCode,
-      original.orderCode,
-      recovered.orderCode,
-    ]);
-
-    await provision(token);
     await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ paths: [firstPath] })
-      .expect(403);
+      .delete('/users/me')
+      .auth(payerToken, bearer)
+      .expect(409)
+      .expect(({ body }) => expect(body.code).toBe('PENDING_QUOTA_ORDERS'));
+    await http()
+      .delete(`/users/${payerId}`)
+      .auth(admin, bearer)
+      .expect(409)
+      .expect(({ body }) => expect(body.code).toBe('PENDING_QUOTA_ORDERS'));
+
+    const path = `/billing/orders/${orderCode}`;
+    const other = await http()
+      .post('/auth/register')
+      .send({
+        email: 'another@example.com',
+        password: 'abc123',
+      })
+      .expect(201);
+    const { body: otherTokens } = await login(
+      other.body.email as string,
+      'abc123',
+    );
+    await http()
+      .post(path + '/sync')
+      .auth(otherTokens.access_token as string, bearer)
+      .expect(404);
+    await http()
+      .post(path + '/cancel')
+      .auth(otherTokens.access_token as string, bearer)
+      .expect(404);
 
     const webhook = (amount: number, invalidSignature = false) => {
-      const paymentLinkId = linkId(orderCode!);
       const data = {
         amount,
         code: '00',
         currency: 'VND',
         orderCode,
-        paymentLinkId,
+        paymentLinkId: link.id,
       };
-      const signature = createHmac('sha256', config.payos!.checksumKey)
-        .update(
-          `amount=${amount}&code=00&currency=VND&orderCode=${orderCode}&paymentLinkId=${paymentLinkId}`,
-        )
-        .digest('hex');
-      return http()
-        .post('/payments/payos/webhook')
-        .send({
-          data,
-          signature: invalidSignature ? '0'.repeat(64) : signature,
-        });
+      const fields = Object.entries(data)
+        .map(([key, value]) => `${key}=${value}`)
+        .sort()
+        .join('&');
+      const signature = invalidSignature
+        ? '0'.repeat(64)
+        : createHmac('sha256', config.payos!.checksumKey)
+            .update(fields)
+            .digest('hex');
+      return http().post('/billing/webhook/payos').send({ data, signature });
     };
-    await webhook(2000, true).expect(401);
-    await webhook(1000).expect(400);
-    await webhook(2000).expect(503);
-    paid = true;
-    amount = 1000;
+    await webhook(6000, true).expect(401);
+    await webhook(2000).expect(400);
+    await webhook(6000).expect(502);
+
+    Object.assign(link, {
+      status: 'PAID',
+      amountPaid: 6000,
+      amountRemaining: 0,
+    });
+    const sync = () =>
+      http()
+        .post(path + '/sync')
+        .auth(payerToken, bearer);
+    invalidLookupSignature = true;
     await sync().expect(502);
-    await webhook(2000).expect(502);
-    amount = 2000;
-    await sync()
-      .expect(200)
-      .expect(({ body }) =>
-        expect(body).toMatchObject({ status: 'ACTIVE', paymentStatus: 'PAID' }),
-      );
-    await webhook(2000).expect(200);
-    await webhook(2000).expect(200);
-    await checkout('repeatable').expect(409);
-    await provision(token);
-    const audit = app.get<Model<AuditLogEntity>>(
+    invalidLookupSignature = false;
+    const audit = app.get(AuditService);
+    const failSettlement = vi
+      .spyOn(audit, 'append')
+      .mockRejectedValueOnce(new Error('settlement audit failed'));
+    await sync().expect(500);
+    failSettlement.mockRestore();
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 1,
+    });
+    const orders = app.get<Model<QuotaOrderEntity>>(
+      getModelToken(QuotaOrderEntity.name),
+    );
+    expect(await orders.findOne({ orderCode }).lean()).toMatchObject({
+      status: 'PENDING_PAYMENT',
+    });
+
+    await Promise.all([
+      webhook(6000).expect(200),
+      sync().expect(200),
+      webhook(6000).expect(200),
+    ]);
+    expect(await users.findById(payerId).lean()).toMatchObject({
+      agentQuota: 4,
+    });
+    const auditRecords = app.get<Model<AuditLogEntity>>(
       getModelToken(AuditLogEntity.name),
     );
     expect(
-      await audit.countDocuments({ action: 'SUBSCRIPTION_PAYMENT_CONFIRMED' }),
+      await auditRecords.countDocuments({ action: 'AGENT_QUOTA_PURCHASED' }),
     ).toBe(1);
+    expect(await orders.findOne({ orderCode }).lean()).toMatchObject({
+      status: 'PAID',
+      paidAt: expect.any(Date),
+    });
+
+    await http()
+      .get('/users/me')
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) => expect(body.agentQuota).toBe(4));
+    await http()
+      .get('/agents/stats')
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ agentQuota: 4, quotaUsed: 1 }),
+      );
+
+    const cancelled = (await create(2).expect(201)).body.orderCode as number;
+    await http()
+      .post(`/billing/orders/${cancelled}/cancel`)
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'CANCELLED', checkoutUrl: null }),
+      );
+    expect(links.get(cancelled)?.status).toBe('CANCELLED');
+    const expired = (await create(1).expect(201)).body.orderCode as number;
+    await orders.updateOne(
+      { orderCode: expired },
+      { $set: { expiresAt: new Date(0) } },
+    );
+    await http()
+      .post(`/billing/orders/${expired}/sync`)
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'EXPIRED', checkoutUrl: null }),
+      );
+    await http()
+      .get('/billing/quota')
+      .auth(payerToken, bearer)
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          agentQuota: 4,
+          usedAgents: 1,
+          availableSlots: 3,
+          unitPrice: 2000,
+          ordersHistory: [
+            { orderCode: expired, status: 'EXPIRED' },
+            { orderCode: cancelled, status: 'CANCELLED' },
+            { orderCode, status: 'PAID' },
+          ],
+        }),
+      );
+    await http().delete('/users/me').auth(payerToken, bearer).expect(204);
+  });
+
+  it('paginates quota orders with at most 50 per page', async () => {
+    const orders = app.get<Model<QuotaOrderEntity>>(
+      getModelToken(QuotaOrderEntity.name),
+    );
+    await orders.insertMany(
+      Array.from({ length: 52 }, (_, index) => ({
+        _id: randomUUID(),
+        orderCode: index + 1,
+        userId: ownerId,
+        quantity: 1,
+        unitPrice: 1000,
+        totalAmount: 1000,
+        status: 'EXPIRED',
+        expiresAt: new Date(),
+      })),
+    );
+    const quota = () =>
+      http().get('/billing/quota').auth(collaborator, { type: 'bearer' });
+    const page = (await quota().expect(200)).body;
+    expect(page.ordersHistory).toHaveLength(50);
+    expect(page.ordersHistory[0].orderCode).toBe(52);
+    expect(page.nextCursor).toBe('3');
+    const next = (
+      await quota()
+        .query({ before: page.nextCursor as string })
+        .expect(200)
+    ).body;
+    expect(next).toMatchObject({
+      nextCursor: null,
+      ordersHistory: [{ orderCode: 2 }, { orderCode: 1 }],
+    });
+    await quota().query({ before: 'invalid' }).expect(400);
+  });
+
+  it('counts drafts, private agents and paused agents toward quota and excludes revoked agents', async () => {
+    await users.updateOne({ _id: ownerId }, { agentQuota: 1 });
+    const bearer = { type: 'bearer' } as const;
+    const draft = (name: string) =>
+      http()
+        .post('/agents')
+        .auth(collaborator, bearer)
+        .send({ name, flMode: 'PRIVATE' });
+    const { body } = await draft('First private agent').expect(201);
+    await draft('Second private agent')
+      .expect(403)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          code: 'AGENT_QUOTA_EXCEEDED',
+          usedAgents: 1,
+          agentQuota: 1,
+        }),
+      );
+    for (const status of [
+      AgentStatus.ONLINE,
+      AgentStatus.OFFLINE,
+      AgentStatus.PAUSED,
+    ]) {
+      await agents.updateOne(
+        { _id: body.agentId as string },
+        { $set: { status } },
+      );
+      await http()
+        .get('/billing/quota')
+        .auth(collaborator, bearer)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ usedAgents: 1, availableSlots: 0 }),
+        );
+    }
+    await agents.updateOne(
+      { _id: body.agentId as string },
+      { $set: { status: AgentStatus.REVOKED } },
+    );
+    await draft('New private agent').expect(201);
   });
 
   it('normalizes login email and validates the simple HTTP DTOs', async () => {
@@ -2496,17 +2572,17 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .query({ code: 'test', state: 'short' })
       .expect(400);
     await http()
-      .get('/users/free-tier-requests')
+      .get('/users')
       .auth(admin, { type: 'bearer' })
       .query({ after: 'invalid' })
       .expect(400);
     await http()
-      .get('/users/free-tier-requests')
+      .get('/users')
       .auth(admin, { type: 'bearer' })
       .query({ after: ownerId, extra: 'unexpected' })
       .expect(400);
     await http()
-      .get('/users/free-tier-requests')
+      .get('/users')
       .auth(admin, { type: 'bearer' })
       .query({ after: ownerId })
       .expect(200);
@@ -2523,7 +2599,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   });
 
   it('serializes quota checks and stores only a SHA-256 digest of each agent key', async () => {
-    await users.updateOne({ _id: ownerId }, { maxAgentsAllowed: 1 });
+    await users.updateOne({ _id: ownerId }, { agentQuota: 1 });
     const responses = await Promise.all([
       http()
         .post('/agents')
@@ -2746,7 +2822,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     }
   });
 
-  it('provisions Free once and sends one welcome email on concurrent Google callbacks', async () => {
+  it('starts with one slot and sends one welcome email on concurrent Google callbacks', async () => {
     const [callback] = await Promise.all([
       googleCallback('google-new-code').expect(200),
       googleCallback('google-new-code').expect(200),
@@ -2761,27 +2837,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       googleSubject: '555555555',
       role: UserRole.USER,
       status: 'ACTIVE',
-      maxAgentsAllowed: 1,
+      agentQuota: 1,
     });
     expect(await users.countDocuments({ email: user.email })).toBe(1);
     const token = callback.body.access_token as string;
-    const current = await http()
-      .get('/users/me/subscriptions/current')
-      .auth(token, { type: 'bearer' })
-      .expect(200);
-    expect(current.body.active).toMatchObject({
-      plan: 'FREE',
-      status: 'ACTIVE',
-      maxAgentsAllowed: 1,
-    });
-    const enrollment = await http()
-      .post('/users/me/enroll-free-tier')
-      .auth(token, { type: 'bearer' })
-      .expect(202);
-    expect(enrollment.body).toMatchObject({
-      status: 'ACTIVE',
-      subscriptionId: current.body.active.subscriptionId,
-    });
+    await http().get('/billing/quota').auth(token, { type: 'bearer' }).expect(200)
+      .expect(({ body }) => expect(body).toMatchObject({ agentQuota: 1, ordersHistory: [] }));
     expect(sendMail).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ to: user.email, subject: 'Welcome to BKTraffic' }),
     );
@@ -2793,466 +2854,85 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await login('owner@example.com');
   });
 
-  it('activates Free once for concurrent enrollments with a legacy request', async () => {
-    const legacyEmail = 'legacy-free@example.com';
-    const user = await users.create({
-      _id: randomUUID(),
-      email: legacyEmail,
-      role: UserRole.USER,
-      passwordHash: await hash(password),
-    });
-    const subscriptions = app.get<Model<SubscriptionEntity>>(
-      getModelToken(SubscriptionEntity.name),
-    );
-    const legacy = await subscriptions.create({
-      _id: randomUUID(),
-      userId: user._id,
-      plan: SubscriptionPlan.FREE,
-      status: SubscriptionStatus.PENDING,
-      maxAgentsAllowed: 1,
-    });
-    const token = (await login(legacyEmail)).body.access_token as string;
-    const bearer = { type: 'bearer' } as const;
-    const enroll = () =>
-      http().post('/users/me/enroll-free-tier').auth(token, bearer);
-    await http().post('/users/me/enroll-free-tier').expect(401);
-    await http().get('/users/free-tier-requests').auth(admin, bearer).expect(404);
-
-    const responses = await Promise.all([enroll().expect(202), enroll().expect(202)]);
-    expect(responses[0].body).toMatchObject({
-      plan: 'FREE',
-      status: 'ACTIVE',
-      maxAgentsAllowed: 1,
-    });
-    expect(responses[1].body).toEqual(responses[0].body);
-    expect(
-      (await subscriptions.findById(legacy._id).lean().orFail()).status,
-    ).toBe(SubscriptionStatus.SUPERSEDED);
-    await vi.waitFor(() =>
-      expect(sendMail).toHaveBeenCalledExactlyOnceWith({
-        to: user.email,
-        subject: 'Welcome to BKTraffic Control Plane - Free Tier Activated',
-        text: expect.stringContaining('Edge agent quota: 1'),
-        html: expect.stringContaining('Your Free Tier plan is active'),
-      }),
-    );
-    const logs = app.get<Model<AuditLogEntity>>(getModelToken(AuditLogEntity.name));
-    expect(
-      await logs.countDocuments({
-        actorId: user._id,
-        targetId: user._id,
-        action: 'FREE_TIER_ENROLLED',
-      }),
-    ).toBe(1);
-    await provision(token);
-    await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ paths: [firstPath] })
-      .expect(403);
-  });
-
-  it('upgrades Free to Plus without stacking, then cancels the active package', async () => {
-    // Exercise all ten quota slots without reaching the independent request rate limit.
-    const increment = rateLimiter.increment.bind(rateLimiter);
-    vi.spyOn(rateLimiter, 'increment').mockImplementation(
-      (key, ttl, limit, blockDuration, name) =>
-        increment(key, ttl, Math.max(limit, 20), blockDuration, name),
-    );
-    config.payos = {
-      clientId: 'test-client-id',
-      apiKey: 'test-api-key',
-      checksumKey: 'test-checksum',
-      returnUrl: 'https://example.test/success',
-      cancelUrl: 'https://example.test/cancel',
-    };
-    const paymentLinkId = '1'.repeat(32);
-    let orderCode: number;
-    let paid = false;
-    let cancelled = false;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: string, init?: RequestInit) => {
-        if (input.endsWith('/cancel')) cancelled = true;
-        if (init?.method === 'POST' && !cancelled) {
-          orderCode = (JSON.parse(init.body as string) as { orderCode: number })
-            .orderCode;
-          return Response.json({
-            code: '00',
-            data: { orderCode, amount: 2000, currency: 'VND', paymentLinkId },
-          });
-        }
-        return Response.json({
-          code: '00',
-          data: {
-            id: paymentLinkId,
-            orderCode,
-            amount: 2000,
-            amountPaid: paid ? 2000 : 0,
-            amountRemaining: paid ? 0 : 2000,
-            status: cancelled ? 'CANCELLED' : paid ? 'PAID' : 'PENDING',
-          },
-        });
-      }),
-    );
-    const callback = await googleCallback('google-new-code').expect(200);
-    const token = callback.body.access_token as string;
-    const bearer = { type: 'bearer' } as const;
-    const requestPlan = (plan: string) =>
-      http().post('/users/me/subscriptions').auth(token, bearer).send({ plan });
-    const approve = (id: string) =>
-      http()
-        .post(`/users/subscription-requests/${id}/approve`)
-        .auth(admin, bearer);
-    const cancel = (id: string, as = token) =>
-      http().delete(`/users/me/subscriptions/${id}`).auth(as, bearer);
-    await requestPlan('UNKNOWN').expect(400);
-
-    const free = await requestPlan('FREE').expect(202);
-    expect(free.body.status).toBe('ACTIVE');
-    const freeId = free.body.subscriptionId as string;
-    const firstAgent = await provision(token);
-
-    const withdrawn = await requestPlan('PLUS').expect(202);
-    const withdrawnId = withdrawn.body.subscriptionId as string;
-    await http()
-      .post(`/users/me/subscriptions/${withdrawnId}/checkout`)
-      .auth(token, bearer)
-      .expect(200);
-    await cancel(withdrawnId)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          status: 'CANCELLED',
-          maxAgentsAllowed: 1,
-        });
-      });
-    expect(cancelled).toBe(true);
-    cancelled = false;
-    await approve(withdrawnId).expect(404);
-    await http()
-      .get('/users/me/subscriptions/current')
-      .auth(token, bearer)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          active: { subscriptionId: freeId },
-          pending: null,
-        });
-      });
-
-    const plus = await requestPlan('PLUS').expect(202);
-    const plusId = plus.body.subscriptionId as string;
-    expect(plus.body).toMatchObject({
-      plan: 'PLUS',
-      status: 'AWAITING_PAYMENT',
-      maxAgentsAllowed: 1,
-    });
-    await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ paths: [firstPath] })
-      .expect(403);
-    await approve(plusId).expect(404);
-    await http()
-      .post(`/users/me/subscriptions/${plusId}/checkout`)
-      .auth(token, bearer)
-      .expect(200);
-    paid = true;
-    await http()
-      .post(`/users/me/subscriptions/${plusId}/payment/sync`)
-      .auth(token, bearer)
-      .expect(200)
-      .expect(({ body }) =>
-        expect(body).toMatchObject({ status: 'ACTIVE', paymentStatus: 'PAID' }),
-      );
-
-    const subscriptions = app.get<Model<SubscriptionEntity>>(
-      getModelToken(SubscriptionEntity.name),
-    );
-    expect(await subscriptions.findById(freeId).lean()).toMatchObject({
-      status: 'SUPERSEDED',
-    });
-    expect(await subscriptions.findById(plusId).lean()).toMatchObject({
-      expiresAt: null,
-      status: 'ACTIVE',
-    });
-    const newer = await provision(token);
-    for (let active = 2; active < 10; active++) await provision(token);
-    await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ paths: [firstPath] })
-      .expect(403);
-
-    await cancel(plusId, collaborator).expect(404);
-    const flServer = await registerFlServer('Quota test');
-    const servers = app.get<Model<FlServerEntity>>(
-      getModelToken(FlServerEntity.name),
-    );
-    await servers.updateOne(
-      { _id: flServer.serverId },
-      {
-        $set: {
-          training_enabled: true,
-          admissionMode: 'MANUAL',
-          accessPolicy: 'WHITELIST',
-          grantedAgentIds: [firstAgent.agentId, newer.agentId],
-          whitelistedAgentIds: [firstAgent.agentId, newer.agentId],
-        },
-      },
-    );
-    await agents.updateOne(
-      { _id: newer.agentId },
-      { $set: { flTrainingAllowed: true } },
-    );
-    vi.spyOn(app.get(AuditService), 'append').mockRejectedValueOnce(
-      new Error('subscription cancellation audit failure'),
-    );
-    await cancel(plusId).expect(500);
-    expect(await subscriptions.findById(plusId).lean()).toMatchObject({
-      status: 'ACTIVE',
-    });
-    expect(await agents.findById(newer.agentId).lean()).toMatchObject({
-      flMode: 'PUBLIC',
-    });
-    await cancel(plusId)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          status: 'CANCELLED',
-          maxAgentsAllowed: 1,
-          active: { plan: 'FREE', status: 'ACTIVE', maxAgentsAllowed: 1 },
-        });
-      });
-    await cancel(plusId).expect(200);
-    expect(await agents.findById(firstAgent.agentId).lean()).toMatchObject({
-      flMode: 'PUBLIC',
-    });
-    expect(
-      await agents
-        .findById(newer.agentId)
-        .select('flMode privateByPlanQuota flTrainingAllowed')
-        .lean(),
-    ).toMatchObject({
-      flMode: 'PRIVATE',
-      flTrainingAllowed: false,
-      privateByPlanQuota: true,
-    });
-    expect(await servers.findById(flServer.serverId).lean()).toMatchObject({
-      grantedAgentIds: [firstAgent.agentId],
-      whitelistedAgentIds: [firstAgent.agentId],
-    });
-    await http()
-      .post(`/internal/fl/servers/${flServer.serverId}/agents/verify`)
-      .auth(flServer.apiKey, bearer)
-      .send({ apiKey: newer.apiKey })
-      .expect(403)
-      .expect(({ body }) => {
-        expect(body.code).toBe('AGENT_PRIVATE_MODE');
-      });
-    await http()
-      .get('/api/agents/me/topology')
-      .set('x-api-key', newer.apiKey)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({ flMode: 'PRIVATE', fl_servers: [] });
-      });
-    await http()
-      .post('/nodes/observations')
-      .set('x-api-key', newer.apiKey)
-      .send({
-        observations: [
-          {
-            nodeId: newer.managedNodes[0],
-            observedSpeed: 20,
-            bucketStart: '2026-01-01T00:00:00Z',
-            validUntil: '2026-01-01T00:15:00Z',
-          },
-        ],
-      })
-      .expect(403);
-    await http()
-      .patch(`/agents/${newer.agentId}/config`)
-      .auth(token, bearer)
-      .send({ flMode: 'PUBLIC' })
-      .expect(403)
-      .expect(({ body }) => {
-        expect(body.message).toBe(
-          'Public agent quota exceeded for current plan',
-        );
-      });
-    await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ name: 'Local draft', flMode: 'PRIVATE' })
-      .expect(201);
-    await http()
-      .get('/agents/stats')
-      .auth(token, bearer)
-      .expect(200)
-      .expect(({ body }) => {
-        expect(body).toMatchObject({
-          quotaUsed: 1,
-          totalAgents: 11,
-          maxAgentsAllowed: 1,
-        });
-      });
-    await http()
-      .post('/agents')
-      .auth(token, bearer)
-      .send({ paths: [firstPath] })
-      .expect(403);
-    await register(firstAgent).expect(200);
-    const history = await http()
-      .get('/users/me/subscriptions')
-      .auth(token, bearer)
-      .expect(200);
-    expect(history.body.subscriptions).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          subscriptionId: freeId,
-          status: 'SUPERSEDED',
-        }),
-        expect.objectContaining({
-          subscriptionId: withdrawnId,
-          status: 'CANCELLED',
-        }),
-        expect.objectContaining({
-          subscriptionId: plusId,
-          status: 'CANCELLED',
-          endedAt: expect.any(String),
-        }),
-      ]),
-    );
-    const newFree = await requestPlan('FREE').expect(202);
-    expect(newFree.body).toMatchObject({
-      status: 'ACTIVE',
-      maxAgentsAllowed: 1,
-    });
-    await cancel(newFree.body.subscriptionId as string).expect(409);
-
-    await http()
-      .patch(`/agents/${firstAgent.agentId}/config`)
-      .auth(token, bearer)
-      .send({ flMode: 'PRIVATE' })
-      .expect(200);
-    await http()
-      .patch(`/agents/${newer.agentId}/config`)
-      .auth(token, bearer)
-      .send({ flMode: 'PUBLIC' })
-      .expect(200);
-    expect(await agents.findById(newer.agentId).lean()).not.toHaveProperty(
-      'privateByPlanQuota',
-    );
-  });
-
-  it('expires a paid plan and restores Free without ending the pending request', async () => {
-    const subscriptions = app.get<Model<SubscriptionEntity>>(
-      getModelToken(SubscriptionEntity.name),
-    );
-    const id = randomUUID();
-    const pending = randomUUID();
-    await users.updateOne({ _id: ownerId }, { $set: { maxAgentsAllowed: 10 } });
-    await subscriptions.create([
-      {
-        _id: id,
-        userId: ownerId,
-        plan: 'PLUS',
-        status: 'ACTIVE',
-        maxAgentsAllowed: 10,
-        expiresAt: new Date(0),
-      },
-      {
-        _id: pending,
-        userId: ownerId,
-        plan: 'FREE',
-        status: 'PENDING',
-        maxAgentsAllowed: 1,
-      },
-    ]);
-    const newer = await provision();
-    const older = await provision();
-    await storage.query(
-      "UPDATE agents SET document = jsonb_set(document, '{createdAt}', $2::jsonb) WHERE id = $1",
-      [older.agentId, json(new Date(0))],
-    );
-    await app.get(SubscriptionsService).expirePaidSubscriptions();
-    expect(await subscriptions.findById(id).lean()).toMatchObject({
-      status: 'EXPIRED',
-    });
-    expect(await subscriptions.findById(pending).lean()).toMatchObject({
-      status: 'PENDING',
-    });
-    expect(
-      await subscriptions.findOne({ userId: ownerId, status: 'ACTIVE' }).lean(),
-    ).toMatchObject({ plan: 'FREE' });
-    expect(await users.findById(ownerId).lean()).toMatchObject({
-      maxAgentsAllowed: 1,
-    });
-    expect(await agents.findById(newer.agentId).lean()).toMatchObject({
-      flMode: 'PRIVATE',
-    });
-    expect(await agents.findById(older.agentId).lean()).toMatchObject({
-      flMode: 'PUBLIC',
-    });
-  });
-
-  it('repairs quota-zero accounts and cancels all prior subscription history on migration', async () => {
-    const subscriptions = app.get<Model<SubscriptionEntity>>(
-      getModelToken(SubscriptionEntity.name),
-    );
-    const old = await provision();
-    const excess = await provision();
-    const unchanged = (await users.findOne({ role: 'ADMIN' }).orFail())._id;
-    await users.updateOne(
-      { _id: unchanged },
-      { $set: { maxAgentsAllowed: 5 } },
-    );
-    await users.updateOne({ _id: ownerId }, { $set: { maxAgentsAllowed: 0 } });
-    const history = [
-      'REJECTED',
-      'SUPERSEDED',
-      'CANCELLED',
-      'ACTIVE',
-      'PENDING',
-    ].map((status) => ({
+  it('archives historical checkouts without assigning an inferred slot quantity', async () => {
+    const orderCode = 140737488355528;
+    const oldCheckout = {
       _id: randomUUID(),
       userId: ownerId,
-      plan: 'PLUS',
-      status,
-      maxAgentsAllowed: 10,
-    }));
-    await subscriptions.create(history);
-    await storage.query('DROP INDEX subscriptions_paid_expiry');
-    await storage.query('DELETE FROM bktraffic_schema WHERE version = 3');
+      plan: 'historical',
+      status: 'AWAITING_PAYMENT',
+      paymentOrderCode: { $numberLong: String(orderCode) },
+      paymentLinkExpiresAt: new Date(Date.now() + 60000),
+    };
+    await storage.query(`
+      DROP TABLE quota_orders;
+      ALTER SEQUENCE quota_payment_order_code RENAME TO subscription_payment_order_code;
+      DELETE FROM bktraffic_schema WHERE version IN (5, 6);
+      CREATE TABLE subscriptions (id text PRIMARY KEY, document jsonb NOT NULL);
+    `);
+    await storage.query(
+      "UPDATE users SET document = (document - 'agentQuota') || $2::jsonb WHERE id = $1",
+      [
+        ownerId,
+        json({ maxAgentsAllowed: 5, plan: 'historical', tier: 'historical' }),
+      ],
+    );
+    await storage.query('INSERT INTO subscriptions VALUES ($1, $2)', [
+      oldCheckout._id,
+      json(oldCheckout),
+    ]);
+    await storage.initialize();
+    const profile = await users.findById(ownerId).lean().orFail();
+    expect(profile).toMatchObject({ agentQuota: 5 });
+    for (const legacyField of ['maxAgentsAllowed', 'plan', 'tier']) {
+      expect(profile).not.toHaveProperty(legacyField);
+    }
+    const orders = app.get<Model<QuotaOrderEntity>>(
+      getModelToken(QuotaOrderEntity.name),
+    );
+    expect(await orders.countDocuments()).toBe(0);
+    expect(await storage.query('SELECT id FROM legacy_subscriptions')).toEqual([
+      { id: oldCheckout._id },
+    ]);
+    const [{ code }] = await storage.query<{ code: string }>(
+      "SELECT nextval('quota_payment_order_code') AS code",
+    );
+    expect(Number(code)).toBeGreaterThan(orderCode);
+
+    // An installation that already ran version 5 can have a converted pending order.
+    const converted = await orders.create({
+      _id: oldCheckout._id,
+      orderCode,
+      userId: ownerId,
+      quantity: 5,
+      totalAmount: 2000,
+      unitPrice: 400,
+      status: 'PENDING_PAYMENT',
+      expiresAt: oldCheckout.paymentLinkExpiresAt,
+    });
+    const directOrder = await orders.create({
+      _id: randomUUID(),
+      orderCode: Number(code),
+      userId: ownerId,
+      quantity: 3,
+      totalAmount: 6000,
+      unitPrice: 2000,
+      status: 'PENDING_PAYMENT',
+      expiresAt: oldCheckout.paymentLinkExpiresAt,
+    });
+    await storage.query('DELETE FROM bktraffic_schema WHERE version = 6');
     await storage.initialize();
     await storage.initialize();
+    expect((await orders.find().lean()).map(({ _id }) => _id)).toEqual([
+      directOrder._id,
+    ]);
+    expect(
+      await storage.query(
+        "SELECT id FROM mongo_archive WHERE collection = 'quota_orders_from_legacy_checkouts'",
+      ),
+    ).toEqual([{ id: converted._id }]);
     expect(await users.findById(ownerId).lean()).toMatchObject({
-      maxAgentsAllowed: 1,
-    });
-    expect(await users.findById(unchanged).lean()).toMatchObject({
-      maxAgentsAllowed: 5,
-    });
-    expect(
-      await subscriptions.countDocuments({
-        userId: ownerId,
-        status: 'CANCELLED',
-      }),
-    ).toBe(history.length);
-    expect(
-      await subscriptions.countDocuments({
-        userId: ownerId,
-        status: 'ACTIVE',
-        plan: 'FREE',
-      }),
-    ).toBe(1);
-    expect(await agents.findById(old.agentId).lean()).toMatchObject({
-      flMode: 'PUBLIC',
-    });
-    expect(await agents.findById(excess.agentId).lean()).toMatchObject({
-      flMode: 'PRIVATE',
-      privateByPlanQuota: true,
+      agentQuota: 5,
     });
   });
 
@@ -3263,7 +2943,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       role: UserRole.USER,
       email: 'google@example.com',
       googleSubject: '123456789',
-      maxAgentsAllowed: 5,
+      agentQuota: 5,
     });
     const callback = await googleCallback('google-test-code').expect(200);
     expect(refreshCookie(callback.headers)).toContain('HttpOnly');
@@ -3272,7 +2952,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .get('/users/me')
       .auth(token, { type: 'bearer' })
       .expect(200);
-    expect(profile.body).toMatchObject({ userId: accountId, maxAgentsAllowed: 5 });
+    expect(profile.body).toMatchObject({ userId: accountId, agentQuota: 5 });
     expect(sendMail).not.toHaveBeenCalled();
     await provision(callback.body.access_token as string);
     expect(await agents.countDocuments({ ownerId: accountId })).toBe(1);

@@ -99,7 +99,6 @@ export class AgentService {
       nodeCount: agent.managedNodes.length,
       schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       flMode: agent.flMode ?? 'PUBLIC',
-      ...(agent.privateByPlanQuota && { privateByPlanQuota: true }),
       localTrainingEpochs:
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
@@ -150,7 +149,7 @@ export class AgentService {
       );
       return {
         ...counters,
-        maxAgentsAllowed: admin ? null : user.maxAgentsAllowed,
+        agentQuota: admin ? null : user.agentQuota,
       };
     });
   }
@@ -433,7 +432,7 @@ export class AgentService {
       if (patch.flMode === 'PUBLIC' && agent.flMode === 'PRIVATE') {
         if (!agent.ownerId || agent.status === AgentStatus.REVOKED)
           throw new ConflictException('Agent must have an active owner.');
-        await this.requirePublicAgentQuota(agent.ownerId, session);
+        await this.users.requireCurrentRole(agent.ownerId, UserRole.USER, session);
       }
       await this.agents.updateConfig(agentId, patch, session);
       return {
@@ -465,25 +464,13 @@ export class AgentService {
 
   createDraft(actor: HumanPrincipal, payload: DraftAgentDto) {
     return this.graph.mutateGraph(async (session) => {
-      await this.users.requireCurrentRole(
-        actor.userId,
-        UserRole.USER,
-        session,
-        actor.authVersion,
-      );
       if (await this.agents.hasName(actor.userId, payload.name, session)) {
         throw new ConflictException({
           code: 'AGENT_NAME_TAKEN',
           message: 'An agent already uses this name.',
         });
       }
-      if (payload.flMode !== 'PRIVATE') {
-        await this.requirePublicAgentQuota(
-          actor.userId,
-          session,
-          actor.authVersion,
-        );
-      }
+      await this.requireAgentQuota(actor.userId, session, actor.authVersion);
       const agentId = randomUUID();
       await this.agents.createDraft(
         { _id: agentId, ownerId: actor.userId, ...payload },
@@ -777,20 +764,7 @@ export class AgentService {
   async provision(actor: HumanPrincipal, payload: ProvisionAgentDto) {
     const cells = await this.planner.prepare(payload);
     return this.graph.mutateGraph(async (session) => {
-      if (payload.flMode === 'PRIVATE') {
-        await this.users.requireCurrentRole(
-          actor.userId,
-          UserRole.USER,
-          session,
-          actor.authVersion,
-        );
-      } else {
-        await this.requirePublicAgentQuota(
-          actor.userId,
-          session,
-          actor.authVersion,
-        );
-      }
+      await this.requireAgentQuota(actor.userId, session, actor.authVersion);
       const plan = await this.planner.match(payload, cells, session);
       const { nodeIds, pathNodeIds, newNodes, extendedNodes } = plan;
       const nodeAliases = payload.aliases.map((alias, index) => ({
@@ -951,7 +925,7 @@ export class AgentService {
     const apiKeyHash = hashApiKey(apiKey);
     await this.graph.mutateGraph(async (session) => {
       await this.users.requireCurrentRole(actorId, UserRole.ADMIN, session);
-      await this.requirePublicAgentQuota(ownerId, session);
+      await this.requireAgentQuota(ownerId, session);
       if (
         !(await this.agents.enrollLegacyAgent(
           agentId,
@@ -991,7 +965,7 @@ export class AgentService {
     );
   }
 
-  private async requirePublicAgentQuota(
+  private async requireAgentQuota(
     ownerId: string,
     session: ClientSession,
     authVersion?: number,
@@ -1002,10 +976,13 @@ export class AgentService {
       session,
       authVersion,
     );
-    const used = await this.agents.countPublic(ownerId, session);
-    if (used >= owner.maxAgentsAllowed)
-      throw new ForbiddenException(
-        'Public agent quota exceeded for current plan',
-      );
+    const used = await this.agents.countTowardQuota(ownerId, session);
+    if (used >= owner.agentQuota)
+      throw new ForbiddenException({
+        code: 'AGENT_QUOTA_EXCEEDED',
+        message: `Agent quota reached (${used}/${owner.agentQuota}). Purchase more Agent slots to continue.`,
+        usedAgents: used,
+        agentQuota: owner.agentQuota,
+      });
   }
 }

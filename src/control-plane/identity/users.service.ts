@@ -1,5 +1,4 @@
 import { isDuplicateKey } from '../../storage/postgres-storage.js';
-import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
   ForbiddenException,
@@ -24,22 +23,9 @@ import {
   normalizeUserRole,
 } from './entities/user.entity.js';
 import type { HumanPrincipal } from './guards/human-auth.guard.js';
-import {
-  PLAN_QUOTAS,
-  SubscriptionPlan,
-  SubscriptionStatus,
-} from '../subscriptions/entities/subscription.entity.js';
-import { SubscriptionsRepository } from '../subscriptions/subscriptions.repository.js';
 import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
 import type { GoogleIdentity } from './google-oauth.service.js';
 import { IdentityRepository } from './identity.repository.js';
-export const USER_DELETED = 'user.deleted';
-
-export interface UserDeleted {
-  userId: string;
-  session: ClientSession;
-}
-
 function profile(user: UserEntity, includePasswordCapability = false) {
   return {
     userId: user._id,
@@ -50,7 +36,7 @@ function profile(user: UserEntity, includePasswordCapability = false) {
       hasLocalPassword: Boolean(user.passwordHash),
     }),
     status: user.status,
-    maxAgentsAllowed: user.maxAgentsAllowed,
+    agentQuota: user.agentQuota,
   };
 }
 
@@ -62,8 +48,6 @@ export class UsersService {
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(EventEmitter2) private readonly events: EventEmitter2,
-    @Inject(SubscriptionsRepository)
-    private readonly subscriptions: SubscriptionsRepository,
     @Inject(WelcomeEmailService)
     private readonly welcomeEmail: WelcomeEmailService,
   ) {}
@@ -134,7 +118,15 @@ export class UsersService {
         { email, passwordHash, googleSubject, displayName },
         session,
       );
-      await this.finishRegistration(user, session, admin?.userId);
+      await this.audit.append(
+        {
+          actorId: admin?.userId ?? user._id,
+          actorType: ActorType.HUMAN,
+          action: 'USER_CREATED',
+          targetId: user._id,
+        },
+        session,
+      );
       return user;
     };
     const user = await (admin
@@ -142,35 +134,6 @@ export class UsersService {
       : this.identities.transact(create));
     if (notify) void this.welcomeEmail.send(user);
     return user;
-  }
-
-  private async finishRegistration(
-    user: UserEntity,
-    session: ClientSession,
-    actorId = user._id,
-  ) {
-    const now = new Date();
-    await this.subscriptions.create(
-      {
-        _id: randomUUID(),
-        userId: user._id,
-        plan: SubscriptionPlan.FREE,
-        status: SubscriptionStatus.ACTIVE,
-        maxAgentsAllowed: PLAN_QUOTAS[SubscriptionPlan.FREE],
-        requestedAt: now,
-        approvedAt: now,
-      },
-      session,
-    );
-    await this.audit.append(
-      {
-        actorId,
-        actorType: ActorType.HUMAN,
-        action: 'USER_CREATED',
-        targetId: user._id,
-      },
-      session,
-    );
   }
 
   async getProfile(actor: HumanPrincipal) {
@@ -206,13 +169,17 @@ export class UsersService {
         session,
         actor.authVersion,
       );
+      if (await this.identities.hasPendingQuotaOrders(userId, session)) {
+        throw new ConflictException({
+          code: 'PENDING_QUOTA_ORDERS',
+          message: 'Resolve pending Agent slot orders before deleting this account.',
+        });
+      }
       if (!(await this.identities.deleteUser(userId, session))) {
         throw new NotFoundException('User not found.');
       }
       await this.identities.deleteUserSessions(userId, session);
       await this.graph.removeOwnedAgents(userId, session);
-      const event: UserDeleted = { userId, session };
-      await this.events.emitAsync(USER_DELETED, event);
       await this.audit.append(
         {
           actorId: actor.userId,

@@ -6,11 +6,7 @@ import type { Model } from 'mongoose';
 import { applicationConfig } from '../../config/application.config.js';
 import { TopologyStorageModule } from '../../topology/storage/topology-storage.module.js';
 import { AuditModule } from '../audit/audit.module.js';
-import {
-  SubscriptionEntity,
-  SubscriptionSchema,
-} from '../subscriptions/entities/subscription.entity.js';
-import { SubscriptionsRepository } from '../subscriptions/subscriptions.repository.js';
+import { QuotaOrderEntity, QuotaOrderSchema } from '../billing/quota-order.entity.js';
 import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
 import { MailModule } from '../notifications/mail.module.js';
 import { AdminBootstrapService } from './admin-bootstrap.service.js';
@@ -42,7 +38,7 @@ import { UsersService } from './users.service.js';
     }),
     MongooseModule.forFeature([
       { name: UserEntity.name, schema: UserSchema },
-      { name: SubscriptionEntity.name, schema: SubscriptionSchema },
+      { name: QuotaOrderEntity.name, schema: QuotaOrderSchema },
       { name: RefreshSessionEntity.name, schema: RefreshSessionSchema },
     ]),
   ],
@@ -55,7 +51,6 @@ import { UsersService } from './users.service.js';
     HumanAuthGuard,
     IdentityRepository,
     UsersService,
-    SubscriptionsRepository,
     WelcomeEmailService,
   ],
   exports: [
@@ -63,7 +58,6 @@ import { UsersService } from './users.service.js';
     HumanAuthGuard,
     IdentityRepository,
     UsersService,
-    SubscriptionsRepository,
     MongooseModule,
   ],
 })

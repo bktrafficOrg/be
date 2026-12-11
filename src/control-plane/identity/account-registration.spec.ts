@@ -6,12 +6,6 @@ import { parseApplicationConfig } from '../../config/application.config.js';
 import type { AuditService } from '../audit/audit.service.js';
 import type { MailService } from '../notifications/mail.module.js';
 import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
-import type { SubscriptionsRepository } from '../subscriptions/subscriptions.repository.js';
-import {
-  PLAN_QUOTAS,
-  SubscriptionPlan,
-  SubscriptionStatus,
-} from '../subscriptions/entities/subscription.entity.js';
 import { AuthService } from './auth.service.js';
 import {
   UserRole,
@@ -25,7 +19,6 @@ function setup() {
   const session = {} as ClientSession;
   let savedUser: UserEntity | undefined;
   let committed = false;
-  const create = vi.fn();
   const append = vi.fn();
   const send = vi.fn().mockImplementation(async () => {
     expect(committed).toBe(true);
@@ -43,7 +36,7 @@ function setup() {
         role: UserRole.USER,
         status: UserStatus.ACTIVE,
         authVersion: 0,
-        maxAgentsAllowed: PLAN_QUOTAS.FREE,
+        agentQuota: 1,
         ...account,
       } as UserEntity;
       return savedUser;
@@ -66,7 +59,6 @@ function setup() {
     repository,
     audit,
     new EventEmitter2(),
-    { create } as unknown as SubscriptionsRepository,
     welcome,
   );
   const auth = new AuthService(
@@ -75,30 +67,19 @@ function setup() {
     audit,
     users,
   );
-  return { auth, create, identities, send, session, users };
+  return { auth, identities, send, users };
 }
 
 describe('new account provisioning', () => {
-  const free = {
-    userId: 'user-id',
-    plan: SubscriptionPlan.FREE,
-    status: SubscriptionStatus.ACTIVE,
-    maxAgentsAllowed: PLAN_QUOTAS.FREE,
-  };
-
-  it('provisions Free and sends a single welcome email after password registration commits', async () => {
-    const { users, create, send, session } = setup();
+  it('starts with one slot and sends a single welcome email after password registration commits', async () => {
+    const { users, send } = setup();
     send.mockImplementationOnce(() => new Promise<void>(() => {}));
 
     const profile = await users.registerUser({
       email: 'user@example.com',
       password: 'abc123',
     });
-    expect(profile.maxAgentsAllowed).toBe(PLAN_QUOTAS.FREE);
-    expect(create).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining(free),
-      session,
-    );
+    expect(profile.agentQuota).toBe(1);
     expect(send).toHaveBeenCalledExactlyOnceWith(
       'user@example.com',
       expect.objectContaining({
@@ -108,18 +89,14 @@ describe('new account provisioning', () => {
     );
   });
 
-  it('provisions Free on first Google login and keeps the existing quota on later logins', async () => {
-    const { auth, create, identities, send, session } = setup();
+  it('starts with one slot on first Google login and keeps the existing quota on later logins', async () => {
+    const { auth, identities, send } = setup();
     const identity = {
       email: 'google@example.com',
       subject: '1234',
       displayName: 'Alex <Test>',
     };
     await auth.loginWithGoogle(identity);
-    expect(create).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining(free),
-      session,
-    );
     expect(send).toHaveBeenCalledExactlyOnceWith(
       identity.email,
       expect.objectContaining({
@@ -129,11 +106,10 @@ describe('new account provisioning', () => {
 
     const existing = await identities.findActiveUser();
     if (!existing) throw new Error('Expected a registered user');
-    existing.maxAgentsAllowed = PLAN_QUOTAS.PLUS;
+    existing.agentQuota = 7;
     await auth.loginWithGoogle(identity);
-    expect(existing.maxAgentsAllowed).toBe(PLAN_QUOTAS.PLUS);
+    expect(existing.agentQuota).toBe(7);
     expect(identities.createUser).toHaveBeenCalledTimes(1);
-    expect(create).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -142,7 +118,7 @@ describe('new account provisioning', () => {
     send.mockRejectedValueOnce(new Error('SMTP offline'));
     await expect(
       users.registerUser({ email: 'user@example.com', password: 'abc123' }),
-    ).resolves.toMatchObject({ maxAgentsAllowed: PLAN_QUOTAS.FREE });
+    ).resolves.toMatchObject({ agentQuota: 1 });
     expect(send).toHaveBeenCalledTimes(1);
   });
 });

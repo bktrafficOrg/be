@@ -110,26 +110,6 @@ export function passwordResetEmail(code: string, minutes: number) {
   });
 }
 
-export function subscriptionActivatedEmail(
-  planName: string,
-  maxAgentsAllowed: number,
-) {
-  return renderEmail({
-    subject: `Welcome to BKTraffic Control Plane - ${planName} Activated`,
-    category: 'Subscription active',
-    heading: `Your ${planName} plan is active`,
-    intro:
-      'Your subscription is ready. You can now register edge agents and manage their routes in the BKTraffic Console.',
-    details: [
-      ['Current plan', planName],
-      ['Edge agent quota', String(maxAgentsAllowed)],
-    ],
-    nextStep:
-      'Sign in to the BKTraffic Console to review your quota or register an edge agent.',
-    note: 'This is a confirmation of your BKTraffic subscription activation.',
-  });
-}
-
 export function welcomeEmail(
   displayName: string | undefined,
   quota: number,
@@ -139,9 +119,8 @@ export function welcomeEmail(
     subject: 'Welcome to BKTraffic',
     category: 'Account ready',
     heading: displayName ? `Welcome, ${displayName}!` : 'Welcome to BKTraffic!',
-    intro: 'Your account is ready and your Free plan is active.',
+    intro: 'Your BKTraffic account is ready.',
     details: [
-      ['Current plan', 'Free'],
       ['Edge agent quota', String(quota)],
     ],
     nextStep:

@@ -8,7 +8,7 @@ BKTraffic quản lý graph vùng đường bộ mà các agent phụ trách tron
 
 | Entity | Dữ liệu và vai trò |
 | --- | --- |
-| [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản người dùng mới có gói Free và một suất agent công khai. |
+| [`UserEntity`](src/control-plane/identity/entities/user.entity.ts) | Collection `users`. Lưu email, thông tin xác thực, vai trò, trạng thái và hạn mức cấp agent. Tài khoản người dùng mới có `agentQuota = 1`. |
 | [`AgentEntity`](src/control-plane/agents/entities/agent.entity.ts) | Collection `agents`. `_id` là UUID do server cấp. `managedNodes` chứa các UUID của node mà agent quản lý. API lưu thêm `createdAt` và `updatedAt`. Agent đã cấp có chủ sở hữu, SHA-256 của API key ngẫu nhiên 256 bit và trạng thái. |
 | [`NodeEntity`](src/topology/entities/node.entity.ts) | Collection `nodes`. Mỗi node lưu UUID trong `_id`. `h3Cells` chứa chuỗi ô H3 của tuyến gốc, sau đó là các ô được bổ sung qua đăng ký. `coordinates` lưu tọa độ tuyến gốc nếu có. |
 | [`AuditLogEntity`](src/control-plane/audit/entities/audit-log.entity.ts) | Collection `audit_logs`. Ghi nối tiếp sự kiện cho các thay đổi thành công. |
@@ -41,13 +41,13 @@ PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm gi
 | `src/control-plane/submissions/` | Kiểm tra quyền theo node, xác thực batch dự đoán và lưu kết quả. |
 | `src/control-plane/audit/` | Ghi audit trong transaction của nghiệp vụ. |
 | `src/control-plane/rate-limit/` | Giới hạn tần suất dùng chung qua Redis. |
-| `src/control-plane/subscriptions/` | Quy trình đăng ký, duyệt, nâng cấp và hủy gói. |
-| `src/control-plane/notifications/` | Gửi email yêu cầu duyệt cho admin và email kích hoạt gói cho người dùng. |
+| `src/control-plane/billing/` | Mua thêm suất Agent, đối soát payOS và lịch sử đơn hàng. |
+| `src/control-plane/notifications/` | Gửi email chào mừng và đặt lại mật khẩu. |
 | `src/control-plane/commands/` | Lệnh vận hành để tạo người dùng và cấp lại quyền cho agent cũ. |
 
-### Gói sử dụng
+### Hạn mức Agent
 
-`subscriptions` lưu lịch sử đăng ký. Gói `FREE` có một suất agent công khai và được kích hoạt khi tạo tài khoản. Gói `PLUS` có mười suất và thanh toán trực tiếp qua payOS. Mỗi người dùng có tối đa một gói đang hoạt động và một yêu cầu chờ. Khi đổi gói, giữ bản ghi cũ ở trạng thái `SUPERSEDED` và cập nhật quota theo gói mới trong cùng transaction. Plus thu 2.000 VND một lần. Yêu cầu Plus bắt đầu ở trạng thái `AWAITING_PAYMENT` và server kích hoạt sau khi xác nhận đã thanh toán qua payOS. Khi hủy hoặc hết hạn gói Plus, kích hoạt Free trong cùng transaction và chuyển các agent mới hơn vượt hạn mức sang Private để chạy cục bộ. Hủy yêu cầu đang chờ giữ nguyên gói hiện tại.
+`users.agentQuota` là hạn mức hiện tại. Agent ở trạng thái `DRAFT`, `ONLINE`, `OFFLINE` hoặc `PAUSED` dùng một suất ở cả hai chế độ Public và Private. Đơn mua suất lưu trong `quota_orders`. Khi payOS xác nhận thanh toán, cùng một transaction đặt đơn thành `PAID` và cộng số suất vào hạn mức của người dùng. Tài khoản có đơn `PENDING_PAYMENT` cần xử lý đơn trước khi xóa.
 
 ### HTTP API
 
@@ -55,16 +55,12 @@ PostgreSQL lưu graph và quan hệ quản lý. Redis dùng chung bộ đếm gi
 | --- | --- |
 | `GET /auth/providers` | Cho console biết Google OAuth đã được cấu hình hay chưa. |
 | `POST /auth/login`, `GET /auth/google`, `GET /auth/google/callback`, `POST /auth/refresh`, `POST /auth/logout` | Đăng nhập bằng mật khẩu hoặc Google, làm mới hoặc kết thúc phiên. Lần đầu đăng nhập Google bằng email chưa có sẽ tạo tài khoản người dùng. |
-| `POST /users/me/subscriptions`, `GET /users/me/subscriptions`, `DELETE /users/me/subscriptions/:subscriptionId` | Người dùng gửi yêu cầu Free hoặc Plus, xem lịch sử và hủy gói hoặc yêu cầu. |
-| `GET /users/subscription-requests`, `POST /users/subscription-requests/:subscriptionId/approve` | Admin xem và duyệt yêu cầu Free cũ. |
-| `POST /users/me/enroll-free-tier` | Route tương thích để gửi yêu cầu Free Tier. |
-| `GET /users/free-tier-requests` | Admin xem danh sách yêu cầu chờ duyệt từ tài khoản đang hoạt động. |
-| `POST /users/:userId/approve-free-tier` | Admin duyệt yêu cầu, tăng hạn mức lên 1 và ghi audit trong cùng transaction. Email kích hoạt được gửi sau khi commit. |
+| `GET /billing/quota` | Đọc hạn mức, số suất đang dùng, số suất còn trống và lịch sử đơn theo trang. |
+| `POST /billing/orders`, `POST /billing/orders/:orderCode/cancel`, `POST /billing/orders/:orderCode/sync` | Tạo đơn mua suất, hủy đơn chưa trả hoặc đối soát với payOS. |
+| `POST /billing/webhook/payos` | Xác thực thông báo từ payOS và cộng hạn mức khi đơn đã trả đủ. |
 | `GET /users`, `POST /users` | Admin liệt kê hoặc tạo tài khoản người dùng. |
 | `GET /users/me`, `PATCH /users/me`, `DELETE /users/me`, `DELETE /users/:userId` | Xem hồ sơ, đổi tên hiển thị hoặc xóa tài khoản người dùng. Route theo ID dành cho admin. |
 | `POST /auth/password/change`, `POST /auth/password/forgot`, `POST /auth/password/reset` | Đổi hoặc đặt lại mật khẩu cục bộ. Đổi thành công kết thúc mọi phiên đăng nhập người dùng. |
-| `GET /users/subscription-plans`, `POST /users/subscription-requests/:subscriptionId/reject` | Xem danh mục gói và từ chối yêu cầu đăng ký (admin). |
-| `POST /users/me/subscriptions/:subscriptionId/checkout`, `POST /users/me/subscriptions/:subscriptionId/payment/sync`, `POST /payments/payos/webhook` | Tạo và đối soát thanh toán Plus qua payOS. |
 | `GET /agents`, `GET /agents/:agentId`, `PUT /agents/:agentId/status` | Liệt kê agent, đọc trạng thái và bật hoặc tạm dừng. Người dùng chỉ thao tác agent của mình. Agent tạm dừng giữ khóa, node và hạn mức. |
 | `POST /agents` | Người dùng gửi tọa độ tuyến và cấp agent trong hạn mức. Sau khi topology commit, phản hồi gồm `agentId`, `managedNodes` và `apiKey` dùng để cấu hình thiết bị. Khóa gốc được trả một lần. |
 | `PUT /users/:userId/status` | Admin cập nhật trạng thái người dùng. Khi đình chỉ, thu hồi các agent của tài khoản trong cùng transaction. |
@@ -108,7 +104,7 @@ Khi khởi động, repository đợi model và index sẵn sàng rồi khởi t
 - Chạy `docker build -t bktraffic-be:latest .` từ `bktraffic-service`. Dùng Compose để chạy image đã build hoặc pull image từ registry. Image dùng Node.js 24, chạy dưới user `node` và phục vụ API. [Hướng dẫn chạy container](README.md#package-and-run-the-control-plane)
 - Để nhập MongoDB, cấu hình `MONGODB_URI` và `POSTGRES_URL`, rồi chạy `npm run migrate:postgres` trên database PostgreSQL trống trước khi khởi động API. [Quy trình import](README.md#import-an-existing-mongodb-database)
 - Nếu còn dữ liệu trong bảng `client` sau khi import, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:topology` trước khi mở lại API. Script giữ UUID agent và collection cũ, tách các tuyến thành document node và tính lại H3 cho bản ghi chỉ có `paths`. Agent cũ cần chạy `npm run --silent enroll:legacy-agent` để nhận API key và gắn với người dùng theo hướng dẫn trong README. Dùng cùng độ phân giải H3 của dữ liệu cũ. Có thể chạy lại khi migration dừng giữa chừng, trong thời gian chuyển đổi. [Script migration](src/topology/storage/migrate-client-topology.ts)
-- Khi nâng cấp từ Free Tier cũ, dừng traffic ghi rồi chạy `npm run build` và `npm run migrate:subscriptions`.
+- Khi triển khai phiên bản hạn mức Agent, dừng phiên bản backend cũ. PostgreSQL tự chuyển hạn mức và lưu lại dữ liệu giao dịch cũ khi khởi động. Đối soát và đóng các liên kết thanh toán cũ trước khi chuyển webhook. Đăng ký webhook mới theo hướng dẫn trong README.
 - Kiểm tra bằng `npm run build`, `npm run lint`, `npm test` và `npm run test:e2e`. E2e mặc định kiểm tra hợp đồng HTTP với provider giả. Đặt `BKTRAFFIC_TEST_POSTGRES_URL` để chạy thêm ca rollback, ghi đồng thời và xóa node mồ côi trên các schema PostgreSQL tạm. Đặt thêm `BKTRAFFIC_TEST_MONGODB_URI` để chạy ca nhập dữ liệu từ replica set MongoDB. [HTTP e2e](test/app.e2e-spec.ts) · [PostgreSQL e2e](test/topology.postgres.e2e-spec.ts)
 
 ## NestJS

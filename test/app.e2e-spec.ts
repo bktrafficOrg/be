@@ -38,8 +38,7 @@ import {
   FlRoundHistoryEntity,
   FlServerEntity,
 } from '../src/control-plane/fl/fl.entities.js';
-import { SubscriptionEntity } from '../src/control-plane/subscriptions/entities/subscription.entity.js';
-import { SubscriptionsRepository } from '../src/control-plane/subscriptions/subscriptions.repository.js';
+import { QuotaOrderEntity } from '../src/control-plane/billing/quota-order.entity.js';
 import { NodeObservationEntity } from '../src/control-plane/submissions/entities/node-observation.entity.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
@@ -144,8 +143,6 @@ describe('Topology HTTP API', () => {
       })
       .overrideProvider(AgentCommandRepository)
       .useValue({ pending: vi.fn().mockResolvedValue([]) })
-      .overrideProvider(SubscriptionsRepository)
-      .useValue({ expiredPaidSubscriptions: vi.fn().mockResolvedValue([]) })
       .overrideProvider(RedisCoverageCache)
       .useValue({ get: async () => undefined, set: async () => undefined });
     for (const entity of [
@@ -154,7 +151,7 @@ describe('Topology HTTP API', () => {
       NodeSubmissionEntity,
       NodeObservationEntity,
       RefreshSessionEntity,
-      SubscriptionEntity,
+      QuotaOrderEntity,
       FlServerEntity,
       FlRoundHistoryEntity,
       FlConfigAuditEntity,

@@ -18,7 +18,7 @@ export class WelcomeEmailService {
   async send(
     user: Pick<
       UserEntity,
-      '_id' | 'email' | 'displayName' | 'maxAgentsAllowed'
+      '_id' | 'email' | 'displayName' | 'agentQuota'
     >,
   ) {
     if (!this.mail.enabled) {
@@ -31,7 +31,7 @@ export class WelcomeEmailService {
         user.email,
         welcomeEmail(
           user.displayName,
-          user.maxAgentsAllowed,
+          user.agentQuota,
           this.config.welcomeDashboardUrl,
         ),
       );

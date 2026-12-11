@@ -3,9 +3,9 @@ import { Injectable } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Connection, Model } from 'mongoose';
 import {
-  PLAN_QUOTAS,
-  SubscriptionPlan,
-} from '../subscriptions/entities/subscription.entity.js';
+  QuotaOrderEntity,
+  QuotaOrderStatus,
+} from '../billing/quota-order.entity.js';
 import { RefreshSessionEntity } from './entities/refresh-session.entity.js';
 import {
   UserEntity,
@@ -33,6 +33,8 @@ export class IdentityRepository {
     @InjectModel(UserEntity.name) private readonly users: Model<UserEntity>,
     @InjectModel(RefreshSessionEntity.name)
     private readonly sessions: Model<RefreshSessionEntity>,
+    @InjectModel(QuotaOrderEntity.name)
+    private readonly orders: Model<QuotaOrderEntity>,
   ) {}
 
   async transact<T>(operation: (session: ClientSession) => Promise<T>) {
@@ -63,7 +65,7 @@ export class IdentityRepository {
       _id: randomUUID(),
       ...account,
       role: UserRole.USER,
-      maxAgentsAllowed: PLAN_QUOTAS[SubscriptionPlan.FREE],
+      agentQuota: 1,
     }).save({ session });
   }
 
@@ -106,6 +108,27 @@ export class IdentityRepository {
       )
       .select('+passwordHash')
       .lean()
+      .exec();
+  }
+
+  hasPendingQuotaOrders(userId: string, session: ClientSession) {
+    return this.orders
+      .exists({ userId, status: QuotaOrderStatus.PENDING_PAYMENT })
+      .session(session)
+      .exec();
+  }
+
+  incrementAgentQuota(
+    userId: string,
+    quantity: number,
+    session: ClientSession,
+  ) {
+    return this.users
+      .updateOne(
+        { _id: userId },
+        { $inc: { agentQuota: quantity } },
+        { session },
+      )
       .exec();
   }
 

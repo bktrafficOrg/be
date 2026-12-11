@@ -219,6 +219,11 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     },
     smtp,
     payos,
+    agentSlotPriceVnd: readInteger(
+      'AGENT_SLOT_PRICE_VND',
+      '2000',
+      z.int().min(1).max(42_949_672),
+    ),
     cartoBasemapKey:
       env.CARTO_BASEMAP_KEY?.trim() ||
       env.VITE_CARTO_BASEMAP_KEY?.trim() ||

@@ -59,15 +59,11 @@ export class UserEntity {
   @Prop({
     type: Number,
     required: true,
-    default: 0,
+    default: 1,
     min: 0,
     validate: Number.isSafeInteger,
   })
-  maxAgentsAllowed: number;
-
-  // Retained for the migration of pending Free Tier requests.
-  @Prop({ type: Date })
-  freeTierRequestedAt?: Date;
+  agentQuota: number;
 
   @Prop({
     type: String,

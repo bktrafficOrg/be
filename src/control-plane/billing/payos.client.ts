@@ -12,15 +12,12 @@ import type { ConfigType } from '@nestjs/config';
 import { z } from 'zod';
 import { applicationConfig } from '../../config/application.config.js';
 
-export const PLUS_PRICE_VND = 2000;
-
 const paymentLinkId = z.string().regex(/^[a-f0-9]{32}$/i);
+const signatureHex = z.string().regex(/^[a-f0-9]{64}$/i);
+const signatureFields = z.record(z.string(), z.json());
 const webhook = z.object({
-  data: z.record(
-    z.string(),
-    z.union([z.string(), z.number(), z.boolean(), z.null()]),
-  ),
-  signature: z.string().regex(/^[a-f0-9]{64}$/i),
+  data: signatureFields,
+  signature: signatureHex,
 });
 const transaction = z.object({
   orderCode: z.int().positive(),
@@ -38,6 +35,9 @@ const linkDetails = z.object({
   status: z.string(),
 });
 const createdLink = z.object({
+  checkoutUrl: z
+    .url()
+    .refine((value) => new URL(value).origin === 'https://pay.payos.vn'),
   paymentLinkId,
   orderCode: z.int().positive(),
   amount: z.int().positive(),
@@ -46,20 +46,40 @@ const createdLink = z.object({
 const paymentResponse = z.object({
   code: z.string().regex(/^\d{2,6}$/),
   data: z.unknown().optional(),
+  signature: z.unknown().optional(),
 });
 
-function sign(
-  fields: Record<string, string | number | boolean | null>,
-  key: string,
-) {
+function fieldValue(value: z.infer<ReturnType<typeof z.json>>): string {
+  if (value === null || value === 'null' || value === 'undefined') return '';
+  if (Array.isArray(value)) {
+    const sorted = value.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      return Object.fromEntries(
+        Object.keys(item)
+          .sort()
+          .map((key) => [key, item[key]]),
+      );
+    });
+    return JSON.stringify(sorted);
+  }
+  if (typeof value === 'object') return '[object Object]';
+  return String(value);
+}
+
+function sign(fields: z.infer<typeof signatureFields>, key: string) {
   const data = Object.keys(fields)
     .sort()
-    .map((name) => {
-      const value = fields[name];
-      return `${name}=${value == null || value === 'null' || value === 'undefined' ? '' : value}`;
-    })
+    .map((name) => `${name}=${fieldValue(fields[name])}`)
     .join('&');
   return createHmac('sha256', key).update(data).digest();
+}
+
+function matchesSignature(
+  fields: z.infer<typeof signatureFields>,
+  signature: string,
+  key: string,
+) {
+  return timingSafeEqual(sign(fields, key), Buffer.from(signature, 'hex'));
 }
 
 @Injectable()
@@ -86,8 +106,7 @@ export class PayosClient {
     if (!result.success)
       throw new BadRequestException('Invalid payOS webhook.');
     const { data, signature } = result.data;
-    const expected = sign(data, this.settings.checksumKey);
-    if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) {
+    if (!matchesSignature(data, signature, this.settings.checksumKey)) {
       throw new UnauthorizedException('Invalid payOS signature.');
     }
     const parsed = transaction.safeParse(data);
@@ -96,14 +115,14 @@ export class PayosClient {
     return parsed.data;
   }
 
-  async createLink(orderCode: number, expiresAt: Date) {
+  async createLink(orderCode: number, amount: number, expiresAt: Date) {
     const { cancelUrl, returnUrl, checksumKey } = this.settings;
     const fields = {
       orderCode,
-      amount: PLUS_PRICE_VND,
+      amount,
       description: 'BKTRAFFIC',
-      cancelUrl,
-      returnUrl,
+      cancelUrl: new URL('/console/billing', cancelUrl).href,
+      returnUrl: new URL('/console/billing', returnUrl).href,
     };
     return this.request('', createdLink, 'create payment link', {
       method: 'POST',
@@ -138,7 +157,7 @@ export class PayosClient {
     operation: string,
     init?: RequestInit,
   ): Promise<T | null> {
-    const { clientId, apiKey } = this.settings;
+    const { clientId, apiKey, checksumKey } = this.settings;
     const canBeMissing = path !== '';
     let failure = 'request failed before receiving a response';
     try {
@@ -168,8 +187,13 @@ export class PayosClient {
       failure = `HTTP ${response.status}, payOS code ${envelope.code}`;
       if (!response.ok || envelope.code !== '00')
         throw new Error('payOS request failed.');
+      failure += ', invalid response signature';
+      const data = signatureFields.parse(envelope.data);
+      const signature = signatureHex.parse(envelope.signature);
+      if (!matchesSignature(data, signature, checksumKey))
+        throw new Error('Invalid payOS response signature.');
       failure += ', invalid payment data';
-      return schema.parse(envelope.data);
+      return schema.parse(data);
     } catch {
       this.logger.warn(`Could not ${operation} with payOS (${failure}).`);
       throw new BadGatewayException('Could not verify the payment with payOS.');

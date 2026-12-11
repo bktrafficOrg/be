@@ -4,34 +4,36 @@ BKTraffic’s control plane manages user accounts, edge agent credentials, and t
 
 ## Architecture
 
-The API manages human accounts, agent access, subscriptions, road coverage and ingestion of speed predictions. Agents run prediction and training workloads. [Application module](src/app.module.ts) · [Control plane module](src/control-plane/control-plane.module.ts)
+The API manages human accounts, agent access, Agent quota purchases, road coverage and ingestion of speed predictions. Agents run prediction and training workloads. [Application module](src/app.module.ts) · [Control plane module](src/control-plane/control-plane.module.ts)
 
 ```mermaid
 flowchart LR
   Human["Admin or user"] -->|"Bearer JWT"| API["NestJS / Express"]
   Agent["Edge agent"] -->|"API key"| API
-  API --> Identity["Identity and subscriptions"]
+  API --> Identity["Identity"]
+  API --> Billing["Agent quota purchases"]
+  Billing --> PayOS["payOS"]
   API --> Topology["Agent lifecycle, topology and submissions"]
   Identity --> Postgres[("PostgreSQL")]
   Topology --> Postgres
   API --> Redis[("Redis rate limiting and H3 cache")]
-  Identity -->|"After subscription commit"| Email["SMTP notifications"]
+  Identity -->|"After account creation"| Email["SMTP notifications"]
   Identity -->|"OpenID Connect"| Google["Google"]
 ```
 
 | Module | Responsibility |
 | --- | --- |
 | [Identity](src/control-plane/identity/) | Password and Google sign-in, session rotation and revocation, human roles and account status. |
-| [Subscriptions](src/control-plane/subscriptions/) | Free enrollment, self-service Plus checkout, cancellation, history and quota updates. |
+| [Billing](src/control-plane/billing/) | Direct Agent slot purchases, payOS reconciliation, cancellation and order history. |
 | [Agents](src/control-plane/agents/) | Provisioning, API-key authentication, quota checks and suspension-driven revocation. |
 | [Federated learning](src/control-plane/fl/) | Versioned configuration, FL server credentials, heartbeat, round history and Edge Agent training access. |
 | [Topology](src/topology/) | H3 path coverage, overlap matching, node reuse and orphan-node cleanup. |
 | [Submissions](src/control-plane/submissions/) | Prediction validation, node authorization and atomic batch writes. |
 | [Audit](src/control-plane/audit/), [rate limiting](src/control-plane/rate-limit/) and [notifications](src/control-plane/notifications/) | Transactional audit records, shared Redis budgets and background emails. |
 
-PostgreSQL is authoritative. `users.maxAgentsAllowed` is the quota used at provisioning, and an approval or cancellation updates it alongside the subscription history. `agents.managedNodes` links agents to road nodes. `refresh_sessions` is checked for expiry on each human request and pruned periodically. `node_submissions` and `audit_logs` hold predictions and mutation history. Redis can be rebuilt from runtime activity, and an H3 cache miss falls back to calculation. An unavailable rate limiter returns `503` on protected routes.
+PostgreSQL is authoritative. `users.agentQuota` is the limit used at provisioning. Each confirmed purchase increments it by the order quantity. `agents.managedNodes` links agents to road nodes. `refresh_sessions` is checked for expiry on each human request and pruned periodically. `node_submissions` and `audit_logs` hold predictions and mutation history. Redis can be rebuilt from runtime activity, and an H3 cache miss falls back to calculation. An unavailable rate limiter returns `503` on protected routes.
 
-Graph mutations use a shared lock row so topology changes, provisioning, suspension and subscription changes have a consistent write order. A prediction write checks and locks its own agent row inside the batch transaction. Both paths append audit records inside their PostgreSQL transaction. Subscription emails run after commit. [Graph transaction](src/topology/storage/registration.repository.ts) · [Prediction transaction](src/control-plane/submissions/submission.service.ts)
+Graph mutations use a shared lock row so topology changes, provisioning and suspension have a consistent write order. A prediction write checks and locks its own agent row inside the batch transaction. Both paths append audit records inside their PostgreSQL transaction. Welcome emails run after account creation commits. [Graph transaction](src/topology/storage/registration.repository.ts) · [Prediction transaction](src/control-plane/submissions/submission.service.ts)
 
 ### Architecture review
 
@@ -41,8 +43,6 @@ These findings are based on the current source and describe behavior to account 
 | --- | --- | --- |
 | High | Revocation leaves road nodes in the graph. If every path from a replacement agent is fully covered by a matching node, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology-planner.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
 | High | A provisioning request can commit before the response reaches the client. Retrying can spend another quota slot, and the original key is available only in the lost response. [Provisioning](src/control-plane/agents/agent.service.ts) | Add idempotency to provisioning and an authenticated key-rotation flow for recovery. |
-| Medium | The graph lock also covers quota and subscription mutations. Heavy overlap matching keeps that lock while unrelated users wait. [Graph repository](src/topology/storage/registration.repository.ts) · [Subscription service](src/control-plane/subscriptions/subscriptions.service.ts) | Measure transaction retries and time spent holding the lock before splitting it by resource. |
-| Medium | Subscription email delivery is in-process. A restart or SMTP failure after a successful commit can leave an admin or applicant without an email. The request remains in PostgreSQL. [Email listener](src/control-plane/notifications/subscription-email.listener.ts) | Use a transactional outbox if guaranteed delivery is required. |
 | Medium | Rate limiting uses Express's request IP, and the bootstrap has no trusted-proxy configuration. Behind a reverse proxy, many clients can share its quota. [Bootstrap](src/main.ts) · [Rate limiter](src/control-plane/rate-limit/rate-limit.module.ts) · [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) | Set trust for known proxy addresses before enforcing per-client budgets behind an ingress. |
 | Medium | The HTTP process has no dedicated readiness endpoint. Listening on the port alone does not verify the dependencies needed by machine APIs. [Bootstrap](src/main.ts) | Add a readiness endpoint that checks PostgreSQL and Redis before using orchestrated rollouts. |
 
@@ -70,8 +70,8 @@ The Compose stack supplies local PostgreSQL and Redis on ports 5432 and 6379. Po
    npm run migrate:postgres
    ```
 
-   The command reads MongoDB through a snapshot, copies documents in batches, and compares per-collection counts before committing the PostgreSQL transaction. It preserves IDs, credentials, dates, BSON values and historical records. Active collections have PostgreSQL tables with indexed JSONB data. Additional collections are preserved in `mongo_archive` under their original names. A failure rolls back the imported rows. After validating the source counts, the importer applies the same Free-plan repair to quota-zero accounts as the PostgreSQL startup migration. The command requires an empty destination, so run it before starting the API on that database.
-4. If older data still contains pending Free Tier requests or documents in the `client` collection, run `npm run migrate:subscriptions` or `npm run migrate:topology` against PostgreSQL after the import, as applicable. Verify login, existing agent keys and topology, forecasts, subscriptions and the import counts before accepting writes. Keep the MongoDB backup available until the new deployment is verified.
+   The command reads MongoDB through a snapshot, copies documents in batches, and compares per-collection counts before committing the PostgreSQL transaction. It preserves IDs, credentials, dates, BSON values and historical records. Active collections have PostgreSQL tables with indexed JSONB data. Additional collections are preserved in `mongo_archive` under their original names. A failure rolls back the imported rows. After validating the source counts, the importer applies the same Agent quota migration as PostgreSQL startup. The command requires an empty destination, so run it before starting the API on that database.
+4. If imported data still contains documents in the `client` collection, run `npm run migrate:topology`. Verify login, existing Agent keys and topology, forecasts, account quotas and import counts before accepting writes. Keep the MongoDB backup available until the new deployment is verified.
 
 For staging, set `POSTGRES_PASSWORD` and set `POSTGRES_URL` to the same credentials with host `postgres`. The Compose PostgreSQL service uses a separate volume from MongoDB.
 
@@ -114,7 +114,6 @@ To run a migration or admin setup inside the image, supply the same runtime conn
 | --- | --- |
 | Create an operator-managed user | `node dist/control-plane/commands/create-user.js` |
 | Import an older topology | `node dist/topology/storage/migrate-client-topology.js` |
-| Migrate legacy Free Tier subscriptions | `node dist/control-plane/commands/migrate-subscriptions.js` |
 | Backfill heartbeat from existing predictions | `node dist/control-plane/commands/backfill-agent-heartbeat.js` |
 | Enroll a legacy agent | `node dist/control-plane/commands/enroll-legacy-agent.js` |
 
@@ -129,13 +128,13 @@ npm test
 npm run test:e2e
 ```
 
-Set `BKTRAFFIC_TEST_POSTGRES_URL` to run transaction tests against PostgreSQL. These tests create and remove isolated schemas. Set `BKTRAFFIC_TEST_MONGODB_URI` as well to exercise the MongoDB-to-PostgreSQL importer. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter and, with PostgreSQL configured, checkout idempotency. The suite mocks Google, SMTP and payOS.
+Set `BKTRAFFIC_TEST_POSTGRES_URL` to run transaction tests against PostgreSQL. These tests create and remove isolated schemas. Set `BKTRAFFIC_TEST_MONGODB_URI` as well to exercise the MongoDB-to-PostgreSQL importer. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter. The suite mocks Google, SMTP and payOS.
 
 ## Accounts and sessions
 
 Set `BKTRAFFIC_BOOTSTRAP_ADMIN_EMAIL` and `BKTRAFFIC_BOOTSTRAP_ADMIN_PASSWORD` in the backend `.env` or runtime environment to provision an active admin before the API starts listening. The password is only used when creating the account. Each startup checks the configured email and fails if it belongs to a regular or suspended account. Leave both variables unset to manage admin accounts manually.
 
-Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New standard user accounts start with an active Free plan and one agent slot.
+Run `npm run build` followed by `npm run create:user` from a trusted operator environment. Supply `BKTRAFFIC_USER_EMAIL`, `BKTRAFFIC_USER_ROLE` (`ADMIN` or `USER`), and either `BKTRAFFIC_USER_PASSWORD` or `BKTRAFFIC_USER_GOOGLE_SUBJECT` (the account’s Google OpenID Connect `sub`). The command prints the new user UUID. New standard user accounts start with one Agent slot.
 
 New passwords require 6–1,024 characters, including at least one letter and one digit from 0 to 9. Special characters are optional. This applies to signup, operator and admin account creation, password changes and password resets. Existing passwords continue to work.
 
@@ -143,13 +142,13 @@ New passwords require 6–1,024 characters, including at least one letter and on
 | --- | --- |
 | `GET /auth/providers` | Reports whether Google OAuth is configured so the console can show the Google sign-in button. |
 | `POST /auth/login` | Accepts `{ "email": "...", "password": "..." }`. Returns a one-hour JWT as `access_token` and sets a seven-day HttpOnly `refresh_token` cookie. |
-| `POST /auth/register` | Public signup with `{"email":"…","password":"…"}`. Returns `201` with a `USER` profile and one agent slot on the active Free plan. Duplicate email returns `409`. Sign in through `POST /auth/login` after signup. |
+| `POST /auth/register` | Public signup with `{"email":"…","password":"…"}`. Returns `201` with a `USER` profile and one Agent slot. Duplicate email returns `409`. Sign in through `POST /auth/login` after signup. |
 | `GET /auth/google` | Redirects to Google. Enable the route by configuring the three `GOOGLE_*` values and registering the exact callback URI. |
-| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active user with the Free plan and one agent slot on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
+| `GET /auth/google/callback` | Exchanges the authorization code using PKCE and verifies OAuth state, nonce, and the Google ID token. Signs in the account linked to the verified Google subject. Creates an active user with one Agent slot on the first sign-in for an unused verified email. An email already registered to another identity returns `409`. |
 | `POST /auth/refresh` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Rotates the cookie within the original seven-day session and returns a new access token. |
 | `POST /auth/logout` | Send the refresh cookie and `x-bktraffic-csrf: 1`. Revokes the current session, invalidates all access tokens issued for that session, and clears the cookie. Other sessions for the same account stay signed in. |
 | `GET /users?after=<cursor>` | Admin only. Lists up to 50 user accounts and returns `nextCursor` when another page is available. |
-| `POST /users` | Admin only. Creates a user with an active Free plan and one agent slot from `{"email":"…","password":"…"}`. |
+| `POST /users` | Admin only. Creates a user with one Agent slot from `{"email":"…","password":"…"}`. |
 | `GET /users/me` | Returns the signed-in user’s ID, email, display name, role, status, agent quota and `hasLocalPassword`. |
 | `PATCH /users/me` | Updates the display name. Send `{"displayName":"Edge operator"}`. The email remains the sign-in identity. |
 | `POST /auth/password/change` | Send a bearer token and `{"currentPassword":"…","newPassword":"…"}`. Returns `204` and ends all human sessions for the account. |
@@ -165,45 +164,25 @@ For browser Google sign-in, start at `GET /auth/google?console=1`. The callback 
 
 Use `Authorization: Bearer <access_token>` for human API requests. Access tokens issued before session-bound logout require a refresh to acquire a session ID.
 
-Account deletion removes the user and their refresh sessions and agents in one transaction. Nodes referenced by another agent stay in the graph. Active plans and pending requests are marked `CANCELLED`. Historical subscription, audit and submission records are retained. A pending Plus checkout must be reconciled before the account can be deleted.
+Account deletion returns `409` while a quota order is awaiting payment. Once pending orders are resolved, deletion removes the user, refresh sessions and owned agents in one transaction. Nodes referenced by another agent remain in the graph. Historical orders, audit and submission records are retained.
 
-## Subscriptions
+## Agent quota and purchases
 
-New user accounts receive Free during account creation. A welcome email is attempted once after the transaction commits when SMTP is configured. Set `WELCOME_DASHBOARD_URL` to the public dashboard URL when it differs from `/console` on the Google OAuth origin. Without either setting, the link defaults to `http://localhost:3000/console`.
+Every new user receives one Agent slot. Public and Private agents in `DRAFT`, `ONLINE`, `OFFLINE` or `PAUSED` use one slot each. Revoked agents release their slot.
 
-| Plan | Public agent quota | Duration |
-| --- | ---: | --- |
-| Free (`FREE`) | 1 | Until upgraded |
-| Plus (`PLUS`) | 10 | Until cancelled or the stored expiration is reached |
-
-| Endpoint | Contract |
+| Endpoint | Behavior |
 | --- | --- |
-| `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
-| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, and the account's current quota. Free activates immediately and repeated enrollment returns the same active subscription. A Plus request creates or reuses an `AWAITING_PAYMENT` checkout. The active plan remains Free until payOS confirms payment. |
-| `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
-| `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled, expired and replaced records. Pass `nextCursor` as `before` for the next page. |
-| `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active Plus plan. Cancelling a pending request preserves the active plan. Cancelling Plus returns the new active Free subscription and a quota of one. |
-| `POST /users/me/subscriptions/:subscriptionId/checkout` | The requester opens or resumes checkout for a Plus subscription awaiting payment. Returns the order code, amount, payment status and checkout URL while payable. |
-| `POST /users/me/subscriptions/:subscriptionId/payment/sync` | The requester or admin refreshes the payment status directly from payOS. |
-| `POST /payments/payos/webhook` | payOS notification. BKTraffic validates the checksum signature and checks the payment link status and amount with payOS before granting quota. |
+| `GET /billing/quota` | Returns `agentQuota`, `usedAgents`, `availableSlots`, pricing and up to 50 entries in `ordersHistory`. Pass `nextCursor` as `before` for the next page. |
+| `POST /billing/orders` | Accepts `{"quantity":3}` with an integer from 1 to 50. Reserves the order code and returns the payOS checkout URL, quantity and total. The checkout expires after 15 minutes. |
+| `POST /billing/orders/:orderCode/sync` | Looks up the caller's order with payOS and applies the confirmed status. |
+| `POST /billing/orders/:orderCode/cancel` | Requests cancellation of the caller's unpaid link with payOS. If payment already completed, it settles the purchase. |
+| `POST /billing/webhook/payos` | Verifies the signed payOS callback and checks the order and amount with payOS. |
 
-Confirmed Plus payment activates the new plan, marks the previous plan `SUPERSEDED`, and sets the public agent quota to ten in one PostgreSQL transaction. Cancelling Plus marks it `CANCELLED`. The backend checks for paid plans past their stored expiration at startup and every 30 seconds and marks them `EXPIRED`. Cancelling or expiring Plus activates Free in the same PostgreSQL transaction. When quota drops, the oldest non-revoked agents keep eligibility for Public mode. Agents beyond the quota switch to Private, lose FL grants and whitelist entries, and can keep running locally. Creating a Public agent or switching an agent to Public requires an available public slot.
+An order starts in `PENDING_PAYMENT`. A confirmed full payment changes it to `PAID` and increments the user's quota in the same transaction. Repeated callbacks and syncs credit each order once. An unpaid order can become `CANCELLED` or `EXPIRED` without changing the user's quota.
 
-### Plus checkout
+Set `AGENT_SLOT_PRICE_VND` to the price per slot (default 2,000 VND). Set all five `PAYOS_*` variables and register the backend's HTTPS `/billing/webhook/payos` URL in the payOS dashboard. Set the return and cancel URLs to the frontend origin. Checkout always sends the browser to `/console/billing` on that origin. See the [payOS API](https://payos.vn/docs/api/).
 
-Plus costs **2,000 VND once**. Set all five `PAYOS_*` variables in the runtime environment and register the server’s HTTPS `/payments/payos/webhook` URL in the payOS dashboard. Configure the return and cancel URLs to point to the frontend.
-
-Call checkout as soon as the Plus request is created and open its `checkoutUrl`. Checkout links expire after 15 minutes. After the browser returns, use payment sync to recover from a delayed webhook. Both settlement paths verify the payOS order and the full 2,000 VND payment before granting quota. Cancelling a request awaiting payment preserves the active plan. The backend closes any unpaid payOS link and retries failed closures in the background.
-
-Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user and subscription. Concurrent checkout calls return HTTP 409 while a request is in progress, including calls with different keys. Each retry verifies the current order with payOS. When payOS reports a saved link missing, checkout reserves a fresh order code and creates a replacement. Following an ambiguous link creation failure, checkout retries the same reserved order code while it remains valid.
-
-See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
-
-The compatibility route `POST /users/me/enroll-free-tier` also activates Free immediately or returns the active Free plan.
-
-Activation emails go to users after Free enrollment or confirmed Plus payment. Activation and password reset emails include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on background delivery.
-
-PostgreSQL schema migration 3 runs on backend startup. It activates Free for accounts with quota zero, marks all prior subscriptions for those accounts `CANCELLED`, and moves excess agents to Private. Run the new backend against the deployment database after stopping older instances that can still set quota to zero. Schema migration 4 moves existing pending Plus requests to `AWAITING_PAYMENT` and enforces one open request per user across both states. The older `migrate:subscriptions` command can identify Free Tier accounts with a legacy quota of five from the approval audit log.
+For an existing PostgreSQL deployment, stop old backend instances before starting the upgraded service. The startup migration preserves current quotas, assigns one slot where no quota is stored and archives the old subscription table. Reconcile and close any historical payOS links before changing the webhook destination. The migration archives historical checkout records and moves previously converted pending orders to `mongo_archive` under `quota_orders_from_legacy_checkouts`. Review that archive and the payOS dashboard for any historical payments still to reconcile. Update the webhook destination before accepting new purchases.
 
 ## Federated learning control plane
 
@@ -241,7 +220,7 @@ The FL controllers and DTOs include Swagger metadata. When generating an OpenAPI
 
 ## Agent workflows
 
-The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. A public draft reserves one public quota slot and can be reopened from the agents list.
+The Console wizard starts with `POST /agents` containing only `name` and optional `description`. The response is `{ agentId, status: "DRAFT" }`. Each draft reserves one quota slot and can be reopened from the agents list.
 
 - `POST /agents/:agentId/nodes` accepts `{ name, path }` and returns the agent-local alias, the resolved graph node ID and whether it matched. `GET /agents/:agentId/nodes` returns node labels and connections. `DELETE /agents/:agentId/nodes/:nodeId` removes a draft node and its incident connections.
 - `POST /agents/:agentId/connections` accepts graph node IDs as `{ source, target, twoWay }`. `DELETE /agents/:agentId/connections` removes the specified direction.
@@ -315,8 +294,8 @@ All routes below use the human bearer token. Agent machines continue to use `x-a
 | Endpoint | Who can call it | Effect |
 | --- | --- | --- |
 | `GET /agents?after=<cursor>` | User or admin | Returns up to 50 agent summaries and a `nextCursor`. Users see only their own agents. |
-| `GET /agents/stats` | User or admin | Returns total and enabled agents, public quota usage and distinct managed node count over the caller’s scope. Users also receive their quota limit. |
-| `GET /admin/stats/users` | Admin | Returns the number of user accounts, including suspended users, and separate counts for active accounts with an active FREE or PLUS subscription. |
+| `GET /agents/stats` | User or admin | Returns total and enabled agents, quota usage and distinct managed node count over the caller’s scope. Users also receive their quota limit. |
+| `GET /admin/stats/users` | Admin | Returns total and active user counts and their combined Agent quota. |
 | `GET /admin/stats/topology` | Admin | Returns system-wide total agents, enabled agents with routes, node documents and agent counts by heartbeat health. |
 | `GET /agents/health` | User | Counts owned agents by heartbeat status for the dashboard. |
 | `GET /agents/:agentId` | Owner or admin | Returns status, owner ID and node count for one agent. |
@@ -359,9 +338,10 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `AUTH_JWT_SECRET` | JWT signing secret of at least 32 characters. Required in production. Local development generates a per-process secret when omitted. |
 | `AUTH_SECURE_COOKIES` | Enables Secure cookies. Required in production. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` | OAuth client settings. Supply all three to enable Google sign-in. |
-| `SMTP_URL`, `SMTP_FROM` | SMTP connection URL and sender for subscription and password reset emails. Set both to enable delivery. |
+| `SMTP_URL`, `SMTP_FROM` | SMTP connection URL and sender for welcome and password reset emails. Set both to enable delivery. |
 | `PAYOS_CLIENT_ID`, `PAYOS_API_KEY`, `PAYOS_CHECKSUM_KEY` | Credentials for the payOS payment channel. Set them only in the runtime environment. |
-| `PAYOS_RETURN_URL`, `PAYOS_CANCEL_URL` | HTTPS frontend URLs used by payOS to redirect after checkout. |
+| `AGENT_SLOT_PRICE_VND` | Price per new Agent slot in VND, default 2,000. |
+| `PAYOS_RETURN_URL`, `PAYOS_CANCEL_URL` | HTTPS URLs that supply the frontend origins for payOS redirects to `/console/billing`. |
 | `FORECAST_TIME_BUCKET_MS` | Nearest target time bucket, 300000 ms. |
 | `FORECAST_MAX_CLOCK_SKEW_SECONDS` | Future inference time tolerance, 30 seconds. |
 | `FORECAST_RETENTION_SECONDS` | Prediction retention, 604800 seconds. |
@@ -385,5 +365,5 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 
 ## Observability
 
-The app writes logs through NestJS. Subscription emails report delivery failures in the application logs. PostgreSQL holds transaction-backed mutation audit records. For optional production telemetry, follow the [NestJS Observe SDK setup](https://docs.nestjs.com/observability/sdk).
+The app writes logs through NestJS. Welcome emails report delivery failures in the application logs. PostgreSQL holds transaction-backed mutation audit records. For optional production telemetry, follow the [NestJS Observe SDK setup](https://docs.nestjs.com/observability/sdk).
 
