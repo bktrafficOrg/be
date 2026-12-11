@@ -115,17 +115,17 @@ export class PayosClient {
     });
   }
 
-  getLink(orderCode: number) {
+  getLink(order: number | string) {
     return this.request(
-      '/' + orderCode.toString(),
+      '/' + order.toString(),
       linkDetails,
       'look up payment link',
     );
   }
 
-  cancelLink(orderCode: number, cancellationReason: string) {
+  cancelLink(order: number | string, cancellationReason: string) {
     return this.request(
-      `/${orderCode}/cancel`,
+      `/${order}/cancel`,
       linkDetails,
       'cancel payment link',
       { method: 'POST', body: JSON.stringify({ cancellationReason }) },

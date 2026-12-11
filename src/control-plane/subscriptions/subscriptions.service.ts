@@ -332,7 +332,10 @@ export class SubscriptionsService {
     try {
       let code = subscription.paymentOrderCode;
       let expiresAt = subscription.paymentLinkExpiresAt;
-      let link = code && expiresAt ? await this.payos.getLink(code) : null;
+      let link =
+        code && expiresAt
+          ? await this.findPayosLink(code, subscription.paymentLinkId)
+          : null;
       if (
         link &&
         (link.orderCode !== code ||
@@ -353,7 +356,7 @@ export class SubscriptionsService {
           (expiresAt && expiresAt.getTime() <= Date.now()))
       ) {
         link = await this.payos.cancelLink(
-          code,
+          link.id,
           'Replacing expired or outdated checkout',
         );
         if (
@@ -471,6 +474,14 @@ export class SubscriptionsService {
     };
   }
 
+  private async findPayosLink(
+    orderCode: number,
+    paymentLinkId?: string | null,
+  ) {
+    const link = await this.payos.getLink(orderCode);
+    return link ?? (paymentLinkId ? this.payos.getLink(paymentLinkId) : null);
+  }
+
   async syncPayment(actor: HumanPrincipal, subscriptionId: string) {
     const subscription = await this.graph.transact(async (session) => {
       const user = await this.requireActiveUser(actor, session);
@@ -489,7 +500,10 @@ export class SubscriptionsService {
       throw new ConflictException('No checkout has been started.');
     return this.applyPaymentStatus(
       subscription.paymentOrderCode,
-      await this.payos.getLink(subscription.paymentOrderCode),
+      await this.findPayosLink(
+        subscription.paymentOrderCode,
+        subscription.paymentLinkId,
+      ),
     );
   }
 
@@ -506,7 +520,10 @@ export class SubscriptionsService {
       return;
     if (payment.amount !== PLUS_PRICE_VND)
       throw new BadRequestException('Unexpected payOS payment amount.');
-    const link = await this.payos.getLink(payment.orderCode);
+    const link = await this.findPayosLink(
+      payment.orderCode,
+      payment.paymentLinkId,
+    );
     if (!link || link.id !== payment.paymentLinkId) {
       throw new BadGatewayException('payOS returned a different payment link.');
     }
@@ -742,9 +759,23 @@ export class SubscriptionsService {
     }
 
     try {
-      let link = await this.payos.getLink(code);
+      let link = await this.findPayosLink(code, subscription.paymentLinkId);
+      if (
+        link &&
+        (link.orderCode !== code ||
+          (subscription.paymentLinkId &&
+            link.id !== subscription.paymentLinkId))
+      ) {
+        this.logger.warn(
+          `payOS returned a different link for cancelled order ${code}.`,
+        );
+        return;
+      }
       if (link?.status === 'PENDING' && link.amountPaid === 0) {
-        link = await this.payos.cancelLink(code, 'Subscription was cancelled');
+        link = await this.payos.cancelLink(
+          link.id,
+          'Subscription was cancelled',
+        );
       }
       if (
         !link &&

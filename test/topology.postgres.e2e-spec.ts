@@ -2306,6 +2306,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
     let orderCode: number | undefined;
     let paid = false;
+    let lookupByLinkIdOnly = false;
     let amount = 2000;
     let failCreation = true;
     const attemptedCodes: number[] = [];
@@ -2341,7 +2342,9 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           },
         });
       }
-      if (!orderCode || !input.endsWith('/' + orderCode.toString())) {
+      const lookupId = orderCode &&
+        (lookupByLinkIdOnly ? linkId(orderCode) : orderCode.toString());
+      if (!lookupId || !input.endsWith('/' + lookupId)) {
         return Response.json({ code: '101', data: null }, { status: 400 });
       }
       return Response.json({
@@ -2404,6 +2407,9 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       expect((await checkout(key).expect(200)).body).toEqual(original);
     }
     expect(attemptedCodes).toHaveLength(2);
+    lookupByLinkIdOnly = true;
+    expect((await checkout('repeatable').expect(200)).body).toEqual(original);
+    expect(attemptedCodes).toHaveLength(2);
 
     // The previously returned URL can disappear at payOS, even for the same idempotency key.
     orderCode = undefined;
@@ -2452,13 +2458,13 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await sync().expect(502);
     await webhook(2000).expect(502);
     amount = 2000;
-    await webhook(2000).expect(200);
-    await webhook(2000).expect(200);
     await sync()
       .expect(200)
       .expect(({ body }) =>
         expect(body).toMatchObject({ status: 'ACTIVE', paymentStatus: 'PAID' }),
       );
+    await webhook(2000).expect(200);
+    await webhook(2000).expect(200);
     await checkout('repeatable').expect(409);
     await provision(token);
     const audit = app.get<Model<AuditLogEntity>>(
