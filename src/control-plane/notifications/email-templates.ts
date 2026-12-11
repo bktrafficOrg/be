@@ -110,29 +110,6 @@ export function passwordResetEmail(code: string, minutes: number) {
   });
 }
 
-export function subscriptionReviewEmail(
-  email: string,
-  userId: string,
-  subscriptionId: string,
-  planName: string,
-) {
-  return renderEmail({
-    subject: `BKTraffic Control Plane - ${planName} Approval Requested`,
-    category: 'Subscription review',
-    heading: 'A subscription request needs review',
-    intro: 'A user has requested a BKTraffic subscription.',
-    details: [
-      ['Requested plan', planName],
-      ['Applicant', email],
-      ['User ID', userId],
-      ['Request ID', subscriptionId],
-    ],
-    nextStep:
-      'Open Subscription Requests in the BKTraffic admin console to review the request and approve or decline it.',
-    note: 'You received this notification because you are an active BKTraffic administrator.',
-  });
-}
-
 export function subscriptionActivatedEmail(
   planName: string,
   maxAgentsAllowed: number,

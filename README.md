@@ -179,13 +179,10 @@ New user accounts receive Free during account creation. A welcome email is attem
 | Endpoint | Contract |
 | --- | --- |
 | `GET /users/subscription-plans` | Lists the available plans, quotas and whether payOS checkout applies. |
-| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, and the account's current quota. Plus starts in `AWAITING_PAYMENT`. A legacy Free enrollment request starts in `PENDING`. If Free is already active, a Free request returns the existing subscription as `ACTIVE`. One request can be pending at a time. |
+| `POST /users/me/subscriptions` | Requests a plan with `{"plan":"FREE"}` or `{"plan":"PLUS"}`. Returns `202`, the subscription ID, and the account's current quota. Free activates immediately and repeated enrollment returns the same active subscription. A Plus request creates or reuses an `AWAITING_PAYMENT` checkout. The active plan remains Free until payOS confirms payment. |
 | `GET /users/me/subscriptions/current` | Returns the active and pending plans and current quota independently of history pagination. |
 | `GET /users/me/subscriptions` | Returns the caller's subscription history, including pending, active, cancelled, expired and replaced records. Pass `nextCursor` as `before` for the next page. |
 | `DELETE /users/me/subscriptions/:subscriptionId` | Cancels the caller's pending request or active Plus plan. Cancelling a pending request preserves the active plan. Cancelling Plus returns the new active Free subscription and a quota of one. |
-| `GET /users/subscription-requests` | Admin only. Lists pending Free requests from active accounts. Pass `nextCursor` as `after` for the next page. |
-| `POST /users/subscription-requests/:subscriptionId/approve` | Admin only. Activates a pending Free request. |
-| `POST /users/subscription-requests/:subscriptionId/reject` | Admin only. Marks a pending Free request `REJECTED`. |
 | `POST /users/me/subscriptions/:subscriptionId/checkout` | The requester opens or resumes checkout for a Plus subscription awaiting payment. Returns the order code, amount, payment status and checkout URL while payable. |
 | `POST /users/me/subscriptions/:subscriptionId/payment/sync` | The requester or admin refreshes the payment status directly from payOS. |
 | `POST /payments/payos/webhook` | payOS notification. BKTraffic validates the checksum signature and checks the payment link status and amount with payOS before granting quota. |
@@ -202,9 +199,9 @@ Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user 
 
 See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
 
-The Free Tier routes `POST /users/me/enroll-free-tier`, `GET /users/free-tier-requests` and `POST /users/:userId/approve-free-tier` are also supported. A Free enrollment request returns the existing plan when Free is already active.
+The compatibility route `POST /users/me/enroll-free-tier` also activates Free immediately or returns the active Free plan.
 
-Free enrollment request emails go to active admins. Activation emails go to users after Free enrollment is approved or Plus payment is confirmed. Both notifications and password reset messages include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on delivery. Emails run in the background and pending requests are available in the admin API.
+Activation emails go to users after Free enrollment or confirmed Plus payment. Activation and password reset emails include HTML and plain-text versions. Configure `SMTP_URL` and `SMTP_FROM` to turn on background delivery.
 
 PostgreSQL schema migration 3 runs on backend startup. It activates Free for accounts with quota zero, marks all prior subscriptions for those accounts `CANCELLED`, and moves excess agents to Private. Run the new backend against the deployment database after stopping older instances that can still set quota to zero. Schema migration 4 moves existing pending Plus requests to `AWAITING_PAYMENT` and enforces one open request per user across both states. The older `migrate:subscriptions` command can identify Free Tier accounts with a legacy quota of five from the approval audit log.
 

@@ -1,14 +1,13 @@
-import { decode, json } from '../../storage/postgres-document.js';
+import { decode } from '../../storage/postgres-document.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { reconcilePublicAgentQuota } from '../../storage/public-agent-quota.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import type { ClientSession, Model } from 'mongoose';
-import { UserEntity, UserStatus } from '../identity/entities/user.entity.js';
+import { UserEntity } from '../identity/entities/user.entity.js';
 import {
   OPEN_SUBSCRIPTION_STATUSES,
   SubscriptionEntity,
-  SubscriptionPlan,
   SubscriptionStatus,
 } from './entities/subscription.entity.js';
 
@@ -24,10 +23,9 @@ export class SubscriptionsRepository {
     userId: string,
     status: SubscriptionStatus,
     session: ClientSession,
-    plan?: SubscriptionPlan,
   ) {
     return this.subscriptions
-      .findOne({ userId, status, ...(plan && { plan }) })
+      .findOne({ userId, status })
       .session(session)
       .lean()
       .exec();
@@ -109,8 +107,6 @@ export class SubscriptionsRepository {
     payment: Partial<
       Pick<
         SubscriptionEntity,
-        | 'approvedBy'
-        | 'approvedAt'
         | 'paymentOrderCode'
         | 'paymentOrderUnconfirmed'
         | 'paymentLinkExpiresAt'
@@ -134,13 +130,12 @@ export class SubscriptionsRepository {
   async activate(
     subscriptionId: string,
     maxAgentsAllowed: number,
-    approval: { approvedBy: string; approvedAt: Date } | undefined,
     session: ClientSession,
   ) {
     await this.subscriptions.updateOne(
       { _id: subscriptionId },
       {
-        $set: { status: SubscriptionStatus.ACTIVE, maxAgentsAllowed, ...approval },
+        $set: { status: SubscriptionStatus.ACTIVE, maxAgentsAllowed },
       },
       { session },
     );
@@ -151,8 +146,7 @@ export class SubscriptionsRepository {
     status:
       | SubscriptionStatus.CANCELLED
       | SubscriptionStatus.EXPIRED
-      | SubscriptionStatus.SUPERSEDED
-      | SubscriptionStatus.REJECTED,
+      | SubscriptionStatus.SUPERSEDED,
     endedAt: Date,
     session: ClientSession,
   ) {
@@ -243,39 +237,5 @@ export class SubscriptionsRepository {
       .limit(limit)
       .lean()
       .exec();
-  }
-
-  async pendingRequests(
-    after: string | undefined,
-    limit: number,
-    plan?: SubscriptionPlan,
-  ) {
-    const rows = await postgresFor(this.subscriptions.db).query<{ document: unknown }>(`
-      SELECT jsonb_strip_nulls(jsonb_build_object(
-        '_id', s.document->'_id', 'userId', s.document->'userId',
-        'plan', s.document->'plan', 'requestedAt', s.document->'requestedAt',
-        'approvedAt', s.document->'approvedAt', 'email', u.document->'email',
-        'openCheckout', s.document->>'paymentLinkExpiresAt' IS NOT NULL
-          AND s.document->>'paymentClosedAt' IS NULL
-      )) AS document
-      FROM subscriptions s
-      JOIN users u ON u.id = s.document->>'userId'
-        AND u.document->'status' = $1::jsonb
-      WHERE s.document->'status' = $2::jsonb
-        AND ($3::jsonb IS NULL OR s.document->'plan' = $3)
-        AND ($4::jsonb IS NULL OR s.document->'userId' > $4)
-      ORDER BY s.document->'userId'
-      LIMIT $5
-    `, [json(UserStatus.ACTIVE), json(SubscriptionStatus.PENDING),
-      plan ? json(plan) : null, after ? json(after) : null, limit]);
-    return rows.map(({ document }) => decode<{
-      _id: string;
-      userId: string;
-      email: string;
-      plan: SubscriptionPlan;
-      requestedAt: Date;
-      approvedAt?: Date;
-      openCheckout: boolean;
-    }>(document));
   }
 }

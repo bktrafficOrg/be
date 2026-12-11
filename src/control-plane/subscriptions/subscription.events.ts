@@ -1,10 +1,8 @@
 import type { SubscriptionPlan } from './entities/subscription.entity.js';
 
-export const SUBSCRIPTION_REQUESTED = 'subscription.requested';
-export const SUBSCRIPTION_APPROVED = 'subscription.approved';
+export const SUBSCRIPTION_ACTIVATED = 'subscription.activated';
 
 export interface SubscriptionNotification {
-  subscriptionId: string;
   userId: string;
   email: string;
   plan: SubscriptionPlan;

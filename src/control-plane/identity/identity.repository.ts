@@ -79,18 +79,6 @@ export class IdentityRepository {
     return this.users.exists({ email }).read('primary').exec();
   }
 
-  async findActiveAdminEmails() {
-    const admins = await this.users
-      .find(
-        { role: UserRole.ADMIN, status: UserStatus.ACTIVE },
-        { _id: 0, email: 1 },
-      )
-      .read('primary')
-      .lean()
-      .exec();
-    return admins.map(({ email }) => email);
-  }
-
   async findActiveUser(
     userId: string,
     session?: ClientSession,

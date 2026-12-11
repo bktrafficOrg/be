@@ -29,10 +29,7 @@ import {
   SubscriptionPlan,
   SubscriptionStatus,
 } from './entities/subscription.entity.js';
-import {
-  SUBSCRIPTION_APPROVED,
-  SUBSCRIPTION_REQUESTED,
-} from './subscription.events.js';
+import { SUBSCRIPTION_ACTIVATED } from './subscription.events.js';
 import { PayosClient, PLUS_PRICE_VND } from './payos.client.js';
 import {
   CHECKOUT_IN_PROGRESS,
@@ -72,7 +69,7 @@ export class SubscriptionsService {
       plans: Object.values(SubscriptionPlan).map((plan) => ({
         plan,
         maxAgentsAllowed: PLAN_QUOTAS[plan],
-        requiresApproval: plan === SubscriptionPlan.FREE,
+        requiresApproval: false,
         payment:
           plan === SubscriptionPlan.PLUS && this.payos.enabled
             ? {
@@ -87,12 +84,6 @@ export class SubscriptionsService {
   }
 
   async request(actor: HumanPrincipal, plan: SubscriptionPlan) {
-    const subscriptionId = randomUUID();
-    const maxAgentsAllowed = PLAN_QUOTAS[plan];
-    const status =
-      plan === SubscriptionPlan.PLUS
-        ? SubscriptionStatus.AWAITING_PAYMENT
-        : SubscriptionStatus.PENDING;
     const result = await this.graph.mutateGraph(async (session) => {
       const user = await this.requireActiveUser(actor, session);
       const active = await this.subscriptions.findForUser(
@@ -100,167 +91,119 @@ export class SubscriptionsService {
         SubscriptionStatus.ACTIVE,
         session,
       );
-      if (
-        plan === SubscriptionPlan.FREE &&
-        active?.plan === SubscriptionPlan.FREE
-      ) {
-        return { user, active };
+      if (plan === SubscriptionPlan.FREE && active?.plan === plan) {
+        return {
+          user,
+          subscription: active,
+          enrolled: false,
+          quota: user.maxAgentsAllowed,
+        };
       }
-      if (user.maxAgentsAllowed > 0 && (!active || active.plan === plan)) {
+      if (
+        active?.plan === SubscriptionPlan.PLUS ||
+        (!active && user.maxAgentsAllowed > 0)
+      ) {
         throw new BadRequestException(
           'User is already enrolled or has a higher tier',
         );
       }
-      if (await this.subscriptions.findOpenForUser(user._id, session)) {
-        throw new ConflictException(
-          'A subscription request is already pending',
+
+      const open = await this.subscriptions.findOpenForUser(user._id, session);
+      const now = new Date();
+      if (open?.status === SubscriptionStatus.PENDING) {
+        await this.subscriptions.end(
+          open._id,
+          SubscriptionStatus.SUPERSEDED,
+          now,
+          session,
         );
       }
-      await this.subscriptions.create(
-        {
-          _id: subscriptionId,
-          userId: user._id,
-          plan,
-          maxAgentsAllowed,
-          status,
-          requestedAt: new Date(),
-        },
-        session,
-      );
+
+      const free =
+        active ?? (await this.fallbackToFree(user._id, now, session));
+      const quota = active ? user.maxAgentsAllowed : free.maxAgentsAllowed;
+      if (!active) {
+        await this.audit.append(
+          {
+            actorId: user._id,
+            actorType: ActorType.HUMAN,
+            targetId: user._id,
+            action: 'FREE_TIER_ENROLLED',
+            metadata: {
+              subscriptionId: free._id,
+              plan: free.plan,
+              maxAgentsAllowed: quota,
+            },
+          },
+          session,
+        );
+      }
+      if (plan === SubscriptionPlan.FREE) {
+        return { user, subscription: free, enrolled: !active, quota };
+      }
+      if (open?.status === SubscriptionStatus.AWAITING_PAYMENT) {
+        return { user, subscription: open, enrolled: !active, quota };
+      }
+
+      const subscription: SubscriptionEntity = {
+        _id: randomUUID(),
+        userId: user._id,
+        plan,
+        maxAgentsAllowed: PLAN_QUOTAS[plan],
+        status: SubscriptionStatus.AWAITING_PAYMENT,
+        requestedAt: now,
+        expiresAt: null,
+      };
+      await this.subscriptions.create(subscription, session);
       await this.audit.append(
         {
           actorId: user._id,
           actorType: ActorType.HUMAN,
           targetId: user._id,
-          action:
-            plan === SubscriptionPlan.FREE
-              ? 'FREE_TIER_REQUESTED'
-              : 'SUBSCRIPTION_REQUESTED',
-          metadata: { subscriptionId, plan },
+          action: 'SUBSCRIPTION_REQUESTED',
+          metadata: { subscriptionId: subscription._id, plan },
         },
         session,
       );
-      return { user, active: null };
+      return { user, subscription, enrolled: !active, quota };
     });
 
-    const { user, active } = result;
-    if (active) {
-      return {
-        message: 'Free plan is active',
-        subscriptionId: active._id,
-        plan: active.plan,
-        status: active.status,
-        maxAgentsAllowed: user.maxAgentsAllowed,
-      };
-    }
-    if (status === SubscriptionStatus.PENDING) {
-      this.events.emit(SUBSCRIPTION_REQUESTED, {
-        subscriptionId,
+    const { user, subscription, enrolled, quota } = result;
+    if (enrolled) {
+      this.events.emit(SUBSCRIPTION_ACTIVATED, {
         userId: user._id,
         email: user.email,
-        plan,
-        maxAgentsAllowed,
+        plan: SubscriptionPlan.FREE,
+        maxAgentsAllowed: quota,
       });
     }
     return {
       message:
-        status === SubscriptionStatus.AWAITING_PAYMENT
-          ? 'Subscription is awaiting payment'
-          : 'Subscription request is pending admin approval',
-      subscriptionId,
-      plan,
-      status,
-      maxAgentsAllowed: user.maxAgentsAllowed,
+        subscription.status === SubscriptionStatus.ACTIVE
+          ? 'Free plan is active'
+          : 'Subscription is awaiting payment',
+      subscriptionId: subscription._id,
+      plan: subscription.plan,
+      status: subscription.status,
+      maxAgentsAllowed: quota,
     };
   }
 
-  async approve(
-    actor: HumanPrincipal,
-    target: { subscriptionId: string } | { freeTierUserId: string },
-  ) {
-    const result = await this.graph.mutateGraph(async (session) => {
-      await this.users.requireCurrentRole(
-        actor.userId,
-        UserRole.ADMIN,
-        session,
-        actor.authVersion,
-      );
-      const pending =
-        'subscriptionId' in target
-          ? await this.subscriptions.findById(target.subscriptionId, session)
-          : await this.subscriptions.findForUser(
-              target.freeTierUserId,
-              SubscriptionStatus.PENDING,
-              session,
-              SubscriptionPlan.FREE,
-            );
-      if (
-        pending?.status !== SubscriptionStatus.PENDING ||
-        pending.plan !== SubscriptionPlan.FREE
-      ) {
-        throw new NotFoundException('No pending subscription request');
-      }
-      const user = await this.identities.findActiveUser(
-        pending.userId,
-        session,
-      );
-      if (!user)
-        throw new NotFoundException(
-          'No pending subscription request for an active user',
-        );
-
-      const active = await this.subscriptions.findForUser(
-        user._id,
-        SubscriptionStatus.ACTIVE,
-        session,
-      );
-      if (
-        user.maxAgentsAllowed > 0 &&
-        (!active || active.plan === pending.plan)
-      ) {
-        throw new ConflictException(
-          'The current quota cannot be replaced by this request',
-        );
-      }
-      await this.activate(pending, active, session, actor.userId);
-      return {
-        subscriptionId: pending._id,
-        userId: user._id,
-        email: user.email,
-        plan: pending.plan,
-        maxAgentsAllowed: pending.maxAgentsAllowed,
-        status: SubscriptionStatus.ACTIVE as const,
-      };
-    });
-
-    this.events.emit(SUBSCRIPTION_APPROVED, result);
-    const { email: _email, ...response } = result;
-    return { message: 'Subscription activated', ...response };
-  }
-
-  private async activate(
+  private async activatePaidSubscription(
     pending: SubscriptionEntity,
     active: SubscriptionEntity | null,
     session: ClientSession,
-    approvedBy?: string,
   ) {
-    const now = new Date();
     if (active) {
       await this.subscriptions.end(
         active._id,
         SubscriptionStatus.SUPERSEDED,
-        now,
+        new Date(),
         session,
       );
     }
-    const maxAgentsAllowed = PLAN_QUOTAS[pending.plan];
-    const paid = approvedBy === undefined;
-    await this.subscriptions.activate(
-      pending._id,
-      maxAgentsAllowed,
-      approvedBy ? { approvedBy, approvedAt: now } : undefined,
-      session,
-    );
+    const maxAgentsAllowed = PLAN_QUOTAS.PLUS;
+    await this.subscriptions.activate(pending._id, maxAgentsAllowed, session);
     await this.subscriptions.setQuota(
       pending.userId,
       maxAgentsAllowed,
@@ -268,24 +211,18 @@ export class SubscriptionsService {
     );
     await this.audit.append(
       {
-        actorId: approvedBy ?? 'payOS',
-        actorType: paid ? ActorType.MACHINE : ActorType.HUMAN,
+        actorId: 'payOS',
+        actorType: ActorType.MACHINE,
         targetId: pending.userId,
-        action: paid
-          ? 'SUBSCRIPTION_PAYMENT_CONFIRMED'
-          : pending.plan === SubscriptionPlan.FREE
-            ? 'FREE_TIER_ENROLLED'
-            : 'SUBSCRIPTION_APPROVED',
+        action: 'SUBSCRIPTION_PAYMENT_CONFIRMED',
         metadata: {
           subscriptionId: pending._id,
           plan: pending.plan,
           maxAgentsAllowed,
           previousSubscriptionId: active?._id,
-          ...(paid && {
-            orderCode: pending.paymentOrderCode,
-            amount: PLUS_PRICE_VND,
-            currency: 'VND',
-          }),
+          orderCode: pending.paymentOrderCode,
+          amount: PLUS_PRICE_VND,
+          currency: 'VND',
         },
       },
       session,
@@ -605,12 +542,11 @@ export class SubscriptionsService {
           },
           session,
         );
-        await this.activate(subscription, active, session);
+        await this.activatePaidSubscription(subscription, active, session);
         return {
           status: SubscriptionStatus.ACTIVE,
           paymentStatus: 'PAID',
           notification: {
-            subscriptionId: subscription._id,
             userId: subscription.userId,
             email: user.email,
             plan: subscription.plan,
@@ -657,7 +593,7 @@ export class SubscriptionsService {
     });
 
     const { notification, ...response } = result;
-    if (notification) this.events.emit(SUBSCRIPTION_APPROVED, notification);
+    if (notification) this.events.emit(SUBSCRIPTION_ACTIVATED, notification);
     return response;
   }
 
@@ -858,64 +794,9 @@ export class SubscriptionsService {
     return subscription;
   }
 
-  async reject(actor: HumanPrincipal, subscriptionId: string) {
-    return this.graph.mutateGraph(async (session) => {
-      await this.users.requireCurrentRole(
-        actor.userId,
-        UserRole.ADMIN,
-        session,
-        actor.authVersion,
-      );
-      const subscription = await this.subscriptions.findById(
-        subscriptionId,
-        session,
-      );
-      if (!subscription) throw new NotFoundException('Subscription not found.');
-      if (subscription.status === SubscriptionStatus.REJECTED) {
-        return { subscriptionId, status: subscription.status };
-      }
-      if (subscription.status !== SubscriptionStatus.PENDING) {
-        throw new ConflictException('Only pending requests can be rejected.');
-      }
-      await this.subscriptions.end(
-        subscriptionId,
-        SubscriptionStatus.REJECTED,
-        new Date(),
-        session,
-      );
-      await this.audit.append(
-        {
-          actorId: actor.userId,
-          actorType: ActorType.HUMAN,
-          action: 'SUBSCRIPTION_REJECTED',
-          targetId: subscription.userId,
-          metadata: { subscriptionId, plan: subscription.plan },
-        },
-        session,
-      );
-      return { subscriptionId, status: SubscriptionStatus.REJECTED };
-    });
-  }
-
   @OnEvent(USER_DELETED, { suppressErrors: false })
   async cancelDeletedAccountSubscriptions({ userId, session }: UserDeleted) {
     await this.subscriptions.cancelCurrentForUser(userId, session);
-  }
-
-  async listPending(after: string | undefined, plan?: SubscriptionPlan) {
-    const rows = await this.subscriptions.pendingRequests(
-      after,
-      PAGE_SIZE + 1,
-      plan,
-    );
-    const requests = rows
-      .slice(0, PAGE_SIZE)
-      .map(({ _id, ...row }) => ({ subscriptionId: _id, ...row }));
-    return {
-      requests,
-      nextCursor:
-        rows.length > PAGE_SIZE ? requests[PAGE_SIZE - 1].userId : null,
-    };
   }
 
   current(actor: HumanPrincipal) {
@@ -928,8 +809,9 @@ export class SubscriptionsService {
         SubscriptionStatus.ACTIVE,
         session,
       );
-      const pending = await this.subscriptions.findOpenForUser(
+      const pending = await this.subscriptions.findForUser(
         actor.userId,
+        SubscriptionStatus.AWAITING_PAYMENT,
         session,
       );
       return {

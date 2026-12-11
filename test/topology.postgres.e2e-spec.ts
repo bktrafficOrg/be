@@ -2292,6 +2292,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       status: 'AWAITING_PAYMENT',
       maxAgentsAllowed: 1,
     });
+    const retried = await http()
+      .post('/users/me/subscriptions')
+      .auth(token, bearer)
+      .send({ plan: 'PLUS' })
+      .expect(202);
+    expect(retried.body).toEqual(requested.body);
     const subscriptionId = requested.body.subscriptionId as string;
     const path = `/users/me/subscriptions/${subscriptionId}`;
     const sync = () =>
@@ -2787,131 +2793,63 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await login('owner@example.com');
   });
 
-  it('queues one Free Tier request and activates quota only after a single admin approval', async () => {
+  it('activates Free once for concurrent enrollments with a legacy request', async () => {
     const legacyEmail = 'legacy-free@example.com';
-    await users.create({
+    const user = await users.create({
       _id: randomUUID(),
       email: legacyEmail,
       role: UserRole.USER,
       passwordHash: await hash(password),
     });
-    const token = (await login(legacyEmail)).body.access_token as string;
-    const enroll = () =>
-      http().post('/users/me/enroll-free-tier').auth(token, { type: 'bearer' });
-    await http().post('/users/me/enroll-free-tier').expect(401);
-    await http()
-      .get('/users/free-tier-requests')
-      .auth(token, { type: 'bearer' })
-      .expect(403);
-    let finishDelivery!: () => void;
-    const pendingDelivery = new Promise<void>((resolve) => {
-      finishDelivery = resolve;
+    const subscriptions = app.get<Model<SubscriptionEntity>>(
+      getModelToken(SubscriptionEntity.name),
+    );
+    const legacy = await subscriptions.create({
+      _id: randomUUID(),
+      userId: user._id,
+      plan: SubscriptionPlan.FREE,
+      status: SubscriptionStatus.PENDING,
+      maxAgentsAllowed: 1,
     });
-    sendMail.mockReturnValue(pendingDelivery);
+    const token = (await login(legacyEmail)).body.access_token as string;
+    const bearer = { type: 'bearer' } as const;
+    const enroll = () =>
+      http().post('/users/me/enroll-free-tier').auth(token, bearer);
+    await http().post('/users/me/enroll-free-tier').expect(401);
+    await http().get('/users/free-tier-requests').auth(admin, bearer).expect(404);
 
-    try {
-      const responses = await Promise.all([enroll(), enroll()]);
-      expect(
-        responses.map(({ status }) => status).sort((a, b) => a - b),
-      ).toEqual([202, 409]);
-      expect(
-        responses.find(({ status }) => status === 202)?.body,
-      ).toMatchObject({
-        status: 'PENDING',
-        maxAgentsAllowed: 0,
-      });
-      await vi.waitFor(() =>
-        expect(sendMail).toHaveBeenCalledExactlyOnceWith({
-          to: 'admin@example.com',
-          subject: 'BKTraffic Control Plane - Free Tier Approval Requested',
-          text: expect.stringContaining(legacyEmail),
-          html: expect.stringContaining('A subscription request needs review'),
-        }),
-      );
-      await http()
-        .post('/agents')
-        .auth(token, { type: 'bearer' })
-        .send({ paths: [firstPath] })
-        .expect(403);
-
-      const user = await users
-        .findOne({ email: legacyEmail })
-        .lean()
-        .orFail();
-      const adminUser = await users
-        .findOne({ role: UserRole.ADMIN })
-        .lean()
-        .orFail();
-      const listRequests = () =>
-        http().get('/users/free-tier-requests').auth(admin, { type: 'bearer' });
-      expect((await listRequests().expect(200)).body).toEqual({
-        requests: [
-          {
-            userId: user._id,
-            email: user.email,
-            requestedAt: expect.any(String),
-          },
-        ],
-        nextCursor: null,
-      });
-
-      const approve = (accessToken: string) =>
-        http()
-          .post(`/users/${user._id}/approve-free-tier`)
-          .auth(accessToken, { type: 'bearer' });
-      await approve(token).expect(403);
-      const approvals = await Promise.all([approve(admin), approve(admin)]);
-      expect(
-        approvals.map(({ status }) => status).sort((a, b) => a - b),
-      ).toEqual([200, 404]);
-      expect(
-        approvals.find(({ status }) => status === 200)?.body,
-      ).toMatchObject({
-        userId: user._id,
-        maxAgentsAllowed: 1,
-      });
-      await vi.waitFor(() =>
-        expect(sendMail).toHaveBeenNthCalledWith(2, {
-          to: user.email,
-          subject: 'Welcome to BKTraffic Control Plane - Free Tier Activated',
-          text: expect.stringContaining('Edge agent quota: 1'),
-          html: expect.stringContaining('Your Free Tier plan is active'),
-        }),
-      );
-      expect(sendMail).toHaveBeenCalledTimes(2);
-      expect((await listRequests().expect(200)).body).toEqual({
-        requests: [],
-        nextCursor: null,
-      });
-      expect((await enroll().expect(202)).body).toMatchObject({
-        status: 'ACTIVE',
-      });
-      const logs = app.get<Model<AuditLogEntity>>(
-        getModelToken(AuditLogEntity.name),
-      );
-      expect(
-        await logs.countDocuments({
-          actorId: user._id,
-          targetId: user._id,
-          action: 'FREE_TIER_REQUESTED',
-        }),
-      ).toBe(1);
-      expect(
-        await logs.countDocuments({
-          actorId: adminUser._id,
-          targetId: user._id,
-          action: 'FREE_TIER_ENROLLED',
-        }),
-      ).toBe(1);
-      await provision(token);
-      await http()
-        .post('/agents')
-        .auth(token, { type: 'bearer' })
-        .send({ paths: [firstPath] })
-        .expect(403);
-    } finally {
-      finishDelivery();
-    }
+    const responses = await Promise.all([enroll().expect(202), enroll().expect(202)]);
+    expect(responses[0].body).toMatchObject({
+      plan: 'FREE',
+      status: 'ACTIVE',
+      maxAgentsAllowed: 1,
+    });
+    expect(responses[1].body).toEqual(responses[0].body);
+    expect(
+      (await subscriptions.findById(legacy._id).lean().orFail()).status,
+    ).toBe(SubscriptionStatus.SUPERSEDED);
+    await vi.waitFor(() =>
+      expect(sendMail).toHaveBeenCalledExactlyOnceWith({
+        to: user.email,
+        subject: 'Welcome to BKTraffic Control Plane - Free Tier Activated',
+        text: expect.stringContaining('Edge agent quota: 1'),
+        html: expect.stringContaining('Your Free Tier plan is active'),
+      }),
+    );
+    const logs = app.get<Model<AuditLogEntity>>(getModelToken(AuditLogEntity.name));
+    expect(
+      await logs.countDocuments({
+        actorId: user._id,
+        targetId: user._id,
+        action: 'FREE_TIER_ENROLLED',
+      }),
+    ).toBe(1);
+    await provision(token);
+    await http()
+      .post('/agents')
+      .auth(token, bearer)
+      .send({ paths: [firstPath] })
+      .expect(403);
   });
 
   it('upgrades Free to Plus without stacking, then cancels the active package', async () => {
