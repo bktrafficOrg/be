@@ -54,6 +54,15 @@ export class SubscriptionEntity {
   @Prop({ type: String })
   paymentLinkId?: string;
 
+  @Prop({ type: String })
+  paymentCheckoutUrl?: string | null;
+
+  @Prop({ type: String })
+  paymentCheckoutAttemptId?: string;
+
+  @Prop({ type: Date })
+  paymentCheckoutAttemptExpiresAt?: Date;
+
   @Prop({ type: Date })
   paymentClosedAt?: Date;
 

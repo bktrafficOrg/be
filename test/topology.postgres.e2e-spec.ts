@@ -26,6 +26,7 @@ import {
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
+import { CheckoutIdempotencyInterceptor } from '../src/control-plane/subscriptions/checkout-idempotency.interceptor.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
 import { FlServerEntity } from '../src/control-plane/fl/fl.entities.js';
@@ -59,6 +60,7 @@ vi.mock('nodemailer', () => ({
 }));
 
 const uri = process.env.BKTRAFFIC_TEST_POSTGRES_URL;
+const checkoutRedisUrl = process.env.BKTRAFFIC_TEST_REDIS_URL;
 const firstPath = [
   [10.771, 106.657],
   [10.7711, 106.6571],
@@ -156,11 +158,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     rateLimiter = new ThrottlerStorageService();
     config = parseApplicationConfig({
       ...process.env,
+      ...(checkoutRedisUrl && { REDIS_URL: checkoutRedisUrl }),
       SMTP_URL: 'smtps://smtp.example.com:465',
       SMTP_FROM: 'welcome@example.com',
     });
     config.payos = undefined;
-    const fixture = await Test.createTestingModule({ imports: [AppModule] })
+    const builder = Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(applicationConfig.KEY)
       .useValue(config)
       .overrideProvider(getConnectionToken())
@@ -178,8 +181,14 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
             return { subject: '987654321', email: 'owner@example.com' };
           return { subject: '555555555', email: 'new-google@example.com' };
         },
-      })
-      .compile();
+      });
+    if (!checkoutRedisUrl) {
+      builder.overrideInterceptor(CheckoutIdempotencyInterceptor).useValue({
+        intercept: (_context: unknown, next: { handle: () => unknown }) =>
+          next.handle(),
+      });
+    }
+    const fixture = await builder.compile();
     users = fixture.get(getModelToken(UserEntity.name));
     agents = fixture.get(getModelToken(AgentEntity.name));
     nodes = fixture.get(getModelToken(NodeEntity.name));
@@ -2263,6 +2272,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .expect(202);
     const subscriptionId = requested.body.subscriptionId as string;
     const path = `/users/me/subscriptions/${subscriptionId}`;
+    const [reserved] = await storage.query<{ code: number }>(
+      `SELECT document->'paymentOrderCode' AS code FROM subscriptions WHERE id = $1`,
+      [subscriptionId],
+    );
+    expect(reserved.code).toBeGreaterThan(0);
+    await http().post(path + '/payment/sync').auth(token, bearer).expect(409);
     await http()
       .post(path + '/checkout')
       .auth(token, bearer)
@@ -2281,8 +2296,12 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
     let orderCode: number | undefined;
     let paid = false;
+    let hidePaymentLink = false;
+    let failCreation = true;
+    const creationStarted = Promise.withResolvers<void>();
+    const allowCreation = Promise.withResolvers<void>();
     const paymentLinkId = '1'.repeat(32);
-    const fetchMock = vi.fn((_input: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (_input: string, init?: RequestInit) => {
       if (init?.method === 'POST') {
         if (typeof init.body !== 'string')
           throw new Error('Expected a JSON checkout request.');
@@ -2291,15 +2310,24 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           amount: number;
           signature: string;
         };
-        orderCode = submitted.orderCode;
+        expect(submitted.orderCode).toBe(reserved.code);
         expect(submitted.amount).toBe(1000);
         expect(submitted.signature).toMatch(/^[a-f\d]{64}$/);
+        if (failCreation) {
+          failCreation = false;
+          return new Response(null, { status: 502 });
+        }
+        creationStarted.resolve();
+        await allowCreation.promise;
+        orderCode = submitted.orderCode;
         return Response.json({
           code: '00',
           data: { paymentLinkId, orderCode, amount: 1000, currency: 'VND' },
         });
       }
-      if (!orderCode) return Response.json({ code: '231', data: null });
+      if (!orderCode || hidePaymentLink) {
+        return Response.json({ code: '231', data: null }, { status: 400 });
+      }
       return Response.json({
         code: '00',
         data: {
@@ -2314,12 +2342,26 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const checkout = () =>
-      http()
-        .post(path + '/checkout')
-        .auth(token, bearer)
-        .expect(200);
-    expect((await checkout()).body).toMatchObject({
+    const checkout = (key?: string) => {
+      const operation = http().post(path + '/checkout').auth(token, bearer);
+      return key ? operation.set('Idempotency-Key', key) : operation;
+    };
+    await checkout().expect(502);
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('POST');
+    const inFlight = checkout().expect(200).then((reply) => reply);
+    try {
+      await Promise.race([creationStarted.promise, inFlight]);
+      for (const key of [undefined, 'parallel']) {
+        await checkout(key).expect(409).expect(({ body }) => {
+          expect(body.message).toBe('Checkout is already in progress');
+        });
+      }
+    } finally {
+      allowCreation.resolve();
+      await inFlight;
+    }
+    const original = (await inFlight).body;
+    expect(original).toMatchObject({
       orderCode,
       amount: 1000,
       checkoutUrl: `https://pay.payos.vn/web/${paymentLinkId}`,
@@ -2336,10 +2378,26 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         paymentOrderCode: orderCode,
       },
     });
-    await checkout();
-    expect(
-      fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST'),
-    ).toHaveLength(1);
+    const upstreamCalls = fetchMock.mock.calls.length;
+    for (const key of [undefined, 'another-key', 'another-key']) {
+      expect((await checkout(key).expect(200)).body).toEqual(original);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(upstreamCalls);
+
+    // Imported checkouts can have a payOS link ID without a saved checkout URL.
+    await storage.query(
+      `UPDATE subscriptions SET document = document - 'paymentCheckoutUrl' WHERE id = $1`,
+      [subscriptionId],
+    );
+    hidePaymentLink = true;
+    await checkout('previously-created-link').expect(502);
+    expect(fetchMock).toHaveBeenCalledTimes(upstreamCalls + 1);
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.method).toBeUndefined();
+    hidePaymentLink = false;
+    expect((await checkout('previously-created-link').expect(200)).body).toEqual(
+      original,
+    );
+
     await http().delete(path).auth(token, bearer).expect(409);
     await provision(token);
     await http()
@@ -2367,6 +2425,11 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     paid = true;
     await webhook(signature).expect(200);
     await webhook(signature).expect(200);
+    if (checkoutRedisUrl) {
+      expect((await checkout().expect(200)).body).toEqual(original);
+      expect((await checkout('another-key').expect(200)).body).toEqual(original);
+    }
+    await checkout('new-after-payment').expect(409);
     await provision(token);
     const audit = app.get<Model<AuditLogEntity>>(
       getModelToken(AuditLogEntity.name),

@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   BadGatewayException,
   BadRequestException,
@@ -6,6 +6,7 @@ import {
   ConflictException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -33,12 +34,18 @@ import {
   SUBSCRIPTION_REQUESTED,
 } from './subscription.events.js';
 import { PayosClient, PLUS_PRICE_VND } from './payos.client.js';
+import {
+  CHECKOUT_IN_PROGRESS,
+  CHECKOUT_LOCK_SECONDS,
+} from './checkout.constants.js';
 import { SubscriptionsRepository } from './subscriptions.repository.js';
 
 const PAGE_SIZE = 50;
 
 @Injectable()
 export class SubscriptionsService {
+  private readonly logger = new Logger(SubscriptionsService.name);
+
   constructor(
     @Inject(RegistrationRepository)
     private readonly graph: RegistrationRepository,
@@ -110,6 +117,10 @@ export class SubscriptionsService {
           maxAgentsAllowed,
           status: SubscriptionStatus.PENDING,
           requestedAt: new Date(),
+          ...(plan === SubscriptionPlan.PLUS && {
+            paymentOrderCode:
+              await this.subscriptions.allocatePaymentOrderCode(session),
+          }),
         },
         session,
       );
@@ -309,14 +320,15 @@ export class SubscriptionsService {
   async checkout(actor: HumanPrincipal, subscriptionId: string) {
     if (!this.payos.enabled)
       throw new ServiceUnavailableException('payOS is not configured.');
+    const attemptId = randomUUID();
     const order = await this.graph.mutateGraph(async (session) => {
       await this.requireActiveUser(actor, session);
-      const subscription = await this.subscriptions.findById(
+      const subscription = await this.subscriptions.findOwnedForUpdate(
         subscriptionId,
+        actor.userId,
         session,
       );
-      if (subscription?.userId !== actor.userId)
-        throw new NotFoundException('Subscription not found.');
+      if (!subscription) throw new NotFoundException('Subscription not found.');
       if (
         subscription.status !== SubscriptionStatus.PENDING ||
         subscription.plan !== SubscriptionPlan.PLUS ||
@@ -327,53 +339,125 @@ export class SubscriptionsService {
           'The subscription is not awaiting payment.',
         );
       }
-      if (subscription.paymentOrderCode && subscription.paymentLinkExpiresAt) {
+      const now = Date.now();
+      if (
+        subscription.paymentOrderCode &&
+        subscription.paymentCheckoutUrl &&
+        subscription.paymentLinkExpiresAt &&
+        subscription.paymentLinkExpiresAt.getTime() > now
+      ) {
         return {
+          kind: 'existing' as const,
           code: subscription.paymentOrderCode,
-          expiresAt: subscription.paymentLinkExpiresAt,
+          checkoutUrl: subscription.paymentCheckoutUrl,
         };
       }
-      const code = randomInt(1, 2 ** 47);
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+      if (
+        (subscription.paymentCheckoutAttemptExpiresAt?.getTime() ?? 0) > now
+      ) {
+        throw new ConflictException(CHECKOUT_IN_PROGRESS);
+      }
+      // Older requests get a code once on their first checkout.
+      const code =
+        subscription.paymentOrderCode ??
+        (await this.subscriptions.allocatePaymentOrderCode(session));
+      const expiresAt =
+        subscription.paymentLinkExpiresAt ?? new Date(now + 15 * 60 * 1000);
       await this.subscriptions.updatePayment(
         subscriptionId,
         {
           paymentOrderCode: code,
           paymentLinkExpiresAt: expiresAt,
+          paymentCheckoutAttemptId: attemptId,
+          paymentCheckoutAttemptExpiresAt: new Date(
+            now + CHECKOUT_LOCK_SECONDS * 1000,
+          ),
         },
         session,
       );
-      return { code, expiresAt };
+      return {
+        kind: 'attempt' as const,
+        code,
+        expiresAt,
+        startedPreviously: Boolean(subscription.paymentLinkExpiresAt),
+        hasPaymentLink: Boolean(subscription.paymentLinkId),
+      };
     });
 
-    let link = await this.payos.getLink(order.code);
-    if (!link && order.expiresAt.getTime() > Date.now()) {
-      try {
-        const created = await this.payos.createLink(
-          order.code,
-          order.expiresAt,
+    const payment = {
+      subscriptionId,
+      orderCode: order.code,
+      amount: PLUS_PRICE_VND,
+      currency: 'VND' as const,
+    };
+    if (order.kind === 'existing') {
+      return {
+        ...payment,
+        status: SubscriptionStatus.PENDING,
+        paymentStatus: 'PENDING',
+        checkoutUrl: order.checkoutUrl,
+      };
+    }
+
+    try {
+      const link = await this.checkoutLink(
+        order.code,
+        order.expiresAt,
+        order.startedPreviously,
+        order.hasPaymentLink,
+      );
+      const result = await this.applyPaymentStatus(order.code, link, attemptId);
+      return { ...payment, ...result };
+    } finally {
+      await this.subscriptions
+        .releaseCheckoutAttempt(subscriptionId, attemptId)
+        .catch(() => {
+          this.logger.warn('Could not release the PostgreSQL checkout lease.');
+        });
+    }
+  }
+
+  private async checkoutLink(
+    code: number,
+    expiresAt: Date,
+    startedPreviously: boolean,
+    hasPaymentLink: boolean,
+  ) {
+    try {
+      let link = startedPreviously ? await this.payos.getLink(code) : null;
+      if (link || expiresAt.getTime() <= Date.now()) return link;
+      if (hasPaymentLink) {
+        throw new BadGatewayException(
+          'Could not verify the payment with payOS.',
         );
+      }
+
+      try {
+        const created = await this.payos.createLink(code, expiresAt);
         if (
           !created ||
-          created.orderCode !== order.code ||
+          created.orderCode !== code ||
           created.amount !== PLUS_PRICE_VND
         ) {
           throw new BadGatewayException('payOS returned a different order.');
         }
       } catch (error) {
-        link = await this.payos.getLink(order.code);
+        // A timeout may have occurred after payOS created the link.
+        link = await this.payos.getLink(code).catch(() => null);
         if (!link) throw error;
+        return link;
       }
-      link ??= await this.payos.getLink(order.code);
+
+      link = await this.payos.getLink(code);
+      if (!link)
+        throw new BadGatewayException(
+          'Could not verify the payment with payOS.',
+        );
+      return link;
+    } catch (error) {
+      if (error instanceof BadGatewayException) throw error;
+      throw new BadGatewayException('Could not verify the payment with payOS.');
     }
-    const result = await this.applyPaymentStatus(order.code, link);
-    return {
-      subscriptionId,
-      orderCode: order.code,
-      amount: PLUS_PRICE_VND,
-      currency: 'VND',
-      ...result,
-    };
   }
 
   async syncPayment(actor: HumanPrincipal, subscriptionId: string) {
@@ -386,7 +470,7 @@ export class SubscriptionsService {
     ) {
       throw new NotFoundException('Subscription not found.');
     }
-    if (!subscription.paymentOrderCode)
+    if (!subscription.paymentOrderCode || !subscription.paymentLinkExpiresAt)
       throw new ConflictException('No checkout has been started.');
     return this.applyPaymentStatus(
       subscription.paymentOrderCode,
@@ -399,7 +483,12 @@ export class SubscriptionsService {
     const subscription = await this.subscriptions.findByPaymentOrderCode(
       payment.orderCode,
     );
-    if (!subscription || subscription.paidAt || payment.code !== '00') return;
+    if (
+      !subscription?.paymentLinkExpiresAt ||
+      subscription.paidAt ||
+      payment.code !== '00'
+    )
+      return;
     const link = await this.payos.getLink(payment.orderCode);
     if (!link || link.id !== payment.paymentLinkId) {
       throw new BadGatewayException('payOS returned a different payment link.');
@@ -418,6 +507,7 @@ export class SubscriptionsService {
   private async applyPaymentStatus(
     orderCode: number,
     link: Awaited<ReturnType<PayosClient['getLink']>>,
+    attemptId?: string,
   ) {
     if (
       link &&
@@ -433,6 +523,9 @@ export class SubscriptionsService {
         session,
       );
       if (!subscription) throw new NotFoundException('Subscription not found.');
+      if (attemptId && subscription.paymentCheckoutAttemptId !== attemptId) {
+        throw new ConflictException(CHECKOUT_IN_PROGRESS);
+      }
       if (subscription.paidAt) {
         return { status: subscription.status, paymentStatus: 'PAID' };
       }
@@ -472,6 +565,7 @@ export class SubscriptionsService {
           {
             paidAt: new Date(),
             paymentLinkId: link.id,
+            paymentCheckoutUrl: null,
           },
           session,
         );
@@ -509,25 +603,30 @@ export class SubscriptionsService {
       if (closed) {
         await this.subscriptions.updatePayment(
           subscription._id,
-          { paymentClosedAt: new Date() },
+          { paymentClosedAt: new Date(), paymentCheckoutUrl: null },
           session,
         );
         return { status: subscription.status, paymentStatus: 'CLOSED' };
       }
-      if (link && !subscription.paymentLinkId) {
+      const checkoutUrl =
+        link?.status === 'PENDING' && !passedExpiry
+          ? `https://pay.payos.vn/web/${link.id}`
+          : null;
+      if (
+        link &&
+        (!subscription.paymentLinkId ||
+          (subscription.paymentCheckoutUrl ?? null) !== checkoutUrl)
+      ) {
         await this.subscriptions.updatePayment(
           subscription._id,
-          { paymentLinkId: link.id },
+          { paymentLinkId: link.id, paymentCheckoutUrl: checkoutUrl },
           session,
         );
       }
       return {
         status: subscription.status,
         paymentStatus: link?.status ?? 'PENDING',
-        ...(link?.status === 'PENDING' &&
-          !passedExpiry && {
-            checkoutUrl: `https://pay.payos.vn/web/${link.id}`,
-          }),
+        ...(checkoutUrl && { checkoutUrl }),
       };
     });
 
@@ -538,7 +637,7 @@ export class SubscriptionsService {
 
   private requireCheckoutClosed(subscription: SubscriptionEntity) {
     if (
-      subscription.paymentOrderCode &&
+      subscription.paymentLinkExpiresAt &&
       !subscription.paymentClosedAt &&
       !subscription.paidAt
     ) {
@@ -693,8 +792,20 @@ export class SubscriptionsService {
     });
   }
 
-  private toResponse({ _id, userId: _userId, ...record }: SubscriptionEntity) {
-    return { subscriptionId: _id, ...record };
+  private toResponse({
+    _id,
+    userId: _userId,
+    paymentOrderCode,
+    paymentCheckoutUrl: _paymentCheckoutUrl,
+    paymentCheckoutAttemptId: _paymentCheckoutAttemptId,
+    paymentCheckoutAttemptExpiresAt: _paymentCheckoutAttemptExpiresAt,
+    ...record
+  }: SubscriptionEntity) {
+    return {
+      subscriptionId: _id,
+      ...record,
+      ...(record.paymentLinkExpiresAt && { paymentOrderCode }),
+    };
   }
 
   async history(actor: HumanPrincipal, before?: string) {

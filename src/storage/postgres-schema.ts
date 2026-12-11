@@ -35,11 +35,22 @@ export async function createSchema(client: PoolClient) {
       version integer PRIMARY KEY
     )
   `);
-  const current = await client.query(
-    'SELECT version FROM bktraffic_schema WHERE version = 1',
+  const { rows } = await client.query<{ version: number }>(
+    'SELECT version FROM bktraffic_schema',
   );
-  if (current.rowCount) return;
+  if (!rows.some(({ version }) => version === 1))
+    await createInitialSchema(client);
+  if (rows.some(({ version }) => version === 2)) return;
 
+  // Earlier checkout code allocated random order codes below 2^47.
+  await client.query(`
+    CREATE SEQUENCE subscription_payment_order_code
+      START WITH 140737488355328 MAXVALUE 9007199254740991;
+    INSERT INTO bktraffic_schema (version) VALUES (2);
+  `);
+}
+
+async function createInitialSchema(client: PoolClient) {
   for (const name of collections) {
     await client.query(`
       CREATE TABLE ${tableName(name)} (

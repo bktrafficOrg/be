@@ -129,7 +129,7 @@ npm test
 npm run test:e2e
 ```
 
-Set `BKTRAFFIC_TEST_POSTGRES_URL` to run transaction tests against PostgreSQL. These tests create and remove isolated schemas. Set `BKTRAFFIC_TEST_MONGODB_URI` as well to exercise the MongoDB-to-PostgreSQL importer. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter. The suite mocks Google, SMTP and payOS.
+Set `BKTRAFFIC_TEST_POSTGRES_URL` to run transaction tests against PostgreSQL. These tests create and remove isolated schemas. Set `BKTRAFFIC_TEST_MONGODB_URI` as well to exercise the MongoDB-to-PostgreSQL importer. Set `BKTRAFFIC_TEST_REDIS_URL` to test the shared Redis rate limiter and, with PostgreSQL configured, checkout idempotency. The suite mocks Google, SMTP and payOS.
 
 ## Accounts and sessions
 
@@ -197,6 +197,8 @@ Request the target plan through the same subscription API to upgrade or downgrad
 Plus costs **1,000 VND once** when payOS is enabled. Set all five `PAYOS_*` variables in the runtime environment, then register the server’s HTTPS `/payments/payos/webhook` URL in the payOS dashboard. Configure the return and cancel URLs to point to the frontend. With payOS unconfigured, the existing admin-only approval flow still works.
 
 After approval, call the checkout endpoint and open its `checkoutUrl`. Checkout links expire after 15 minutes. After returning to the frontend, call the sync endpoint to recover from a delayed webhook. A browser redirect by itself cannot grant quota. If payOS confirms an unpaid order was closed, the user can cancel that request and submit another. An open checkout blocks rejection, cancellation and account deletion so payment can be reconciled first. Cancelling an active Plus subscription does not initiate a refund.
+
+Checkout accepts an optional `Idempotency-Key` scoped to the authenticated user and subscription. Omitting it uses a default key for the same subscription. Concurrent calls without a cached response return HTTP 409 while checkout is in progress, even if they use different keys. A successful response is replayed for 24 hours. Use payment sync for the current status after returning from payOS or after the link expires. PostgreSQL assigns one order code per Plus request and reuses an existing unexpired checkout URL even when the Redis replay key differs.
 
 See the [payOS API](https://payos.vn/docs/api/) and [webhook signing documentation](https://payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature/).
 

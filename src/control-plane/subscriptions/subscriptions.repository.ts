@@ -39,6 +39,45 @@ export class SubscriptionsRepository {
       .exec();
   }
 
+  async findOwnedForUpdate(
+    subscriptionId: string,
+    userId: string,
+    session: ClientSession,
+  ) {
+    const [row] = await postgresFor(this.subscriptions.db).query<{
+      document: unknown;
+    }>(
+      `SELECT document FROM subscriptions
+       WHERE id = $1 AND document->>'userId' = $2 FOR UPDATE`,
+      [subscriptionId, userId],
+      session,
+    );
+    return row && decode<SubscriptionEntity>(row.document);
+  }
+
+  async allocatePaymentOrderCode(session: ClientSession) {
+    const [row] = await postgresFor(this.subscriptions.db).query<{
+      code: string;
+    }>(
+      `SELECT nextval('subscription_payment_order_code')::text AS code`,
+      [],
+      session,
+    );
+    return Number(row.code);
+  }
+
+  async releaseCheckoutAttempt(subscriptionId: string, attemptId: string) {
+    await this.subscriptions.updateOne(
+      { _id: subscriptionId, paymentCheckoutAttemptId: attemptId },
+      {
+        $unset: {
+          paymentCheckoutAttemptId: 1,
+          paymentCheckoutAttemptExpiresAt: 1,
+        },
+      },
+    );
+  }
+
   async create(
     record: Omit<SubscriptionEntity, 'expiresAt'>,
     session: ClientSession,
@@ -65,6 +104,9 @@ export class SubscriptionsRepository {
         | 'paymentOrderCode'
         | 'paymentLinkExpiresAt'
         | 'paymentLinkId'
+        | 'paymentCheckoutUrl'
+        | 'paymentCheckoutAttemptId'
+        | 'paymentCheckoutAttemptExpiresAt'
         | 'paymentClosedAt'
         | 'paidAt'
       >
@@ -157,7 +199,7 @@ export class SubscriptionsRepository {
         '_id', s.document->'_id', 'userId', s.document->'userId',
         'plan', s.document->'plan', 'requestedAt', s.document->'requestedAt',
         'approvedAt', s.document->'approvedAt', 'email', u.document->'email',
-        'openCheckout', s.document->>'paymentOrderCode' IS NOT NULL
+        'openCheckout', s.document->>'paymentLinkExpiresAt' IS NOT NULL
           AND s.document->>'paymentClosedAt' IS NULL
       )) AS document
       FROM subscriptions s

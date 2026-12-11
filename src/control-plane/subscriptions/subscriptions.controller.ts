@@ -13,6 +13,7 @@ import {
   Query,
   Req,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import { AfterCursorDto } from '../../common/after-cursor.dto.js';
 import { validateDto } from '../../common/validate-dto.pipe.js';
@@ -28,6 +29,7 @@ import {
 } from './dto/subscriptions.dto.js';
 import { SubscriptionPlan } from './entities/subscription.entity.js';
 import { SubscriptionsService } from './subscriptions.service.js';
+import { CheckoutIdempotencyInterceptor } from './checkout-idempotency.interceptor.js';
 
 @Controller('users')
 @UseGuards(HumanAuthGuard)
@@ -43,11 +45,11 @@ export class SubscriptionsController {
   }
 
   @Post('me/subscriptions/:subscriptionId/checkout')
+  @UseInterceptors(CheckoutIdempotencyInterceptor)
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
   checkout(
-    @Param('subscriptionId', new ParseUUIDPipe({ version: '4' }))
-    subscriptionId: string,
+    @Param('subscriptionId') subscriptionId: string,
     @Req() request: HumanRequest,
   ) {
     return this.subscriptions.checkout(request.user, subscriptionId);

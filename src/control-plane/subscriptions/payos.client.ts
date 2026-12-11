@@ -4,6 +4,7 @@ import {
   BadRequestException,
   Inject,
   Injectable,
+  Logger,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -42,6 +43,10 @@ const createdLink = z.object({
   amount: z.int().positive(),
   currency: z.literal('VND'),
 });
+const paymentResponse = z.object({
+  code: z.string().regex(/^\d{2,6}$/),
+  data: z.unknown().optional(),
+});
 
 function sign(
   fields: Record<string, string | number | boolean | null>,
@@ -59,6 +64,8 @@ function sign(
 
 @Injectable()
 export class PayosClient {
+  private readonly logger = new Logger(PayosClient.name);
+
   constructor(
     @Inject(applicationConfig.KEY)
     private readonly config: ConfigType<typeof applicationConfig>,
@@ -118,6 +125,8 @@ export class PayosClient {
     init?: RequestInit,
   ): Promise<T | null> {
     const { clientId, apiKey } = this.settings;
+    const operation = init ? 'create payment link' : 'look up payment link';
+    let failure = 'request failed before receiving a response';
     try {
       const response = await fetch(
         'https://api-merchant.payos.vn/v2/payment-requests' + path,
@@ -133,14 +142,22 @@ export class PayosClient {
         },
       );
       if (!init && response.status === 404) return null;
-      const envelope = z
-        .object({ code: z.string(), data: z.unknown() })
-        .parse(await response.json());
-      if (!init && response.ok && envelope.code === '231') return null;
+      failure = `HTTP ${response.status}, invalid JSON or response envelope`;
+      const envelope = paymentResponse.parse(await response.json());
+      if (
+        !init &&
+        (response.ok || response.status === 400) &&
+        envelope.code === '231'
+      ) {
+        return null;
+      }
+      failure = `HTTP ${response.status}, payOS code ${envelope.code}`;
       if (!response.ok || envelope.code !== '00')
         throw new Error('payOS request failed.');
+      failure += ', invalid payment data';
       return schema.parse(envelope.data);
     } catch {
+      this.logger.warn(`Could not ${operation} with payOS (${failure}).`);
       throw new BadGatewayException('Could not verify the payment with payOS.');
     }
   }
