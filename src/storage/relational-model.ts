@@ -14,7 +14,7 @@ const fieldLists: Record<string, string> = {
   refresh_sessions:
     'userId authVersion tokenDigest legacyTokenDigest expiresAt',
   agents:
-    'ownerId apiKeyHash flTrainingAllowed flMode localTrainingEpochs localTrainingCron autoLocalTrainEnabled enforceMinBuckets minTrainingBuckets status name description topology hasConnections hasAliases submissionVersion monitoringSince controlPlaneConnectedAt lastSeenAt schemaVersion trainingRoundId trainingSchemaVersion trainingTimestamp trainingLoss trainingBaselineLoss trainingValidationLoss trainingMae trainingRmse createdAt updatedAt',
+    'ownerId apiKeyHash flTrainingAllowed flMode shareNodeData localTrainingEpochs localTrainingCron autoLocalTrainEnabled enforceMinBuckets minTrainingBuckets status name description topology hasConnections hasAliases submissionVersion monitoringSince controlPlaneConnectedAt lastSeenAt schemaVersion trainingRoundId trainingSchemaVersion trainingTimestamp trainingLoss trainingBaselineLoss trainingValidationLoss trainingMae trainingRmse createdAt updatedAt',
   nodes:
     'coordinates freeFlowSpeed freeFlowVersion freeFlowNeedsReview speedLimit roadClass lengthM',
   topology_locks: 'version',

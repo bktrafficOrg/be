@@ -90,6 +90,9 @@ export class AgentEntity {
   @Prop({ type: String, enum: flModes, default: 'PUBLIC' })
   flMode?: FlMode;
 
+  @Prop({ type: Boolean })
+  shareNodeData?: boolean;
+
   @Prop({
     type: Number,
     default: DEFAULT_LOCAL_TRAINING_EPOCHS,

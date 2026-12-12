@@ -41,7 +41,7 @@ export class ObservationService {
           session,
           apiKeyHash,
           receivedAt,
-          true,
+          'observation',
         ))
       ) {
         throw new ForbiddenException(

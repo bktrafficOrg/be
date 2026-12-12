@@ -41,7 +41,7 @@ it('upserts using the agent, node, and bucket identity only after access is lock
     session,
     'key',
     expect.any(Date),
-    true,
+    'observation',
   );
   expect(bulkWrite).toHaveBeenCalledWith(
     [
@@ -63,7 +63,7 @@ it('upserts using the agent, node, and bucket identity only after access is lock
   );
 });
 
-it('writes nothing when node ownership or public mode is denied', async () => {
+it('writes nothing when node ownership or node data sharing is denied', async () => {
   lock.mockResolvedValue(false);
   await expect(
     service.submit(request, { observations: [observation] }),

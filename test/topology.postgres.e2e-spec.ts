@@ -934,6 +934,43 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     });
   });
 
+  it('controls observation and forecast submissions independently of FL participation', async () => {
+    const agent = await provision();
+    const [nodeId] = agent.managedNodes;
+    const patch = () =>
+      http().patch(`/agents/${agent.agentId}/config`).auth(collaborator, { type: 'bearer' });
+    const bucketStart = Math.floor(Date.now() / 900_000) * 900_000;
+    const observation = () => http()
+      .post('/nodes/observations')
+      .set('x-api-key', agent.apiKey)
+      .send({ observations: [{
+        nodeId,
+        observedSpeed: 25,
+        bucketStart: new Date(bucketStart),
+        validUntil: new Date(bucketStart + 900_000),
+      }] });
+    const forecast = () => http()
+      .post('/nodes/submissions')
+      .set('x-api-key', agent.apiKey)
+      .send({ submissions: [prediction(nodeId)] });
+
+    for (const [settings, flMode, shares] of [
+      [{ flMode: 'PRIVATE' }, 'PRIVATE', true],
+      [{ shareNodeData: false }, 'PRIVATE', false],
+      [{ flMode: 'PUBLIC' }, 'PUBLIC', false],
+      [{ shareNodeData: true }, 'PUBLIC', true],
+    ] as const) {
+      await patch().send(settings).expect(200).expect(({ body }) => {
+        expect(body).toMatchObject({ flMode, shareNodeData: shares });
+      });
+      await metadata(agent.apiKey).expect(200).expect(({ body }) => {
+        expect(body).toMatchObject({ flMode, shareNodeData: shares });
+      });
+      await observation().expect(shares ? 204 : 403);
+      await forecast().expect(shares ? 201 : 403);
+    }
+  });
+
   it('normalizes jitter across agents and aggregates only each latest vote', async () => {
     const first = await provision(collaborator, [firstPath]);
     const second = await provision(collaborator, [firstPath, secondPath]);
@@ -1302,6 +1339,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       agentId,
       topology: indexedTopology,
       flMode: 'PUBLIC',
+      shareNodeData: true,
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
@@ -1922,6 +1960,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           agentId: entry.agentId,
           ownerId,
           flMode: 'PUBLIC',
+          shareNodeData: true,
           autoLocalTrainEnabled: true,
           localTraining: { enforceMinBuckets: true, minTrainingBuckets: 96 },
           localTrainingCron: '0 3 * * *',

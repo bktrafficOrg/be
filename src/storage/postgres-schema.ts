@@ -1,6 +1,6 @@
 import { escapeIdentifier } from 'pg';
 import type { PoolClient } from 'pg';
-import { migrateRelational } from './relational-migration.js';
+import { migrateNodeDataSharing, migrateRelational } from './relational-migration.js';
 
 const collections = [
   'users',
@@ -41,6 +41,8 @@ export async function createSchema(client: PoolClient, relational = true) {
   );
   if (rows.some(({ version }) => version === 7)) {
     if (!relational) throw new Error('Legacy import requires a fresh PostgreSQL schema');
+    if (!rows.some(({ version }) => version === 8))
+      await migrateNodeDataSharing(client);
     return;
   }
   if (!rows.some(({ version }) => version === 1))

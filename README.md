@@ -198,7 +198,7 @@ Admin routes use `Authorization: Bearer <human JWT>` and require the `ADMIN` rol
 | `PATCH /admin/fl-servers/:serverId/config` | Send the current strong ETag in `If-Match` and the fields to change in JSON. A successful write increments `configVersion` and returns the updated config and ETag. A missing header returns `428`. A stale, weak or wildcard validator returns `412`. |
 | `GET /admin/fl-servers/:serverId/history` | Returns `{items,nextCursor}` with up to 50 observations, most recent first. Send `nextCursor` as `before` to get older entries. |
 | `GET /admin/fl-servers/:serverId/audit-logs` | Returns `{items,nextCursor}` with `serverId`, `changedBy`, `timestamp`, `oldValues` and `newValues` for each committed configuration update. |
-| `PATCH /agents/:agentId/config` | The owner or an administrator sets `flMode` to `PUBLIC` or `PRIVATE`. Creation accepts the same field. The default is `PUBLIC`, and `GET /agents/:agentId/nodes` includes the effective mode. |
+| `PATCH /agents/:agentId/config` | The owner or an administrator can independently set FL participation (`flMode`, either `PUBLIC` or `PRIVATE`) and submission of node observations and forecasts (`shareNodeData`, a boolean). Agent creation accepts both fields. It defaults to `PUBLIC` and uses that mode to initialize sharing if omitted. `GET /agents/:agentId/nodes` includes both effective settings. |
 | `GET /admin/fl-servers/:serverId/grants` | Returns `{agentIds}` for the server. |
 | `POST /admin/fl-servers/:serverId/grants`, `DELETE /admin/fl-servers/:serverId/grants/:agentId` | Add a grant with `{"agentId":"<uuid>"}` or revoke it in `MANUAL` mode. Both return `204`. |
 

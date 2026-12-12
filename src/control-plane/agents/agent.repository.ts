@@ -64,6 +64,7 @@ export class AgentRepository {
         name: 1,
         description: 1,
         flMode: 1,
+        shareNodeData: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
         autoLocalTrainEnabled: 1,
@@ -99,6 +100,7 @@ export class AgentRepository {
           description: 1,
           status: 1,
           flMode: 1,
+          shareNodeData: 1,
           localTrainingEpochs: 1,
           localTrainingCron: 1,
           autoLocalTrainEnabled: 1,
@@ -311,6 +313,7 @@ export class AgentRepository {
         | 'connections'
         | 'nodeAliases'
         | 'flMode'
+        | 'shareNodeData'
         | 'localTrainingEpochs'
         | 'localTrainingCron'
       >,
@@ -336,6 +339,7 @@ export class AgentRepository {
     patch: Pick<
       AgentEntity,
       | 'flMode'
+      | 'shareNodeData'
       | 'localTrainingEpochs'
       | 'localTrainingCron'
       | 'autoLocalTrainEnabled'
@@ -369,6 +373,7 @@ export class AgentRepository {
       | 'name'
       | 'description'
       | 'flMode'
+      | 'shareNodeData'
       | 'localTrainingEpochs'
       | 'localTrainingCron'
     >,
@@ -491,7 +496,7 @@ export class AgentRepository {
     session: ClientSession,
     apiKeyHash?: string,
     receivedAt = new Date(),
-    publicOnly = false,
+    kind: 'prediction' | 'observation' = 'prediction',
   ) {
     // Write the same agent document as suspension and deletion to serialize access changes.
     const result = await this.agents.updateOne(
@@ -499,16 +504,17 @@ export class AgentRepository {
         _id: agentId,
         status: { $in: activeAgentStatuses },
         managedNodes: { $all: nodeIds },
-        ...(publicOnly && {
-          $or: [{ flMode: 'PUBLIC' }, { flMode: { $exists: false } }],
-        }),
+        $or: [
+          { shareNodeData: true },
+          { shareNodeData: { $exists: false }, flMode: { $ne: 'PRIVATE' } },
+        ],
         ...(apiKeyHash && { apiKeyHash }),
       },
       {
         $inc: { submissionVersion: 1 },
         $max: {
           lastSeenAt: receivedAt,
-          ...(!publicOnly &&
+          ...(kind === 'prediction' &&
             Object.fromEntries(
               nodeIds.map((nodeId) => [
                 `lastSubmissions.${nodeId}`,

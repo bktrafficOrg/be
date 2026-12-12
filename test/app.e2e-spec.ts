@@ -226,6 +226,7 @@ describe('Topology HTTP API', () => {
       agentId: firstAgentId,
       schemaVersion: 'v1',
       flMode: 'PUBLIC',
+      shareNodeData: true,
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
@@ -284,6 +285,7 @@ describe('Topology HTTP API', () => {
     const graph: Awaited<ReturnType<AgentService['getTopology']>> = {
       agentId: firstAgentId,
       flMode: 'PUBLIC',
+      shareNodeData: true,
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
@@ -338,6 +340,11 @@ describe('Topology HTTP API', () => {
       .set('If-None-Match', configChanged.headers.etag)
       .expect(200, topology);
     expect(bucketConfigChanged.headers.etag).not.toBe(configChanged.headers.etag);
+    graph.shareNodeData = topology.shareNodeData = false;
+    const sharingChanged = await get()
+      .set('If-None-Match', bucketConfigChanged.headers.etag)
+      .expect(200, topology);
+    expect(sharingChanged.headers.etag).not.toBe(bucketConfigChanged.headers.etag);
     server.grpcAddr = 'fl.example:50051';
     topology.fl_servers[0].grpc_addr = server.grpcAddr;
     await get()
@@ -345,13 +352,14 @@ describe('Topology HTTP API', () => {
       .expect(200, topology);
   });
 
-  it('pulls independent Agent settings in PRIVATE mode without an FL server', async () => {
+  it('pulls node sharing settings in PRIVATE mode without an FL server', async () => {
     const graph = app.get(RegistrationRepository);
     const find = vi
       .spyOn(graph, 'findAgent')
       .mockImplementation(async (agentId) => ({
         agentId,
         flMode: 'PRIVATE',
+        shareNodeData: agentId === secondAgentId,
         localTrainingEpochs: agentId === firstAgentId ? 3 : 9,
         localTrainingCron:
           agentId === firstAgentId ? '0 3 * * *' : '15 4 * * *',
@@ -377,6 +385,7 @@ describe('Topology HTTP API', () => {
       expect(body).toMatchObject({
         agentId,
         flMode: 'PRIVATE',
+        shareNodeData: agentId === secondAgentId,
         localTrainingEpochs,
         localTrainingCron,
         autoLocalTrainEnabled: agentId === firstAgentId,
@@ -389,6 +398,7 @@ describe('Topology HTTP API', () => {
       .expect(200);
     expect(body).toMatchObject({
       agentId: secondAgentId,
+      shareNodeData: true,
       localTrainingEpochs: 9,
       localTrainingCron: '15 4 * * *',
       fl_servers: [],
@@ -407,6 +417,7 @@ describe('Topology HTTP API', () => {
       .mockResolvedValue({
         agentId: firstAgentId,
         flMode: 'PUBLIC',
+        shareNodeData: false,
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
         autoLocalTrainEnabled: false,
@@ -415,10 +426,11 @@ describe('Topology HTTP API', () => {
     const patch = () =>
       request(app.getHttpServer()).patch(`/agents/${firstAgentId}/config`);
     await patch()
-      .send({ localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false })
+      .send({ localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false, shareNodeData: false })
       .expect(200, {
         agentId: firstAgentId,
         flMode: 'PUBLIC',
+        shareNodeData: false,
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
         autoLocalTrainEnabled: false,
@@ -428,10 +440,13 @@ describe('Topology HTTP API', () => {
       await patch().send({ localTrainingEpochs: value }).expect(400);
     }
     await patch().send({ localTrainingCron: '60 4 * * *' }).expect(400);
+    for (const value of [0, 'false', null]) {
+      await patch().send({ shareNodeData: value }).expect(400);
+    }
     await patch().send({}).expect(400);
     expect(update).toHaveBeenCalledExactlyOnceWith(
       firstAgentId,
-      { localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false },
+      { localTrainingEpochs: 7, localTrainingCron: '15 4 * * *', autoLocalTrainEnabled: false, shareNodeData: false },
       expect.any(Object),
     );
   });

@@ -48,6 +48,10 @@ export class AgentConfigDto {
   flMode?: FlMode;
 
   @ValidateIf((_, value: unknown) => value !== undefined)
+  @IsBoolean()
+  shareNodeData?: boolean;
+
+  @ValidateIf((_, value: unknown) => value !== undefined)
   @IsInt()
   @Min(1)
   @Max(Number.MAX_SAFE_INTEGER)

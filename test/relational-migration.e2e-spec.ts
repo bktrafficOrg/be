@@ -111,6 +111,34 @@ describe.runIf(Boolean(uri))('relational migration v7', () => {
     ]);
   });
 
+  it('preserves effective sharing for agents upgraded from schema v7', async () => {
+    const privateAgent = randomUUID();
+    const publicAgent = randomUUID();
+    const legacyAgent = randomUUID();
+    await seed('agents', privateAgent, { flMode: 'PRIVATE' });
+    await seed('agents', publicAgent, { flMode: 'PUBLIC' });
+    await seed('agents', legacyAgent, {});
+    await storage.initialize();
+    await storage.query('ALTER TABLE agents DROP COLUMN "shareNodeData"');
+    await storage.query('DELETE FROM bktraffic_schema WHERE version=8');
+
+    await storage.initialize();
+    expect(await storage.query('SELECT id, "shareNodeData" FROM agents')).toEqual(
+      expect.arrayContaining([
+        { id: privateAgent, shareNodeData: false },
+        { id: publicAgent, shareNodeData: true },
+        { id: legacyAgent, shareNodeData: true },
+      ]),
+    );
+    await storage.query('UPDATE agents SET "shareNodeData"=true WHERE id=$1', [
+      privateAgent,
+    ]);
+    await storage.initialize();
+    expect(await storage.query('SELECT "shareNodeData" FROM agents WHERE id=$1', [
+      privateAgent,
+    ])).toEqual([{ shareNodeData: true }]);
+  });
+
   it('rejects an active orphan atomically and leaves legacy data intact', async () => {
     const agent = randomUUID();
     await seed('agents', agent, {

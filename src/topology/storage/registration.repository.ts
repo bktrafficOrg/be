@@ -216,6 +216,7 @@ export class RegistrationRepository implements OnModuleInit {
       return {
         agentId: agent._id,
         flMode: agent.flMode ?? 'PUBLIC',
+        shareNodeData: agent.shareNodeData ?? agent.flMode !== 'PRIVATE',
         localTrainingEpochs:
           agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
         localTrainingCron:
@@ -258,6 +259,7 @@ export class RegistrationRepository implements OnModuleInit {
         managedNodes: 1,
         status: 1,
         flMode: 1,
+        shareNodeData: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
         autoLocalTrainEnabled: 1,

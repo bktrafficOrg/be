@@ -172,6 +172,16 @@ export async function migrateRelational(client: PoolClient) {
   }
   await client.query(sql('007-relational-constraints.sql'));
   await client.query('INSERT INTO bktraffic_schema (version) VALUES (7)');
+  await migrateNodeDataSharing(client);
+}
+
+export async function migrateNodeDataSharing(client: PoolClient) {
+  await client.query(`
+    ALTER TABLE agents ADD COLUMN IF NOT EXISTS "shareNodeData" boolean;
+    UPDATE agents SET "shareNodeData" = "flMode" IS DISTINCT FROM 'PRIVATE'
+    WHERE "shareNodeData" IS NULL;
+    INSERT INTO bktraffic_schema (version) VALUES (8);
+  `);
 }
 
 export async function rollbackRelational(client: PoolClient) {
@@ -234,7 +244,7 @@ export async function rollbackRelational(client: PoolClient) {
       `ALTER TABLE ${q(`legacy_v6_${name}`)} RENAME TO ${q(name)}`,
     );
   await client.query(
-    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version=7',
+    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version IN (7, 8)',
   );
 }
 

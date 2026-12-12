@@ -17,6 +17,7 @@ CREATE TABLE v7_refresh_sessions (
 CREATE TABLE v7_agents (
   id uuid PRIMARY KEY, "ownerId" uuid, "apiKeyHash" text, "flTrainingAllowed" boolean,
   "flMode" text CHECK ("flMode" IN ('PUBLIC','PRIVATE')),
+  "shareNodeData" boolean,
   "localTrainingEpochs" bigint CHECK ("localTrainingEpochs" BETWEEN 1 AND 9007199254740991),
   "localTrainingCron" text, "autoLocalTrainEnabled" boolean,
   "enforceMinBuckets" boolean, "minTrainingBuckets" integer CHECK ("minTrainingBuckets" BETWEEN 1 AND 10000),

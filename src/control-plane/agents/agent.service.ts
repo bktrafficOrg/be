@@ -101,6 +101,7 @@ export class AgentService {
       nodeCount: agent.managedNodes.length,
       schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
       flMode: agent.flMode ?? 'PUBLIC',
+      shareNodeData: agent.shareNodeData ?? agent.flMode !== 'PRIVATE',
       localTrainingEpochs:
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
@@ -264,6 +265,7 @@ export class AgentService {
         agentId,
         schemaVersion: DEFAULT_SCHEMA_VERSION,
         flMode: graph.flMode,
+        shareNodeData: graph.shareNodeData,
         localTrainingEpochs: graph.localTrainingEpochs,
         localTrainingCron: graph.localTrainingCron,
         autoLocalTrainEnabled: graph.autoLocalTrainEnabled,
@@ -305,6 +307,7 @@ export class AgentService {
     return {
       agentId,
       flMode: topology.flMode,
+      shareNodeData: topology.shareNodeData ?? topology.flMode !== 'PRIVATE',
       localTrainingEpochs: topology.localTrainingEpochs,
       localTrainingCron: topology.localTrainingCron,
       autoLocalTrainEnabled: topology.autoLocalTrainEnabled ?? true,
@@ -436,10 +439,14 @@ export class AgentService {
           throw new ConflictException('Agent must have an active owner.');
         await this.users.requireCurrentRole(agent.ownerId, UserRole.USER, session);
       }
-      await this.agents.updateConfig(agentId, patch, session);
+      const { shareNodeData: requestedSharing, ...settings } = patch;
+      const shareNodeData =
+        requestedSharing ?? agent.shareNodeData ?? (agent.flMode !== 'PRIVATE');
+      await this.agents.updateConfig(agentId, { ...settings, shareNodeData }, session);
       return {
         agentId,
         flMode: patch.flMode ?? agent.flMode ?? 'PUBLIC',
+        shareNodeData,
         autoLocalTrainEnabled:
           patch.autoLocalTrainEnabled ?? agent.autoLocalTrainEnabled ?? true,
         localTrainingEpochs:
@@ -475,7 +482,12 @@ export class AgentService {
       await this.requireAgentQuota(actor.userId, session, actor.authVersion);
       const agentId = randomUUID();
       await this.agents.createDraft(
-        { _id: agentId, ownerId: actor.userId, ...payload },
+        {
+          _id: agentId,
+          ownerId: actor.userId,
+          ...payload,
+          shareNodeData: payload.shareNodeData ?? payload.flMode !== 'PRIVATE',
+        },
         session,
       );
       await this.auditDraft(actor, 'AGENT_DRAFT_CREATED', agentId, session);
@@ -795,6 +807,7 @@ export class AgentService {
           name: payload.name,
           description: payload.description,
           flMode: payload.flMode,
+          shareNodeData: payload.shareNodeData ?? payload.flMode !== 'PRIVATE',
           localTrainingEpochs: payload.localTrainingEpochs,
           ...(connections.size && { connections: [...connections.values()] }),
           ...(nodeAliases.length && { nodeAliases }),

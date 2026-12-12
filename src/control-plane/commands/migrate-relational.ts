@@ -26,7 +26,7 @@ try {
     console.log('PostgreSQL schema restored to version 6.');
   } else {
     await storage.initialize();
-    console.log('PostgreSQL relational schema version 7 is ready.');
+    console.log('PostgreSQL relational schema version 8 is ready.');
   }
 } finally {
   await storage.close();

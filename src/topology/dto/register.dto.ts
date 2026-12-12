@@ -56,6 +56,7 @@ export type RegisterAgentRoutesDto = z.output<typeof registerAgentRoutesSchema>;
 
 const agentFields = {
   flMode: flModeSchema.optional(),
+  shareNodeData: z.boolean().optional(),
   localTrainingEpochs: localTrainingEpochsSchema.optional(),
   name: z.string().trim().min(1).max(100).optional(),
   description: z.string().trim().max(500).optional(),
@@ -83,6 +84,7 @@ export const draftAgentSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   description: agentFields.description,
   flMode: agentFields.flMode,
+  shareNodeData: agentFields.shareNodeData,
   localTrainingEpochs: agentFields.localTrainingEpochs,
 });
 export const draftNodeSchema = namedNode
@@ -103,6 +105,7 @@ export const provisionAgentSchema = z
       description,
       connections,
       flMode,
+      shareNodeData,
       localTrainingEpochs,
       ...payload
     }) => {
@@ -123,6 +126,7 @@ export const provisionAgentSchema = z
         paths,
         aliases,
         flMode,
+        shareNodeData,
         ...(localTrainingEpochs !== undefined && { localTrainingEpochs }),
       };
     },
