@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { uuid } from '../../common/uuid.schema.js';
+import { parseInstanceId } from '../agents/agent-lease.service.js';
 import {
   Body,
   Controller,
@@ -383,10 +384,11 @@ export class InternalFlServerController {
   })
   verify(
     @Param('serverId') serverId: string,
+    @Headers('x-instance-id') instanceId: unknown,
     @Body({ schema: verifyFlAgentSchema })
     { apiKey }: VerifyFlAgentDto,
   ) {
-    return this.service.verifyAgent(serverId, apiKey);
+    return this.service.verifyAgent(serverId, apiKey, parseInstanceId(instanceId));
   }
 }
 

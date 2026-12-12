@@ -13,6 +13,7 @@ import { ActorType } from '../control-plane/audit/entities/audit-log.entity.js';
 import { UserRole } from '../control-plane/identity/entities/user.entity.js';
 import { IdentityRepository } from '../control-plane/identity/identity.repository.js';
 import { quotaAgentStatuses } from '../control-plane/agents/entities/agent.entity.js';
+import { AgentLeaseService } from '../control-plane/agents/agent-lease.service.js';
 import type { RegisterDto } from './dto/register.dto.js';
 import { TopologyPlanner } from './topology-planner.js';
 import { RegistrationRepository } from './storage/registration.repository.js';
@@ -25,6 +26,7 @@ export class TopologyService {
     private readonly registrations: RegistrationRepository,
     @Inject(IdentityRepository) private readonly identities: IdentityRepository,
     @Inject(AuditService) private readonly audit: AuditService,
+    @Inject(AgentLeaseService) private readonly leases: AgentLeaseService,
   ) {}
 
   async register(agentId: string, payload: RegisterDto, apiKeyHash?: string) {
@@ -82,7 +84,7 @@ export class TopologyService {
       | { remove: string }
       | { transfer: string; toAgentId: string },
   ) {
-    return this.registrations.mutateGraph(async (session) => {
+    const result = await this.registrations.mutateGraph(async (session) => {
       const user = await this.identities.findActiveUser(actor.userId, session);
       if (!user || user.authVersion !== actor.authVersion) {
         throw new UnauthorizedException();
@@ -181,6 +183,8 @@ export class TopologyService {
       }
       return { agentId, managedNodes: next };
     });
+    if (!result.managedNodes.length) await this.leases.forceRelease(agentId);
+    return result;
   }
 
   async unregister(agentId: string, actor: HumanPrincipal) {
@@ -202,5 +206,6 @@ export class TopologyService {
         session,
       );
     });
+    await this.leases.forceRelease(agentId);
   }
 }

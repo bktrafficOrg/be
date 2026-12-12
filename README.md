@@ -289,6 +289,8 @@ The PostgreSQL cleanup task uses `FORECAST_RETENTION_SECONDS` from the API confi
 
 ### Managing an existing agent
 
+Machine requests use `x-api-key` plus a per-process `x-instance-id`. Start by fetching `GET /api/agents/me/metadata` to acquire the Redis lease. The same endpoint renews it. `AGENT_LEASE_TTL_SECONDS` defaults to 90 seconds. The owning instance can call `POST /api/agents/me/release` to transfer access without waiting for expiry. Redis is required for machine authentication with leases. Upgrade BKTraffic Service, Edge Agent and FL Server together so FL verification can forward the instance ID.
+
 All routes below use the human bearer token. Agent machines continue to use `x-api-key` for topology registration and submissions.
 
 | Endpoint | Who can call it | Effect |

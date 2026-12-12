@@ -478,12 +478,14 @@ export class AgentRepository {
   }
 
   async revokeOwnedAgents(ownerId: string, session: ClientSession) {
-    const result = await this.agents.updateMany(
-      { ownerId, status: { $in: quotaAgentStatuses } },
+    const filter = { ownerId, status: { $in: quotaAgentStatuses } };
+    const agents = await this.agents.find(filter, { _id: 1 }).session(session).lean().exec();
+    await this.agents.updateMany(
+      filter,
       { $set: { status: AgentStatus.REVOKED } },
       { session },
     );
-    return result.modifiedCount;
+    return agents.map(({ _id }) => _id);
   }
 
   async lockSubmissionAccess(

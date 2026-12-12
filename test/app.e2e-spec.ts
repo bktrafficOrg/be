@@ -22,6 +22,7 @@ import { AgentCommandRepository } from '../src/control-plane/agents/agent-comman
 import { DEFAULT_LOCAL_TRAINING_BUCKETS } from '../src/control-plane/agents/entities/agent.entity.js';
 import { AgentCommand, CommandResult } from '../src/control-plane/agents/agent-command.dto.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
+import { AgentLeaseService } from '../src/control-plane/agents/agent-lease.service.js';
 import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import {
@@ -83,6 +84,8 @@ describe('Topology HTTP API', () => {
       .useValue(new Mongoose().createConnection())
       .overrideProvider(RedisRateLimitStorage)
       .useValue(new ThrottlerStorageService())
+      .overrideProvider(AgentLeaseService)
+      .useValue({ ttlSeconds: 90, forceRelease: vi.fn() })
       .overrideGuard(ApiKeyGuard)
       .useValue({
         canActivate: (context: ExecutionContext) => {

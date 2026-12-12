@@ -5,4 +5,5 @@ export type UserSuspended = {
   ownerId: string;
   actorId: string;
   session: ClientSession;
+  revokedAgentIds: string[];
 };

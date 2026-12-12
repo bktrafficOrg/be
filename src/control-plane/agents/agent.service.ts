@@ -36,6 +36,7 @@ import type { AgentConfigDto } from './agent-config.dto.js';
 import { AgentCommandRepository } from './agent-command.repository.js';
 import type { AgentCommand, CommandAckDto } from './agent-command.dto.js';
 import { AgentRepository } from './agent.repository.js';
+import { AgentLeaseService } from './agent-lease.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { FlRepository } from '../fl/fl.repository.js';
 import { generateApiKey, hashApiKey } from './api-key.js';
@@ -85,6 +86,7 @@ export class AgentService {
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(FlRepository) private readonly flServers: FlRepository,
     @Inject(AgentCommandRepository) private readonly commands: AgentCommandRepository,
+    @Inject(AgentLeaseService) private readonly leases: AgentLeaseService,
   ) {}
 
   private summary(agent: AgentEntity, now: number, includeNodes = false) {
@@ -654,6 +656,7 @@ export class AgentService {
       await this.graph.unregister(agentId, actor.userId, session);
       await this.auditDraft(actor, 'AGENT_REMOVED', agentId, session);
     });
+    await this.leases.forceRelease(agentId);
   }
 
   private async requireDraft(
@@ -721,7 +724,7 @@ export class AgentService {
   }
 
   async setEnabled(agentId: string, enabled: boolean, actor: HumanPrincipal) {
-    return this.graph.mutateGraph(async (session) => {
+    const result = await this.graph.mutateGraph(async (session) => {
       const user = await this.identities.findActiveUser(actor.userId, session);
       if (!user || user.authVersion !== actor.authVersion)
         throw new UnauthorizedException();
@@ -759,6 +762,8 @@ export class AgentService {
       }
       return { agentId, status };
     });
+    if (!enabled) await this.leases.forceRelease(agentId);
+    return result;
   }
 
   async provision(actor: HumanPrincipal, payload: ProvisionAgentDto) {
@@ -917,6 +922,7 @@ export class AgentService {
         session,
       );
     });
+    await this.leases.forceRelease(agentId);
     return { agentId, apiKey };
   }
 
@@ -951,18 +957,19 @@ export class AgentService {
   }
 
   @OnEvent(USER_SUSPENDED, { suppressErrors: false })
-  async revokeAgents({ ownerId, actorId, session }: UserSuspended) {
-    const revokedCount = await this.agents.revokeOwnedAgents(ownerId, session);
+  async revokeAgents({ ownerId, actorId, session, revokedAgentIds }: UserSuspended) {
+    const agentIds = await this.agents.revokeOwnedAgents(ownerId, session);
     await this.audit.append(
       {
         actorId,
         actorType: ActorType.HUMAN,
         action: 'AGENTS_REVOKED',
         targetId: ownerId,
-        metadata: { revokedCount },
+        metadata: { revokedCount: agentIds.length },
       },
       session,
     );
+    revokedAgentIds.push(...agentIds);
   }
 
   private async requireAgentQuota(

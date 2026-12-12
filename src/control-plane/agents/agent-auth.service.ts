@@ -11,6 +11,21 @@ export class AgentAuthService {
     @Inject(AgentRepository) private readonly agents: AgentRepository,
   ) {}
 
+  async requireCurrentKey(agentId: string, apiKeyHash: string) {
+    const agent = await this.agents.findCredentials(agentId);
+    if (!agent?.ownerId || !agent.apiKeyHash ||
+        !matchesApiKeyHash(apiKeyHash, agent.apiKeyHash)) {
+      throw new UnauthorizedException('Invalid API key.');
+    }
+  }
+
+  async reportSchemaVersion(agentId: string, apiKeyHash: string, versionHeader: unknown) {
+    const schemaVersion = schemaVersionSchema.safeParse(versionHeader);
+    if (schemaVersion.success) {
+      await this.agents.reportSchemaVersion(agentId, apiKeyHash, schemaVersion.data);
+    }
+  }
+
   async authenticate(key: unknown, versionHeader?: unknown) {
     const invalidKey = () => new UnauthorizedException('Invalid API key.');
     if (typeof key !== 'string') throw invalidKey();
@@ -37,14 +52,7 @@ export class AgentAuthService {
       throw invalidKey();
     }
 
-    const schemaVersion = schemaVersionSchema.safeParse(versionHeader);
-    if (schemaVersion.success) {
-      await this.agents.reportSchemaVersion(
-        agent._id,
-        digest,
-        schemaVersion.data,
-      );
-    }
+    await this.reportSchemaVersion(agent._id, digest, versionHeader);
 
     return {
       apiKeyHash: digest,

@@ -14,6 +14,7 @@ import {
 } from './entities/user.entity.js';
 import type { IdentityRepository } from './identity.repository.js';
 import { UsersService } from './users.service.js';
+import type { AgentLeaseService } from '../agents/agent-lease.service.js';
 
 function setup() {
   const session = {} as ClientSession;
@@ -60,6 +61,7 @@ function setup() {
     audit,
     new EventEmitter2(),
     welcome,
+    {} as AgentLeaseService,
   );
   const auth = new AuthService(
     new JwtService({ secret: 'test-only' }),

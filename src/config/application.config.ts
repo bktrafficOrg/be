@@ -200,6 +200,7 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
     : new URL('/console', google?.redirectUri ?? 'http://localhost:3000').href;
 
   return {
+    agentLeaseTtlSeconds: readInteger('AGENT_LEASE_TTL_SECONDS', '90'),
     welcomeDashboardUrl,
     auth: {
       jwtSecret: read(

@@ -26,6 +26,7 @@ import type { HumanPrincipal } from './guards/human-auth.guard.js';
 import { WelcomeEmailService } from '../notifications/welcome-email.service.js';
 import type { GoogleIdentity } from './google-oauth.service.js';
 import { IdentityRepository } from './identity.repository.js';
+import { AgentLeaseService } from '../agents/agent-lease.service.js';
 function profile(user: UserEntity, includePasswordCapability = false) {
   return {
     userId: user._id,
@@ -50,6 +51,7 @@ export class UsersService {
     @Inject(EventEmitter2) private readonly events: EventEmitter2,
     @Inject(WelcomeEmailService)
     private readonly welcomeEmail: WelcomeEmailService,
+    @Inject(AgentLeaseService) private readonly leases: AgentLeaseService,
   ) {}
 
   async listUsers(after?: string) {
@@ -162,7 +164,7 @@ export class UsersService {
     userId: string,
     requiredRole: UserRole,
   ) {
-    await this.graph.mutateGraph(async (session) => {
+    const removedAgentIds = await this.graph.mutateGraph(async (session) => {
       await this.requireCurrentRole(
         actor.userId,
         requiredRole,
@@ -179,7 +181,7 @@ export class UsersService {
         throw new NotFoundException('User not found.');
       }
       await this.identities.deleteUserSessions(userId, session);
-      await this.graph.removeOwnedAgents(userId, session);
+      const agentIds = await this.graph.removeOwnedAgents(userId, session);
       await this.audit.append(
         {
           actorId: actor.userId,
@@ -189,7 +191,9 @@ export class UsersService {
         },
         session,
       );
+      return agentIds;
     });
+    await Promise.all(removedAgentIds.map((id) => this.leases.forceRelease(id)));
   }
 
   async updateUserStatus(
@@ -197,7 +201,8 @@ export class UsersService {
     userId: string,
     status: UserStatus,
   ) {
-    return this.graph.mutateGraph(async (session) => {
+    const revokedAgentIds = await this.graph.mutateGraph(async (session) => {
+      const revokedAgentIds: string[] = [];
       await this.requireCurrentRole(
         actor.userId,
         UserRole.ADMIN,
@@ -215,6 +220,7 @@ export class UsersService {
           ownerId: userId,
           actorId: actor.userId,
           session,
+          revokedAgentIds,
         };
         await this.events.emitAsync(USER_SUSPENDED, event);
       }
@@ -228,8 +234,10 @@ export class UsersService {
         },
         session,
       );
-      return { userId, status };
+      return revokedAgentIds;
     });
+    await Promise.all(revokedAgentIds.map((id) => this.leases.forceRelease(id)));
+    return { userId, status };
   }
 
   async requireCurrentRole(

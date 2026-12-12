@@ -15,6 +15,7 @@ import {
 import type { ConfigType } from '@nestjs/config';
 import { applicationConfig } from '../../config/application.config.js';
 import { AgentAuthService } from '../agents/agent-auth.service.js';
+import { AgentLeaseService, agentLeaseConflict } from '../agents/agent-lease.service.js';
 import { AgentRepository } from '../agents/agent.repository.js';
 import { hashApiKey, matchesApiKeyHash } from '../agents/api-key.js';
 import { AuditService } from '../audit/audit.service.js';
@@ -95,6 +96,7 @@ export class FlService {
     @Inject(AuditService) private readonly audit: AuditService,
     @Inject(applicationConfig.KEY)
     private readonly config: ConfigType<typeof applicationConfig>,
+    @Inject(AgentLeaseService) private readonly leases: AgentLeaseService,
   ) {}
 
   async listServers() {
@@ -457,8 +459,11 @@ export class FlService {
     return page;
   }
 
-  async verifyAgent(serverId: string, apiKey: string) {
+  async verifyAgent(serverId: string, apiKey: string, instanceId: string) {
     const agent = await this.agentAuth.authenticate(apiKey);
+    if (!(await this.leases.verifyOwner(agent.agentId, instanceId))) {
+      throw agentLeaseConflict();
+    }
     const result = await this.repository.transact(async (session) => {
       const server = await this.repository.findServer(serverId, session);
       if (!server) throw new NotFoundException('FL server not found.');

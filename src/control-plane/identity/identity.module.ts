@@ -24,9 +24,11 @@ import { UsersController } from './users.controller.js';
 import { PasswordController } from './password.controller.js';
 import { PasswordService } from './password.service.js';
 import { UsersService } from './users.service.js';
+import { AgentLeaseModule } from '../agents/agent-lease.module.js';
 
 @Module({
   imports: [
+    AgentLeaseModule,
     TopologyStorageModule,
     AuditModule,
     MailModule,

@@ -25,6 +25,7 @@ import {
 } from '../src/config/application.config.js';
 import { SubmissionService } from '../src/control-plane/submissions/submission.service.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
+import { AgentLeaseService } from '../src/control-plane/agents/agent-lease.service.js';
 import { GoogleOAuthService } from '../src/control-plane/identity/google-oauth.service.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
 import { AuditLogEntity } from '../src/control-plane/audit/entities/audit-log.entity.js';
@@ -95,7 +96,11 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   let rateLimiter: ThrottlerStorageService;
   let provisionedCount: number;
   let config: ReturnType<typeof parseApplicationConfig>;
-  const http = () => request(app.getHttpServer());
+  const instanceId = randomUUID();
+  const leases = new Map<string, string>();
+  const http = () => request.agent(app.getHttpServer()).set('x-instance-id', instanceId);
+  const metadata = (apiKey: string) =>
+    http().get('/api/agents/me/metadata').set('x-api-key', apiKey);
   const setLegacyRole = () => storage.query(
     "UPDATE users SET document = jsonb_set(document, '{role}', $2::jsonb) WHERE id = $1",
     [ownerId, json('COLLABORATOR')],
@@ -121,7 +126,9 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .auth(as, { type: 'bearer' })
       .send({ paths: route })
       .expect(201);
-    return response.body as Provisioned;
+    const entry = response.body as Provisioned;
+    leases.set(entry.agentId, instanceId);
+    return entry;
   }
 
   function register(agent: Provisioned, paths = [firstPath]) {
@@ -142,6 +149,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   }
 
   beforeEach(async () => {
+    leases.clear();
     provisionedCount = 0;
     sendMail.mockReset();
     sendMail.mockResolvedValue(undefined);
@@ -163,6 +171,19 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .useValue(connection)
       .overrideProvider(RedisRateLimitStorage)
       .useValue(rateLimiter)
+      .overrideProvider(AgentLeaseService)
+      .useValue({
+        ttlSeconds: 90,
+        acquireOrRenew: async (id: string, instance: string) => {
+          const owner = leases.get(id);
+          if (owner && owner !== instance) return false;
+          leases.set(id, instance);
+          return true;
+        },
+        verifyOwner: async (id: string, instance: string) => leases.get(id) === instance,
+        release: async (id: string, instance: string) => leases.get(id) === instance && leases.delete(id),
+        forceRelease: async (id: string) => leases.delete(id),
+      })
       .overrideProvider(RedisCoverageCache)
       .useValue({ get: async () => undefined, set: async () => undefined })
       .overrideProvider(GoogleOAuthService)
@@ -794,6 +815,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       http()
         .get(endpoint + '/nodes')
         .set('x-api-key', apiKey);
+    leases.set(agentId, instanceId);
     await readTopology().set('x-schema-version', 'v2').expect(200);
     const connected = (await owner().expect(200)).body as {
       controlPlaneConnectedAt: string;
@@ -1336,6 +1358,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await owner(http().post(endpoint + '/connections'))
       .send(edge)
       .expect(201);
+    await metadata(activated.apiKey as string).expect(200);
     await http()
       .post('/nodes/submissions')
       .set('x-api-key', activated.apiKey as string)
@@ -1958,6 +1981,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .auth(admin, bearer)
       .send({ enabled: true })
       .expect(200, { agentId: entry.agentId, status: 'OFFLINE' });
+    await submit().expect(409);
+    await metadata(entry.apiKey).expect(200);
     await submit().expect(201);
     await http()
       .put(detail + '/status')
@@ -2032,6 +2057,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         .send({ submissions: [prediction(nodeId)] });
 
     await submit(original.apiKey).expect(401);
+    await submit(rotated.apiKey as string).expect(409);
+    await metadata(rotated.apiKey as string).expect(200);
     await submit(rotated.apiKey as string).expect(201);
     await http()
       .post(path + '/transfer')
@@ -3048,6 +3075,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await expect(
       service.enrollLegacyAgent(adminUser._id, ownerId, agentId),
     ).rejects.toMatchObject({ status: 404 });
+    await metadata(enrolled.apiKey).expect(200);
     await http()
       .post(`/topology/nodes/${nodeId}/submissions`)
       .set('x-api-key', enrolled.apiKey)
@@ -3057,6 +3085,24 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       ownerId,
       managedNodes: [nodeId],
     });
+  });
+
+  it('admits one instance, returns 409 for another, and releases only for the owner', async () => {
+    const agent = await provision();
+    leases.delete(agent.agentId);
+    const second = randomUUID();
+    const pollAs = (id: string) => request(app.getHttpServer()).get('/api/agents/me/metadata')
+      .set('x-api-key', agent.apiKey).set('x-instance-id', id);
+    const releaseAs = (id: string) => request(app.getHttpServer()).post('/api/agents/me/release')
+      .set('x-api-key', agent.apiKey).set('x-instance-id', id);
+    await request(app.getHttpServer()).get('/api/agents/me/metadata').set('x-api-key', agent.apiKey).expect(400);
+    await pollAs(instanceId).expect(200).expect('X-Agent-Lease-Ttl-Seconds', '90');
+    await pollAs(instanceId).expect(200);
+    expect((await pollAs(second).expect(409)).body.code).toBe('AGENT_LEASE_CONFLICT');
+    await releaseAs(second).expect(204);
+    await pollAs(second).expect(409);
+    await releaseAs(instanceId).expect(204);
+    await pollAs(second).expect(200);
   });
 
   it('serializes competing registrations and rolls back on node-insert failure', async () => {

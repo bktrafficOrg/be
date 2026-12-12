@@ -1,4 +1,5 @@
 import { ConflictException } from '@nestjs/common';
+import { AgentLeaseService } from '../control-plane/agents/agent-lease.service.js';
 import { AuditService } from '../control-plane/audit/audit.service.js';
 import { IdentityRepository } from '../control-plane/identity/identity.repository.js';
 import { Test } from '@nestjs/testing';
@@ -45,6 +46,7 @@ async function setup(cellsByPath: string[][], threshold = '0.5') {
       TopologyPlanner,
       { provide: AuditService, useValue: { append: vi.fn() } },
       { provide: IdentityRepository, useValue: {} },
+      { provide: AgentLeaseService, useValue: { forceRelease: vi.fn() } },
       {
         provide: applicationConfig.KEY,
         useValue: parseApplicationConfig({

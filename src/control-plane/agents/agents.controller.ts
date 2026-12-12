@@ -57,7 +57,8 @@ import {
 } from './guards/agent-nodes.guard.js';
 import { MACHINE_API } from '../rate-limit/rate-limit.metadata.js';
 
-import { MachineApi, type MachineRequest } from './guards/api-key.guard.js';
+import { AgentLeaseMode, MachineApi, type MachineRequest } from './guards/api-key.guard.js';
+import { AgentLeaseService } from './agent-lease.service.js';
 import {
   localTrainingMetricsSchema,
   type LocalTrainingMetricsReport,
@@ -344,7 +345,18 @@ export class AgentNodesController {
 
 @Controller('api/agents/me')
 export class AgentTopologyPullController {
-  constructor(@Inject(AgentService) private readonly agents: AgentService) {}
+  constructor(
+    @Inject(AgentService) private readonly agents: AgentService,
+    @Inject(AgentLeaseService) private readonly leases: AgentLeaseService,
+  ) {}
+
+  @Post('release')
+  @MachineApi()
+  @AgentLeaseMode('release')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  async release(@Req() request: MachineRequest) {
+    await this.leases.release(request.agentId, request.instanceId);
+  }
 
   @Post('local-training-metrics')
   @MachineApi()
@@ -363,8 +375,10 @@ export class AgentTopologyPullController {
 
   @Get('metadata')
   @MachineApi()
+  @AgentLeaseMode('renew')
   @Header('Cache-Control', 'no-store')
-  metadata(@Req() request: MachineRequest) {
+  metadata(@Req() request: MachineRequest, @Res({ passthrough: true }) response: Response) {
+    response.set('X-Agent-Lease-Ttl-Seconds', String(this.leases.ttlSeconds));
     return this.agents.pullMetadata(request.agentId, request.apiKeyHash);
   }
 
@@ -387,6 +401,7 @@ export class AgentTopologyPullController {
     const etag = `"${version}"`;
     response.set({ ETag: etag, 'Cache-Control': 'private, no-cache' });
     response.vary('x-api-key');
+    response.vary('x-instance-id');
     const unchanged = ifNoneMatch?.split(',').some((tag) => {
       const validator = tag.trim().replace(/^W\//, '');
       return validator === '*' || validator === etag;

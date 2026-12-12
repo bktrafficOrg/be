@@ -394,7 +394,7 @@ export class RegistrationRepository implements OnModuleInit {
 
   async removeOwnedAgents(ownerId: string, session: ClientSession) {
     const agents = await this.agents
-      .find({ ownerId }, { _id: 0, managedNodes: 1 })
+      .find({ ownerId }, { _id: 1, managedNodes: 1 })
       .session(session)
       .lean()
       .exec();
@@ -403,6 +403,7 @@ export class RegistrationRepository implements OnModuleInit {
       agents.flatMap(({ managedNodes }) => managedNodes),
       session,
     );
+    return agents.map(({ _id }) => _id);
   }
 
   async applyDraftCoverage(
