@@ -86,7 +86,7 @@ Khi khởi động, repository đợi model và index sẵn sàng rồi khởi t
 
 ### Tiếp nhận kết quả dự đoán
 
-`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. PostgreSQL ghi kết quả, audit và cập nhật heartbeat của từng node trong cùng transaction. Heartbeat dùng thời điểm server nhận batch và được tính theo `AGENT_TIMEOUT_MINUTES` (mặc định 5).
+`ApiKeyGuard` đọc khóa và danh sách node trong một truy vấn theo UUID agent. `NodeAccessGuard` kiểm tra node trên URL và các node trong batch trước khi ghi. Transaction cập nhật một trường phiên bản trên agent với điều kiện agent còn hoạt động và quản lý mọi node trong batch. Thao tác này đồng bộ với việc thu hồi hoặc xóa agent. PostgreSQL ghi kết quả, audit và cập nhật heartbeat của từng node trong cùng transaction. Heartbeat của node dùng thời điểm server nhận batch và có timeout bằng 1,5 lần `NODE_SUBMISSION_BUCKET_MINUTES` (mặc định 15 phút, tức timeout 22 phút 30 giây). Tín hiệu kết nối Agent dùng `AGENT_TIMEOUT_MINUTES` (mặc định 5 phút).
 
 ### Cấu hình, migration và kiểm thử
 

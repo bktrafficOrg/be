@@ -1698,9 +1698,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const healthy = await provision(collaborator, [firstPath]);
     const disconnected = await provision(collaborator, [firstPath, secondPath]);
     const paused = await provision();
-    const stale = new Date(
-      Date.now() - (config.agentTimeoutMinutes + 1) * 60_000,
-    );
+    const stale = new Date(Date.now() - config.nodeSubmissionTimeoutMs - 1000);
     await agents.updateOne(
       { _id: disconnected.agentId },
       { $set: { monitoringSince: stale } },
@@ -1848,9 +1846,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     ];
     const other = await provision(collaborator, [firstPath, thirdPath]);
     const [shared, sibling] = first.managedNodes;
-    const stale = new Date(
-      Date.now() - (config.agentTimeoutMinutes + 1) * 60_000,
-    );
+    const stale = new Date(Date.now() - config.nodeSubmissionTimeoutMs - 1000);
     await agents.updateMany({}, { $set: { monitoringSince: stale } });
     const details = async (id: string) =>
       (await http().get(`/agents/${id}`).auth(collaborator, bearer).expect(200))

@@ -314,7 +314,7 @@ A paused agent keeps its key, assigned nodes and quota slot. A revoked agent can
 
 A successful prediction batch advances server-side timestamps for its unique `(agentId, nodeId)` pairs in the same transaction as the prediction and audit writes. The client’s prediction timestamp has no effect on heartbeat. Agent summary responses include `health.status` and `health.lastSubmissionAt`. `GET /agents/:agentId` also includes `health.nodes` with a signal status and last receipt date for each assigned node.
 
-With `AGENT_TIMEOUT_MINUTES=5` (default), recent receipts from all nodes mean `HEALTHY`. Some recent nodes alongside stale nodes mean `DEGRADED`, and no recent receipts after the initial grace period means `DISCONNECTED`. A new or resumed agent has up to one interval to send its first batch (`WAITING`). Agents with no assigned routes are `UNCONFIGURED`. Paused and revoked agents are `INACTIVE`. The console polls the visible agent view every 30 seconds. These states measure data delivery. Check API and rate-limiter responses when investigating missing signals.
+The node submission timeout is 1.5 times `NODE_SUBMISSION_BUCKET_MINUTES`. The default bucket is 15 minutes, giving a timeout of 22 minutes and 30 seconds. Recent receipts from all nodes mean `HEALTHY`. Some recent nodes alongside stale nodes mean `DEGRADED`, and no recent receipts after the initial grace period means `DISCONNECTED`. A new or resumed agent has up to the submission timeout to send its first batch (`WAITING`). Agents with no assigned routes are `UNCONFIGURED`. Paused and revoked agents are `INACTIVE`. The console polls the visible agent view every 30 seconds. These states measure data delivery. Check API and rate-limiter responses when investigating missing signals.
 
 For agents created before this release, stop topology changes and run `npm run migrate:agent-heartbeat` after building the backend. It loads the latest server-side `createdAt` from earlier submissions, ignores assignments that no longer exist and removes obsolete keys from agents without routes. The command can be rerun. Existing agents with routes keep their keys. Owners of older agents with no routes can submit a path to `POST /agents/:agentId/routes` to receive a replacement key after commit. Removing an agent's last node invalidates its key.
 
@@ -351,7 +351,8 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `FORECAST_DISPUTE_SPREAD` | Ratio spread above which votes are disputed, 0.35. |
 | `FORECAST_DEFAULT_FREE_FLOW_SPEED` | Migration default, 40 km/h. |
 | `FORECAST_FREE_FLOW_RATIO`, `FORECAST_SLOW_RATIO`, `FORECAST_CONGESTED_RATIO` | Lower thresholds, 0.75, 0.5 and 0.3. |
-| `AGENT_TIMEOUT_MINUTES` | Maximum age of an accepted node submission for heartbeat. Defaults to 5 minutes. |
+| `AGENT_TIMEOUT_MINUTES` | Maximum age of the Agent's Control Plane signal. Defaults to 5 minutes. |
+| `NODE_SUBMISSION_BUCKET_MINUTES` | Bucket duration used to calculate the node submission timeout. Defaults to 15 minutes. |
 | `FL_HEARTBEAT_TIMEOUT_SECONDS` | Maximum age of an FL server heartbeat for online status. Defaults to 120 seconds. |
 | `H3RESOLUTION` | H3 resolution from 0 to 15 |
 | `TOPOLOGY_OVERLAP_THRESHOLD` | Minimum overlap for node reuse, greater than 0 and at most 1 |

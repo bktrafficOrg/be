@@ -1,6 +1,13 @@
 import { parseApplicationConfig } from './application.config.js';
 
 describe('application configuration', () => {
+  it('derives the node submission timeout from the configured bucket', () => {
+    const config = parseApplicationConfig({
+      NODE_SUBMISSION_BUCKET_MINUTES: '10',
+    });
+    expect(config.nodeSubmissionTimeoutMs).toBe(15 * 60_000);
+  });
+
   it('defaults to H3 resolution 12 and overlap threshold 0.5', () => {
     expect(parseApplicationConfig({}).topology).toMatchObject({
       resolution: 12,
@@ -130,6 +137,7 @@ describe('application configuration', () => {
     ['SMTP_URL', 'http://smtp.example.com'],
     ['FORECAST_TIME_BUCKET_MS', '0'],
     ['FORECAST_TIME_BUCKET_MS', '300000ms'],
+    ['NODE_SUBMISSION_BUCKET_MINUTES', '0'],
   ])('rejects invalid %s=%s', (key, value) => {
     expect(() => parseApplicationConfig({ [key]: value })).toThrow(key);
   });

@@ -3,7 +3,13 @@ import { AgentStatus, type AgentEntity } from './entities/agent.entity.js';
 export function agentHealth(
   agent: AgentEntity,
   now: number,
-  timeoutMs: number,
+  {
+    signalTimeoutMs,
+    nodeSubmissionTimeoutMs,
+  }: {
+    signalTimeoutMs: number;
+    nodeSubmissionTimeoutMs: number;
+  },
 ) {
   const monitoringSince = agent.monitoringSince?.getTime();
   const agentStartedAt = monitoringSince ?? agent.createdAt?.getTime() ?? 0;
@@ -17,11 +23,11 @@ export function agentHealth(
     const seen = lastSubmissionAt?.getTime();
     const assignedAt = agent.nodeMonitoringSince?.[nodeId]?.getTime() ?? 0;
     const startedAt = Math.max(agentStartedAt, assignedAt);
-    const waiting = now - startedAt <= timeoutMs;
+    const waiting = now - startedAt <= nodeSubmissionTimeoutMs;
     const fresh =
       seen !== undefined &&
       seen >= Math.max(monitoringSince ?? 0, assignedAt) &&
-      seen >= now - timeoutMs;
+      seen >= now - nodeSubmissionTimeoutMs;
     return {
       nodeId,
       lastSubmissionAt,
@@ -45,9 +51,10 @@ export function agentHealth(
     ? 'INACTIVE'
     : nodes.length === 0
       ? 'UNCONFIGURED'
-      : lastSeen > 0 && lastSeen >= Math.max(agentStartedAt, now - timeoutMs)
+      : lastSeen > 0 &&
+          lastSeen >= Math.max(agentStartedAt, now - signalTimeoutMs)
         ? 'CONNECTED'
-        : now - agentStartedAt <= timeoutMs
+        : now - agentStartedAt <= signalTimeoutMs
           ? 'WAITING'
           : 'DISCONNECTED';
   const status = inactive

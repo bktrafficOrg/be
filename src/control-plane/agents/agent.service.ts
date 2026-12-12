@@ -124,7 +124,10 @@ export class AgentService {
   }
 
   private health(agent: AgentEntity, now: number) {
-    return agentHealth(agent, now, this.config.agentTimeoutMinutes * 60_000);
+    return agentHealth(agent, now, {
+      signalTimeoutMs: this.config.agentTimeoutMinutes * 60_000,
+      nodeSubmissionTimeoutMs: this.config.nodeSubmissionTimeoutMs,
+    });
   }
 
   async list(actor: HumanPrincipal, after?: string) {
