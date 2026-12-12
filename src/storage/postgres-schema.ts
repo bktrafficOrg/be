@@ -1,5 +1,6 @@
 import { escapeIdentifier } from 'pg';
 import type { PoolClient } from 'pg';
+import { migrateRelational } from './relational-migration.js';
 
 const collections = [
   'users',
@@ -27,7 +28,7 @@ export function tableName(name: string) {
   return escapeIdentifier(name);
 }
 
-export async function createSchema(client: PoolClient) {
+export async function createSchema(client: PoolClient, relational = true) {
   // Concurrent app instances and the importer share this lock while applying DDL.
   await client.query('SELECT pg_advisory_xact_lock(29831, 1)');
   await client.query(`
@@ -38,6 +39,10 @@ export async function createSchema(client: PoolClient) {
   const { rows } = await client.query<{ version: number }>(
     'SELECT version FROM bktraffic_schema',
   );
+  if (rows.some(({ version }) => version === 7)) {
+    if (!relational) throw new Error('Legacy import requires a fresh PostgreSQL schema');
+    return;
+  }
   if (!rows.some(({ version }) => version === 1))
     await createInitialSchema(client);
   if (!rows.some(({ version }) => version === 5)) {
@@ -64,6 +69,7 @@ export async function createSchema(client: PoolClient) {
     await migrateAgentQuota(client);
     await client.query('INSERT INTO bktraffic_schema (version) VALUES (6)');
   }
+  if (relational) await migrateRelational(client);
 }
 
 export async function migrateAgentQuota(client: PoolClient) {

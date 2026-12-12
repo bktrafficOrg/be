@@ -7,7 +7,6 @@ import {
 } from '../control-plane/agents/entities/agent.entity.js';
 import type { NodeObservationEntity } from '../control-plane/submissions/entities/node-observation.entity.js';
 import type { NodeSubmissionEntity } from '../control-plane/submissions/entities/node-submission.entity.js';
-import { decode, json } from '../storage/postgres-document.js';
 import { postgresFor } from '../storage/postgres-storage.js';
 import type { NodeEntity } from '../topology/entities/node.entity.js';
 
@@ -34,59 +33,60 @@ export class RoadTrafficRepository {
     nodeIds: string[] | undefined,
     previousBucket?: Date,
   ) {
+    type StoredVote = Omit<Vote, 'generatedAt'> & { generatedAt: string };
+    type StoredObservation = { bucketStart: string; observedSpeed: number };
     const rows = await postgresFor(this.connection).query<{
-      document: unknown;
+      _id: string;
+      coordinates: RoadForecast['coordinates'] | null;
+      freeFlowSpeed: number | null;
+      name: string | null;
+      votes: StoredVote[] | null;
+      observations: StoredObservation[] | null;
     }>(
       `
-      SELECT n.document || jsonb_build_object(
-        'names', CASE WHEN name IS NULL THEN '[]'::jsonb
-          ELSE jsonb_build_array(jsonb_build_object('nodeName', name)) END,
-        'votes', COALESCE(votes, '[]'::jsonb),
-        'observations', COALESCE(observations, '[]'::jsonb)
-      ) AS document
+      SELECT n.id AS "_id", n.coordinates, n."freeFlowSpeed", name, votes, observations
       FROM nodes n
       LEFT JOIN LATERAL (
-        SELECT latest.alias->>'name' AS name
-        FROM agents a
+        SELECT latest.name
+        FROM agent_nodes ownership
+        JOIN agents a ON a.id = ownership."agentId"
         CROSS JOIN LATERAL (
-          SELECT alias FROM jsonb_array_elements(COALESCE(a.document->'nodeAliases', '[]'::jsonb))
-            WITH ORDINALITY AS aliases(alias, position)
-          WHERE alias->>'nodeId' = n.id ORDER BY position DESC LIMIT 1
+          SELECT alias.name FROM agent_node_aliases alias
+          WHERE alias."agentId" = a.id AND alias."nodeId" = n.id
+          ORDER BY position DESC LIMIT 1
         ) latest
-        WHERE a.document->'managedNodes' ? n.id
-          AND a.document->'status' = ANY($3::jsonb[])
-          AND jsonb_typeof(latest.alias->'name') = 'string'
-          AND latest.alias->>'name' <> ''
-        ORDER BY a.document->'createdAt' ASC NULLS FIRST, a.id LIMIT 1
+        WHERE ownership."nodeId" = n.id AND a.status = ANY($3::text[]) AND latest.name <> ''
+        ORDER BY a."createdAt" ASC NULLS FIRST, a.id LIMIT 1
       ) naming ON TRUE
       LEFT JOIN LATERAL (
-        SELECT jsonb_agg(vote ORDER BY vote->'generatedAt' DESC, id DESC) AS votes
+        SELECT jsonb_agg(to_jsonb(latest) - 'id' - 'freeFlowVersion'
+          ORDER BY latest."generatedAt" DESC NULLS FIRST, latest.id DESC) AS votes
         FROM (
-          SELECT DISTINCT ON (s.document->'agentId') s.id, s.document AS vote
+          SELECT DISTINCT ON (s."agentId") s.id, s."speedRatio", s.confidence, s."generatedAt",
+            s."horizonMinutes", s."freeFlowVersion"
           FROM node_submissions s
-          WHERE $4::jsonb IS NULL AND s.document->'nodeId' = n.document->'_id'
-            AND s.document->'timestamp' = $1::jsonb
-            AND jsonb_typeof(s.document->'speedRatio') = 'number'
-            AND s.document->'speedRatio' >= '0'::jsonb
-          ORDER BY s.document->'agentId', s.document->'generatedAt' DESC, s.id DESC
+          WHERE $4::timestamptz IS NULL AND s."nodeId" = n.id
+            AND s."timestamp" = $1::timestamptz AND s."speedRatio" >= 0
+          ORDER BY s."agentId", s."generatedAt" DESC NULLS LAST, s.id DESC
         ) latest
-        WHERE vote->'freeFlowVersion' = COALESCE(n.document->'freeFlowVersion', '1'::jsonb)
+        WHERE latest."freeFlowVersion" = COALESCE(n."freeFlowVersion", 1)
       ) predictions ON TRUE
       LEFT JOIN LATERAL (
-        SELECT jsonb_agg(o.document ORDER BY o.document->'bucketStart' DESC) AS observations
+        SELECT jsonb_agg(jsonb_build_object('observedSpeed',o."observedSpeed",'bucketStart',o."bucketStart")
+          ORDER BY o."bucketStart" DESC) AS observations
         FROM node_observations o
-        WHERE $4::jsonb IS NOT NULL AND o.document->'nodeId' = n.document->'_id'
-          AND o.document->'bucketStart' IN ($1::jsonb, $4::jsonb)
+        WHERE $4::timestamptz IS NOT NULL AND o."nodeId" = n.id
+          AND o."bucketStart" IN ($1::timestamptz, $4::timestamptz)
       ) measurements ON TRUE
-      WHERE $2::text[] IS NULL OR n.id = ANY($2)
-    `,
-      [
-        json(timestamp),
-        nodeIds ?? null,
-        [...activeAgentStatuses, AgentStatus.PAUSED].map(json),
-        previousBucket ? json(previousBucket) : null,
-      ],
+      WHERE $2::uuid[] IS NULL OR n.id = ANY($2)
+      `,
+      [timestamp, nodeIds ?? null, [...activeAgentStatuses, AgentStatus.PAUSED], previousBucket ?? null],
     );
-    return rows.map(({ document }) => decode<RoadForecast>(document));
+    return rows.map(({ _id, coordinates, freeFlowSpeed, name, votes, observations }): RoadForecast => ({
+      _id, coordinates: coordinates ?? undefined, freeFlowSpeed: freeFlowSpeed ?? undefined,
+      names: name ? [{ nodeName: name }] : [],
+      votes: (votes ?? []).map(vote => ({ ...vote, generatedAt: new Date(vote.generatedAt) })),
+      observations: (observations ?? []).map(observation => ({ ...observation, bucketStart: new Date(observation.bucketStart) })),
+    }));
   }
 }

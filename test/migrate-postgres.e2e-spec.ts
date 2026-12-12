@@ -28,7 +28,7 @@ describe.runIf(Boolean(mongoUri && postgresUri))(
         { uri: postgresUri!, timeoutMs: 5000 },
         name,
       );
-      await destination.initialize();
+      await destination.initialize(false);
     });
 
     afterEach(async () => {
@@ -88,20 +88,15 @@ describe.runIf(Boolean(mongoUri && postgresUri))(
         node_submissions: 1,
         previous_settings: 1,
       });
-      const [agent] = await destination.query<{ document: unknown }>(
-        'SELECT document FROM agents WHERE id = $1',
+      const [agent] = await destination.query(
+        'SELECT a.id, a."ownerId", a."apiKeyHash", a."createdAt", n."nodeId", n."lastSubmission" FROM agents a JOIN agent_nodes n ON n."agentId"=a.id WHERE a.id=$1',
         [agentId],
       );
-      expect(decode(agent.document)).toMatchObject({
-        _id: agentId,
-        ownerId,
-        managedNodes: [nodeId],
-        apiKeyHash: 'existing-key-hash',
-        createdAt,
-        lastSubmissions: { [nodeId]: createdAt },
+      expect(agent).toMatchObject({
+        id: agentId, ownerId, nodeId, apiKeyHash: 'existing-key-hash', createdAt, lastSubmission: createdAt,
       });
       const [prediction] = await destination.query<{ document: unknown }>(
-        'SELECT document FROM node_submissions WHERE id = $1',
+        'SELECT document FROM legacy_v6_node_submissions WHERE id = $1',
         [objectId.toHexString()],
       );
       expect(decode(prediction.document)).toMatchObject({

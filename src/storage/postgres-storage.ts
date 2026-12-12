@@ -10,11 +10,7 @@ import {
 } from 'pg';
 import {
   applyUpdate,
-  decode,
-  field,
   isDocument,
-  json,
-  Predicate,
   project,
   rowId,
   type Document,
@@ -24,6 +20,7 @@ import {
   createSchema,
   tableName,
 } from './postgres-schema.js';
+import { hydrate, RelationalPredicate, selectColumns, writeRelational } from './relational-model.js';
 
 type Options = {
   session?: PoolClient | null;
@@ -39,7 +36,7 @@ type Options = {
 type BulkOperation = {
   updateOne: { filter: Document; update: Document; upsert?: boolean };
 };
-type StoredRow = { id: string; document: unknown };
+type StoredRow = Document & { id: string };
 const storageByConnection = new WeakMap<Connection, PostgresStorage>();
 const retryableCodes = new Set(['40001', '40P01']);
 
@@ -90,7 +87,7 @@ class PostgresCollection {
     return new DocumentCursor(async () => {
       const rows = await this.select(filter, options);
       return rows.map((row) =>
-        project(decode<Document>(row.document), options.projection),
+        project(hydrate(this.collectionName, row), options.projection),
       );
     });
   }
@@ -100,10 +97,10 @@ class PostgresCollection {
   }
 
   async countDocuments(filter: Document = {}, options: Options = {}) {
-    const predicate = new Predicate();
-    const where = predicate.where(filter, options.collation);
+    const predicate = new RelationalPredicate(this.collectionName);
+    const where = predicate.where(filter, options.collation?.strength === 2);
     const [result] = await this.storage.query<{ count: number }>(
-      `SELECT count(*)::int AS count FROM ${this.table} WHERE ${where}`,
+      `SELECT count(*)::int AS count FROM ${this.table} t WHERE ${where}`,
       predicate.values,
       options.session,
     );
@@ -111,11 +108,11 @@ class PostgresCollection {
   }
 
   private select(filter: Document, options: Options, lock = false) {
-    const predicate = new Predicate();
-    const where = predicate.where(filter, options.collation);
+    const predicate = new RelationalPredicate(this.collectionName);
+    const where = predicate.where(filter, options.collation?.strength === 2);
     const order = Object.entries(options.sort ?? {}).map(
       ([key, value]) =>
-        `${key === '_id' ? 'id' : field(key)} ${value === -1 ? 'DESC NULLS LAST' : 'ASC NULLS FIRST'}`,
+        `${key === '_id' ? 't.id' : `t.${escapeIdentifier(key)}`} ${value === -1 ? 'DESC NULLS LAST' : 'ASC NULLS FIRST'}`,
     );
     const sort = order.length
       ? `ORDER BY ${order.join(', ')}`
@@ -129,7 +126,7 @@ class PostgresCollection {
       ? `OFFSET ${predicate.parameter(options.skip)}`
       : '';
     return this.storage.query<StoredRow>(
-      `SELECT id, document FROM ${this.table} WHERE ${where} ${sort} ${limit} ${offset} ${lock ? 'FOR UPDATE' : ''}`,
+      `SELECT ${selectColumns(this.collectionName)} FROM ${this.table} t WHERE ${where} ${sort} ${limit} ${offset} ${lock ? 'FOR UPDATE' : ''}`,
       predicate.values,
       options.session,
     );
@@ -137,10 +134,8 @@ class PostgresCollection {
 
   async insertOne(document: Document, options: Options = {}) {
     const insertedId = document._id ?? new mongo.ObjectId();
-    await this.storage.query(
-      `INSERT INTO ${this.table} (id, document) VALUES ($1, $2)`,
-      [rowId(insertedId), json({ ...document, _id: insertedId })],
-      options.session,
+    await this.storage.withSession(options.session, (session) =>
+      writeRelational((sql, args) => this.storage.query(sql, args, session), this.collectionName, rowId(insertedId), document),
     );
     return { acknowledged: true, insertedId };
   }
@@ -198,19 +193,17 @@ class PostgresCollection {
         upsertedId: null,
       };
       for (const row of rows) {
-        const before = decode<Document>(row.document);
+        const before = hydrate(this.collectionName, row);
         const after = applyUpdate(
-          decode<Document>(row.document),
+          hydrate(this.collectionName, row),
           filter,
           update,
         );
         result.before = before;
         result.after = after;
         if (isDeepStrictEqual(before, after)) continue;
-        await this.storage.query(
-          `UPDATE ${this.table} SET document = $2 WHERE id = $1`,
-          [row.id, json(after)],
-          session,
+        await writeRelational(
+          (sql, args) => this.storage.query(sql, args, session), this.collectionName, row.id, after, before,
         );
         result.modifiedCount++;
       }
@@ -278,21 +271,21 @@ class PostgresCollection {
   async findOneAndDelete(filter: Document, options: Options = {}) {
     const [row] = await this.delete(filter, { ...options, limit: 1 });
     return row
-      ? project(decode<Document>(row.document), options.projection)
+      ? project(hydrate(this.collectionName, row), options.projection)
       : null;
   }
 
   private delete(filter: Document, options: Options) {
-    const predicate = new Predicate();
-    const where = predicate.where(filter, options.collation);
-    const selection = options.limit
-      ? `id = (SELECT id FROM ${this.table} WHERE ${where} ORDER BY id LIMIT 1)`
-      : where;
-    return this.storage.query<StoredRow>(
-      `DELETE FROM ${this.table} WHERE ${selection} RETURNING id, document`,
-      predicate.values,
-      options.session,
-    );
+    return this.storage.withSession(options.session, async (session) => {
+      const rows = await this.select(filter, { ...options, session }, true);
+      if (rows.length) {
+        await this.storage.query(
+          `DELETE FROM ${this.table} WHERE id = ANY($1)`,
+          [rows.map(({ id }) => id)], session,
+        );
+      }
+      return rows;
+    });
   }
 }
 
@@ -319,13 +312,13 @@ export class PostgresStorage {
     );
   }
 
-  async initialize() {
+  async initialize(relational = true) {
     await this.transaction(async (client) => {
       if (this.schema !== 'public')
         await client.query(
           `CREATE SCHEMA IF NOT EXISTS ${escapeIdentifier(this.schema)}`,
         );
-      await createSchema(client);
+      await createSchema(client, relational);
     }, false);
   }
 
@@ -399,12 +392,11 @@ export class PostgresStorage {
       await this.query(
         `
         DELETE FROM ${table} WHERE id IN (
-          SELECT id FROM ${table} WHERE ${field(property)} <= $1::jsonb
-            AND jsonb_typeof(${field(property)}) = 'object'
-          ORDER BY ${field(property)} LIMIT 5000 FOR UPDATE SKIP LOCKED
+          SELECT id FROM ${table} WHERE ${escapeIdentifier(property)} <= $1
+          ORDER BY ${escapeIdentifier(property)} LIMIT 5000 FOR UPDATE SKIP LOCKED
         )
       `,
-        [json(new Date(Date.now() - seconds * 1_000))],
+        [new Date(Date.now() - seconds * 1_000)],
       );
     }
   }

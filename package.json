@@ -26,6 +26,7 @@
     "test:e2e": "vitest run --config ./vitest.config.e2e.ts",
     "create:user": "node dist/control-plane/commands/create-user.js",
     "enroll:legacy-agent": "node dist/control-plane/commands/enroll-legacy-agent.js",
+    "migrate:relational": "node dist/control-plane/commands/migrate-relational.js",
     "migrate:postgres": "node dist/control-plane/commands/migrate-postgres.js"
   },
   "dependencies": {

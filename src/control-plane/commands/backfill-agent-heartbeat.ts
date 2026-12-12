@@ -1,5 +1,4 @@
 import { NestFactory } from '@nestjs/core';
-import { decode } from '../../storage/postgres-document.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
 import type { Connection, Model } from 'mongoose';
@@ -12,13 +11,13 @@ try {
   const agents = app.get<Model<AgentEntity>>(getModelToken(AgentEntity.name));
   const connection = app.get<Connection>(getConnectionToken());
   const latest = await postgresFor(connection).query<{
-    agentId: string; nodeId: string; receivedAt: unknown;
+    agentId: string; nodeId: string; receivedAt: Date;
   }>(`
-    SELECT DISTINCT ON (document->>'agentId', document->>'nodeId')
-      document->>'agentId' AS "agentId", document->>'nodeId' AS "nodeId",
-      document->'createdAt' AS "receivedAt"
-    FROM node_submissions WHERE document->'createdAt' ? '$date'
-    ORDER BY document->>'agentId', document->>'nodeId', document->'createdAt' DESC
+    SELECT DISTINCT ON ("agentId", "nodeId")
+      "agentId" AS "agentId", "nodeId" AS "nodeId",
+      "createdAt" AS "receivedAt"
+    FROM node_submissions WHERE "createdAt" IS NOT NULL
+    ORDER BY "agentId", "nodeId", "createdAt" DESC
   `);
 
   let updated = 0;
@@ -32,7 +31,7 @@ try {
         monitoringSince: { $exists: false },
         [`nodeMonitoringSince.${nodeId}`]: { $exists: false },
       },
-      { $max: { [`lastSubmissions.${nodeId}`]: decode<Date>(receivedAt) } },
+      { $max: { [`lastSubmissions.${nodeId}`]: receivedAt } },
       { timestamps: false },
     );
     updated += result.modifiedCount;

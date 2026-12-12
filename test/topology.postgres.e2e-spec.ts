@@ -15,6 +15,7 @@ import {
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import type { Model } from 'mongoose';
 import { json } from '../src/storage/postgres-document.js';
+import { rollbackRelational } from '../src/storage/relational-migration.js';
 import { PostgresStorage } from '../src/storage/postgres-storage.js';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
@@ -102,8 +103,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   const metadata = (apiKey: string) =>
     http().get('/api/agents/me/metadata').set('x-api-key', apiKey);
   const setLegacyRole = () => storage.query(
-    "UPDATE users SET document = jsonb_set(document, '{role}', $2::jsonb) WHERE id = $1",
-    [ownerId, json('COLLABORATOR')],
+    "UPDATE users SET role = $2 WHERE id = $1",
+    [ownerId, 'COLLABORATOR'],
   );
 
   async function login(email: string, credential = password) {
@@ -1128,7 +1129,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const stored = app.get<Model<NodeSubmissionEntity>>(
       getModelToken(NodeSubmissionEntity.name),
     );
-    await storage.query('DROP INDEX submissions_identity');
+    await storage.query('DROP INDEX v7_submissions_identity');
     const bucket = new Date(Math.floor(Date.now() / 300_000) * 300_000);
     const now = bucket.getTime();
     const record = (
@@ -2957,6 +2958,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       paymentOrderCode: { $numberLong: String(orderCode) },
       paymentLinkExpiresAt: new Date(Date.now() + 60000),
     };
+    await storage.transaction(rollbackRelational, false);
     await storage.query(`
       DROP TABLE quota_orders;
       ALTER SEQUENCE quota_payment_order_code RENAME TO subscription_payment_order_code;
@@ -3013,6 +3015,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       status: 'PENDING_PAYMENT',
       expiresAt: oldCheckout.paymentLinkExpiresAt,
     });
+    await storage.transaction(rollbackRelational, false);
     await storage.query('DELETE FROM bktraffic_schema WHERE version = 6');
     await storage.initialize();
     await storage.initialize();

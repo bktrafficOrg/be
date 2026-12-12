@@ -45,7 +45,7 @@ export class RegistrationRepository implements OnModuleInit {
     await Promise.all([this.agents.init(), this.nodes.init()]);
     await postgresFor(this.connection).query(
       `
-      INSERT INTO topology_locks (id, document) VALUES ($1, '{"_id":"topology","version":0}')
+      INSERT INTO topology_locks (id, version) VALUES ($1, 0)
       ON CONFLICT (id) DO NOTHING
     `,
       [GRAPH_LOCK_ID],
@@ -59,8 +59,7 @@ export class RegistrationRepository implements OnModuleInit {
       const rows = await postgresFor(this.connection).query(
         `
         UPDATE topology_locks
-        SET document = jsonb_set(document, '{version}',
-          to_jsonb(COALESCE((document->>'version')::bigint, 0) + 1))
+        SET version = version + 1
         WHERE id = $1 RETURNING id
       `,
         [GRAPH_LOCK_ID],

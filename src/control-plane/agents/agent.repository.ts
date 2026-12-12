@@ -1,4 +1,3 @@
-import { json } from '../../storage/postgres-document.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -27,17 +26,15 @@ export class AgentRepository {
       managedNodes: number;
     }>(`
       WITH owned AS (
-        SELECT document->'status' AS status, document->'managedNodes' AS nodes
-        FROM agents WHERE $1::jsonb IS NULL OR document->'ownerId' = $1
+        SELECT id, status FROM agents WHERE $1::uuid IS NULL OR "ownerId" = $1
       )
-      SELECT
-        count(*)::int AS "totalAgents",
-        (count(*) FILTER (WHERE status = ANY($2::jsonb[])
-          AND jsonb_array_length(COALESCE(nodes, '[]'::jsonb)) > 0))::int AS "enabledAgents",
-        (count(*) FILTER (WHERE status = ANY($3::jsonb[])))::int AS "quotaUsed",
-        (SELECT count(DISTINCT node)::int FROM owned, jsonb_array_elements(nodes) AS node) AS "managedNodes"
+      SELECT count(*)::int AS "totalAgents",
+        (count(*) FILTER (WHERE status = ANY($2::text[]) AND EXISTS
+          (SELECT 1 FROM agent_nodes WHERE "agentId" = owned.id)))::int AS "enabledAgents",
+        (count(*) FILTER (WHERE status = ANY($3::text[])))::int AS "quotaUsed",
+        (SELECT count(DISTINCT "nodeId")::int FROM owned JOIN agent_nodes ON "agentId" = owned.id) AS "managedNodes"
       FROM owned
-    `, [ownerId ? json(ownerId) : null, activeAgentStatuses.map(json), quotaAgentStatuses.map(json)], session);
+    `, [ownerId ?? null, activeAgentStatuses, quotaAgentStatuses], session);
     return result;
   }
 
@@ -192,8 +189,8 @@ export class AgentRepository {
 
   lockFlAccess(agentIds: string[], session: ClientSession) {
     return postgresFor(this.agents.db).query<{ id: string; mode: string | null }>(
-      `SELECT id, document->>'flMode' AS mode FROM agents
-       WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`,
+      `SELECT id, "flMode" AS mode FROM agents
+       WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
       [agentIds],
       session,
     );

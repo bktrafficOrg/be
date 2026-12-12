@@ -9,6 +9,7 @@ import {
   migrateAgentQuota,
   tableName,
 } from '../../storage/postgres-schema.js';
+import { migrateRelational } from '../../storage/relational-migration.js';
 import { PostgresStorage } from '../../storage/postgres-storage.js';
 
 const batchSize = 500;
@@ -112,6 +113,7 @@ export async function migratePostgres(
       if (!Object.values(counts).some(Boolean))
         throw new Error('The MongoDB source contains no documents.');
       await migrateAgentQuota(client);
+      await migrateRelational(client);
       return counts;
     }, false);
   } finally {
@@ -136,7 +138,7 @@ if (
   const destination = new PostgresStorage(config.postgres);
   try {
     await source.connect();
-    await destination.initialize();
+    await destination.initialize(false);
     const counts = await migratePostgres(source.db(), destination);
     console.table(counts);
   } finally {

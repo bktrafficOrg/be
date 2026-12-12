@@ -177,11 +177,11 @@ export class UsersService {
           message: 'Resolve pending Agent slot orders before deleting this account.',
         });
       }
+      const agentIds = await this.graph.removeOwnedAgents(userId, session);
       if (!(await this.identities.deleteUser(userId, session))) {
         throw new NotFoundException('User not found.');
       }
       await this.identities.deleteUserSessions(userId, session);
-      const agentIds = await this.graph.removeOwnedAgents(userId, session);
       await this.audit.append(
         {
           actorId: actor.userId,

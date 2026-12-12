@@ -35,11 +35,11 @@ try {
 
   let imported = 0;
   let skipped = 0;
-  const legacyAgents = await postgresFor(connection).query<{ document: unknown }>(
-    'SELECT document FROM client ORDER BY id',
+  const legacyAgents = await postgresFor(connection).query<LegacyAgent>(
+    'SELECT id AS "_id", resolution, paths, nodes FROM client ORDER BY id',
   );
-  for (const { document } of legacyAgents) {
-    const legacy = decode<LegacyAgent>(document);
+  for (const row of legacyAgents) {
+    const legacy = decode<LegacyAgent>(row);
     if (await agents.exists({ _id: legacy._id })) {
       skipped++;
       continue;

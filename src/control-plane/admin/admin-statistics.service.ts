@@ -3,7 +3,6 @@ import { InjectModel } from '@nestjs/mongoose';
 import type { Model } from 'mongoose';
 import { NodeEntity } from '../../topology/entities/node.entity.js';
 import { RegistrationRepository } from '../../topology/storage/registration.repository.js';
-import { json } from '../../storage/postgres-document.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { AgentService } from '../agents/agent.service.js';
 import {
@@ -32,11 +31,11 @@ export class AdminStatisticsService {
     return this.graph.transact(async (session) => {
       const [result] = await postgresFor(this.users.db).query<UserStatistics>(`
         SELECT count(*)::int AS "totalUsers",
-          (count(*) FILTER (WHERE document->'status' = $2::jsonb))::int AS "activeUsers",
-          COALESCE(sum((document->>'agentQuota')::numeric), 0)::float8 AS "totalAgentQuota"
+          (count(*) FILTER (WHERE status = $2))::int AS "activeUsers",
+          COALESCE(sum("agentQuota"), 0)::float8 AS "totalAgentQuota"
         FROM users
-        WHERE document->'role' = ANY($1::jsonb[])
-      `, [storedUserRoles.map(json), json(UserStatus.ACTIVE)], session);
+        WHERE role = ANY($1::text[])
+      `, [storedUserRoles, UserStatus.ACTIVE], session);
       return result;
     });
   }
