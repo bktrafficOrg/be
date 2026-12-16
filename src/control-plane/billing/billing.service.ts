@@ -286,14 +286,23 @@ export class BillingService {
   }
 
   async expireOrders() {
+    const storage = postgresFor(this.orders.db);
+    await storage.query(`
+      UPDATE quota_orders
+      SET status = 'CANCELLED', "nextReconcileAt" = NULL, "updatedAt" = now()
+      WHERE status = 'PENDING_PAYMENT'
+        AND "expiresAt" <= now()
+        AND NULLIF(btrim("paymentLinkId"), '') IS NULL
+    `);
     if (!this.payos.enabled) return;
     // Advancing the retry time claims the order across workers without holding a
     // database lock while calling payOS. A crashed worker leaves it retryable.
-    const claimed = await postgresFor(this.orders.db).query<{ id: string }>(`
+    const claimed = await storage.query<{ id: string }>(`
       WITH due AS (
         SELECT id FROM quota_orders
         WHERE status = 'PENDING_PAYMENT'
           AND "expiresAt" <= now()
+          AND NULLIF(btrim("paymentLinkId"), '') IS NOT NULL
           AND COALESCE("nextReconcileAt", "expiresAt") <= now()
         ORDER BY COALESCE("nextReconcileAt", "expiresAt"), "orderCode"
         LIMIT 10 FOR UPDATE SKIP LOCKED
@@ -416,9 +425,6 @@ export class BillingService {
         throw new ConflictException(
           'Payment already completed. Sync the order to update your quota.',
         );
-      // For older reservations without a stored link, leave settlement to
-      // the webhook or a manual sync as before.
-      if (intent === 'expire' && !order.paymentLinkId) return order;
       return this.confirmPayment(order, link);
     }
     if (link.amountPaid === 0) {

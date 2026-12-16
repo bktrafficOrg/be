@@ -2365,11 +2365,22 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const paidCode = failingCode + 1;
     const missingCode = paidCode + 1;
     const unlinkedCode = missingCode + 1;
+    const blankLinkCode = unlinkedCode + 1;
+    const unexpiredCode = blankLinkCode + 1;
+    const failingLinkId = randomBytes(16).toString('hex');
     const paymentLinkId = randomBytes(16).toString('hex');
+    const missingLinkId = randomBytes(16).toString('hex');
     const initialQuota = (await users.findById(ownerId).lean().orFail())
       .agentQuota;
     await orders.create(
-      [failingCode, paidCode, missingCode, unlinkedCode].map((orderCode) => ({
+      [
+        [failingCode, failingLinkId],
+        [paidCode, paymentLinkId],
+        [missingCode, missingLinkId],
+        [unlinkedCode, null],
+        [blankLinkCode, ''],
+        [unexpiredCode, null],
+      ].map(([orderCode, paymentLinkId]) => ({
         _id: randomUUID(),
         orderCode,
         userId: ownerId,
@@ -2377,16 +2388,23 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         unitPrice: 2000,
         totalAmount: 4000,
         status: 'PENDING_PAYMENT',
-        expiresAt: new Date(0),
-        ...(orderCode === paidCode && { paymentLinkId }),
+        expiresAt: new Date(orderCode === unexpiredCode ? Date.now() + 60_000 : 0),
+        paymentLinkId,
       })),
     );
+    await storage.query(
+      `UPDATE quota_orders
+       SET "nextReconcileAt" = now() + interval '30 minutes', "updatedAt" = to_timestamp(0)
+       WHERE "orderCode" = ANY($1::bigint[])`,
+      [[unlinkedCode, blankLinkCode]],
+    );
     const lookup = vi.spyOn(payos, 'getLink').mockImplementation(async (code) => {
-      if (code === failingCode) throw new Error('test provider outage');
-      if (code === missingCode) return null;
+      if (code === failingLinkId) throw new Error('test provider outage');
+      if (code === missingLinkId || code === missingCode) return null;
+      expect(code).toEqual(paymentLinkId);
       return {
-        id: code === paymentLinkId ? paymentLinkId : 'e'.repeat(32),
-        orderCode: code === paymentLinkId ? paidCode : Number(code),
+        id: paymentLinkId,
+        orderCode: paidCode,
         status: 'PAID',
         amount: 4000,
         amountPaid: 4000,
@@ -2395,18 +2413,32 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     });
 
     await Promise.all([billing.expireOrders(), billing.expireOrders()]);
+    const cancelled = await storage.query<{
+      status: string;
+      nextReconcileAt: Date | null;
+      updatedAt: Date;
+    }>(
+      `SELECT status, "nextReconcileAt", "updatedAt" FROM quota_orders
+       WHERE "orderCode" = ANY($1::bigint[])`,
+      [[unlinkedCode, blankLinkCode]],
+    );
+    expect(cancelled).toHaveLength(2);
+    for (const order of cancelled) {
+      expect(order).toMatchObject({ status: 'CANCELLED', nextReconcileAt: null });
+      expect(order.updatedAt.getTime()).toBeGreaterThan(0);
+    }
     await billing.expireOrders();
     expect(lookup).toHaveBeenCalledTimes(4);
     expect(lookup.mock.calls).toEqual(
       expect.arrayContaining([
-        [failingCode],
+        [failingLinkId],
         [paymentLinkId],
+        [missingLinkId],
         [missingCode],
-        [unlinkedCode],
       ]),
     );
     expect(
-      await orders.find({ orderCode: { $in: [failingCode, unlinkedCode] } }).lean(),
+      await orders.find({ orderCode: { $in: [failingCode, unexpiredCode] } }).lean(),
     ).toMatchObject([
       { status: 'PENDING_PAYMENT' },
       { status: 'PENDING_PAYMENT' },
@@ -2433,7 +2465,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       [failingCode],
     );
     expect(retry.delaySeconds).toBeGreaterThan(110);
-    expect(lookup.mock.calls.filter(([code]) => code === failingCode)).toHaveLength(2);
+    expect(lookup.mock.calls.filter(([code]) => code === failingLinkId)).toHaveLength(2);
   });
 
   it('creates a payOS top-up, checks ownership and credits a new user from one slot to four exactly once', async () => {
