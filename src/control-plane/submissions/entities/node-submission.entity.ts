@@ -1,4 +1,5 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { trafficModelSchema, type TrafficModelId } from '../../../common/traffic-model.js';
 import { AgentEntity } from '../../agents/entities/agent.entity.js';
 import { NodeEntity } from '../../../topology/entities/node.entity.js';
 
@@ -30,6 +31,12 @@ export class NodeSubmissionEntity {
 
   @Prop({ type: String, required: true })
   modelVersion: string;
+
+  @Prop({ type: String, enum: trafficModelSchema.options })
+  modelId?: TrafficModelId;
+
+  @Prop({ type: Date })
+  originAt?: Date;
 
   @Prop({ type: Number, required: true, min: 1 })
   freeFlowVersion: number;

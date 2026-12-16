@@ -1,3 +1,6 @@
+import { enforceModelNodeLimit } from '../common/traffic-model.js';
+import type { ConfigType } from '@nestjs/config';
+import { applicationConfig } from '../config/application.config.js';
 import {
   ConflictException,
   ForbiddenException,
@@ -21,6 +24,7 @@ import { RegistrationRepository } from './storage/registration.repository.js';
 @Injectable()
 export class TopologyService {
   constructor(
+    @Inject(applicationConfig.KEY) private readonly config: ConfigType<typeof applicationConfig>,
     @Inject(TopologyPlanner) private readonly planner: TopologyPlanner,
     @Inject(RegistrationRepository)
     private readonly registrations: RegistrationRepository,
@@ -31,19 +35,39 @@ export class TopologyService {
 
   async register(agentId: string, payload: RegisterDto, apiKeyHash?: string) {
     const cellsByPath = await this.planner.prepare(payload);
+    const distinctPaths = new Map<string, { path: RegisterDto['paths'][number]; cells: string[] }>();
+    for (const [index, cells] of cellsByPath.entries()) {
+      const footprint = JSON.stringify([...new Set(cells)].sort());
+      if (!distinctPaths.has(footprint)) distinctPaths.set(footprint, { path: payload.paths[index], cells });
+    }
+    const routes = [...distinctPaths.values()];
 
     return this.registrations.mutateGraph(async (session) => {
-      const agent = await this.registrations.findActiveAgent(
-        agentId,
-        session,
-        apiKeyHash,
-      );
+      const agent = await this.registrations.findActiveAgentForRegistration(agentId, session, apiKeyHash);
       if (!agent) throw new UnauthorizedException('Agent is unavailable.');
       const plan = await this.planner.match(
-        payload,
-        cellsByPath,
+        { paths: routes.map(({ path }) => path) },
+        routes.map(({ cells }) => cells),
         session,
+        true,
       );
+      const previous = new Set(agent.managedNodes);
+      const requested = new Set([...previous, ...plan.nodeIds]);
+      enforceModelNodeLimit(agent.modelId, requested.size);
+      const nodeQuota = this.config.agentMaxManagedNodes;
+      if (requested.size > nodeQuota) {
+        throw new ForbiddenException({
+          code: 'NODE_QUOTA_EXCEEDED',
+          message: `Agent node quota exceeded (${requested.size}/${nodeQuota}).`,
+          nodeQuota,
+          managedNodeCount: previous.size,
+          requestedNodeCount: requested.size,
+        });
+      }
+      if (!plan.newNodes.length && !plan.extendedNodes.size) {
+        if (requested.size === previous.size) return { agentId, managedNodes: agent.managedNodes };
+        throw new ConflictException('Every submitted path is already covered by a matching node.');
+      }
       const allManagedNodes = await this.registrations.saveRegistration(
         agentId,
         plan,
@@ -120,9 +144,11 @@ export class TopologyService {
           !quotaAgentStatuses.includes(destination.status)
         )
           throw new NotFoundException('Active destination agent not found.');
+        const destinationNodes = [...new Set([...destination.managedNodes, change.transfer])];
+        enforceModelNodeLimit(destination.modelId, destinationNodes.length);
         await this.registrations.setManagedNodes(
           change.toAgentId,
-          [...new Set([...destination.managedNodes, change.transfer])],
+          destinationNodes,
           session,
           [],
           destination.managedNodes.includes(change.transfer)
@@ -139,6 +165,7 @@ export class TopologyService {
         next = [...new Set(change.replace)];
       }
 
+      enforceModelNodeLimit(agent.modelId, next.length);
       const added = next.filter((id) => !current.has(id));
       if (added.length > 0) {
         if (!isAdmin)

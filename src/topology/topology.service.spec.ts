@@ -32,7 +32,7 @@ async function setup(cellsByPath: string[][], threshold = '0.5') {
     findCandidates: vi
       .fn<() => Promise<{ _id: string; h3Cells: string[] }[]>>()
       .mockResolvedValue([]),
-    findActiveAgent: vi
+    findActiveAgentForRegistration: vi
       .fn()
       .mockResolvedValue({ _id: agentId, managedNodes: [] }),
     saveRegistration: vi.fn(
@@ -67,6 +67,19 @@ async function setup(cellsByPath: string[][], threshold = '0.5') {
 }
 
 describe('TopologyService registration', () => {
+  it('rejects a second distinct node for an LSTM V1 agent before writing coverage', async () => {
+    const { service, repository } = await setup([['a', 'b']]);
+    repository.findActiveAgentForRegistration.mockResolvedValue({
+      _id: agentId,
+      managedNodes: ['existing-node'],
+      modelId: 'lstm-v1',
+    });
+    await expect(service.register(agentId, { paths: [route] })).rejects.toThrow(
+      'An LSTM V1 agent can manage only one node.',
+    );
+    expect(repository.saveRegistration).not.toHaveBeenCalled();
+  });
+
   it('queries candidates once and persists one new and one reused node', async () => {
     const { service, repository, h3Coverage, session } = await setup([
       ['a', 'b', 'c', 'b'],

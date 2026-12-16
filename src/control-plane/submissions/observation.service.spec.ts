@@ -51,6 +51,7 @@ it('upserts using the agent, node, and bucket identity only after access is lock
             agentId: 'agent',
             nodeId: 'road',
             bucketStart: observation.bucketStart,
+            validUntil: observation.validUntil,
           },
           update: {
             $set: { observedSpeed: 25, validUntil: observation.validUntil },
@@ -80,4 +81,12 @@ it('rejects a future bucket before locking access', async () => {
     service.submit(request, { observations: [future] }),
   ).rejects.toThrow(BadRequestException);
   expect(lock).not.toHaveBeenCalled();
+});
+
+it('requires an LSTM agent for a closed five-minute observation', async () => {
+  lock.mockResolvedValue(true);
+  await service.submit(request, { observations: [{ ...observation, validUntil: new Date(300_000) }] });
+  expect(lock).toHaveBeenCalledWith(
+    'agent', ['road'], session, 'key', expect.any(Date), 'observation', 'lstm-v1',
+  );
 });

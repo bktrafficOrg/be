@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { z } from 'zod';
+import { trafficModelSchema, type TrafficModelId } from '../common/traffic-model.js';
 import { uuid } from '../common/uuid.schema.js';
 import { applicationConfig } from '../config/application.config.js';
 import { TomtomService } from '../tomtom/tomtom.service.js';
@@ -59,8 +60,11 @@ export class MapController {
   @Get('now')
   @Header('Cache-Control', 'no-store')
   @UsePipes(StandardSchemaValidationPipe)
-  getNow(@Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[]) {
-    return this.mapService.getTrafficNow(nodeIds);
+  getNow(
+    @Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[],
+    @Query('modelId', { schema: trafficModelSchema.optional() }) modelId?: TrafficModelId,
+  ) {
+    return this.mapService.getTrafficNow(nodeIds, Date.now(), modelId);
   }
 
   @Get('forecast')
@@ -68,8 +72,10 @@ export class MapController {
   getForecast(
     @Query('timestamp', { schema: timestampSchema }) timestamp?: number,
     @Query('nodeIds', { schema: nodeIdsSchema }) nodeIds?: string[],
+    @Query('modelId', { schema: trafficModelSchema.optional() }) modelId?: TrafficModelId,
   ) {
-    return this.mapService.getTrafficForecast(timestamp ?? Date.now(), nodeIds);
+    return this.mapService.getTrafficForecast(timestamp ?? Date.now(), nodeIds,
+      ...(modelId ? [modelId] as const : []));
   }
 }
 

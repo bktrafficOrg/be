@@ -1,3 +1,4 @@
+import { modelCheckpointSchema } from '../../common/traffic-model.js';
 import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -483,6 +484,12 @@ export class FlService {
         return new ForbiddenException({
           code: 'AGENT_PRIVATE_MODE',
           message: 'Agent is configured in PRIVATE local-only mode',
+        });
+      }
+      if ((server.schemaVersion ?? DEFAULT_SCHEMA_VERSION) !== modelCheckpointSchema(current.modelId)) {
+        return new ForbiddenException({
+          code: 'FL_MODEL_MISMATCH',
+          message: 'The FL server does not support this traffic model.',
         });
       }
       if (

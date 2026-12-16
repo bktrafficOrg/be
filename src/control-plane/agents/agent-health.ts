@@ -1,3 +1,4 @@
+import { lstmBucketMs, lstmModelId } from '../../common/traffic-model.js';
 import { AgentStatus, type AgentEntity } from './entities/agent.entity.js';
 
 export function agentHealth(
@@ -11,6 +12,9 @@ export function agentHealth(
     nodeSubmissionTimeoutMs: number;
   },
 ) {
+  const shareNodeData = agent.shareNodeData ?? agent.flMode !== 'PRIVATE';
+  const forecastTimeoutMs =
+    agent.modelId === lstmModelId ? 1.5 * lstmBucketMs : nodeSubmissionTimeoutMs;
   const monitoringSince = agent.monitoringSince?.getTime();
   const agentStartedAt = monitoringSince ?? agent.createdAt?.getTime() ?? 0;
   const inactive =
@@ -23,21 +27,23 @@ export function agentHealth(
     const seen = lastSubmissionAt?.getTime();
     const assignedAt = agent.nodeMonitoringSince?.[nodeId]?.getTime() ?? 0;
     const startedAt = Math.max(agentStartedAt, assignedAt);
-    const waiting = now - startedAt <= nodeSubmissionTimeoutMs;
+    const waiting = now - startedAt <= forecastTimeoutMs;
     const fresh =
       seen !== undefined &&
       seen >= Math.max(monitoringSince ?? 0, assignedAt) &&
-      seen >= now - nodeSubmissionTimeoutMs;
+      seen >= now - forecastTimeoutMs;
     return {
       nodeId,
       lastSubmissionAt,
       status: inactive
         ? 'INACTIVE'
-        : fresh
-          ? 'HEALTHY'
-          : waiting && (seen === undefined || seen < startedAt)
-            ? 'WAITING'
-            : 'NO_SIGNAL',
+        : !shareNodeData
+          ? 'NOT_SHARED'
+          : fresh
+            ? 'HEALTHY'
+            : waiting && (seen === undefined || seen < startedAt)
+              ? 'WAITING'
+              : 'NO_SIGNAL',
     } as const;
   });
 
@@ -61,17 +67,21 @@ export function agentHealth(
     ? 'INACTIVE'
     : nodes.length === 0
       ? 'UNCONFIGURED'
-      : fresh === nodes.length
-        ? 'HEALTHY'
-        : nodes.some((node) => node.status === 'NO_SIGNAL')
-          ? fresh > 0
-            ? 'DEGRADED'
-            : 'DISCONNECTED'
-          : 'WAITING';
+      : !shareNodeData
+        ? 'NOT_SHARED'
+        : fresh === nodes.length
+          ? 'HEALTHY'
+          : nodes.some((node) => node.status === 'NO_SIGNAL')
+            ? fresh > 0
+              ? 'DEGRADED'
+              : 'DISCONNECTED'
+            : 'WAITING';
 
   return {
     status,
     signalStatus,
+    shareNodeData,
+    forecastTimeoutMs,
     lastSeenAt: lastSeen > 0 ? new Date(lastSeen) : null,
     lastSubmissionAt: last > 0 ? new Date(last) : null,
     nodes,

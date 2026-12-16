@@ -14,7 +14,7 @@ const fieldLists: Record<string, string> = {
   refresh_sessions:
     'userId authVersion tokenDigest legacyTokenDigest expiresAt',
   agents:
-    'ownerId apiKeyHash flTrainingAllowed flMode shareNodeData localTrainingEpochs localTrainingCron autoLocalTrainEnabled enforceMinBuckets minTrainingBuckets status name description topology hasConnections hasAliases submissionVersion monitoringSince controlPlaneConnectedAt lastSeenAt schemaVersion trainingRoundId trainingSchemaVersion trainingTimestamp trainingLoss trainingBaselineLoss trainingValidationLoss trainingMae trainingRmse createdAt updatedAt',
+    'ownerId apiKeyHash flTrainingAllowed flMode shareNodeData modelId localTrainingEpochs localTrainingCron autoLocalTrainEnabled enforceMinBuckets minTrainingBuckets status name description topology hasConnections hasAliases submissionVersion monitoringSince controlPlaneConnectedAt lastSeenAt schemaVersion trainingRoundId trainingSchemaVersion trainingTimestamp trainingLoss trainingBaselineLoss trainingValidationLoss trainingMae trainingRmse createdAt updatedAt',
   nodes:
     'coordinates freeFlowSpeed freeFlowVersion freeFlowNeedsReview speedLimit roadClass lengthM',
   topology_locks: 'version',
@@ -23,7 +23,7 @@ const fieldLists: Record<string, string> = {
   audit_logs: 'actorId actorType action targetId metadata createdAt',
   agent_commands: 'agentId command status expiresAt',
   node_submissions:
-    'agentId nodeId speedRatio confidence timestamp rawTimestamp generatedAt modelVersion freeFlowVersion horizonMinutes createdAt predictedSpeed migrationIssue',
+    'agentId nodeId speedRatio confidence timestamp rawTimestamp generatedAt modelVersion modelId originAt freeFlowVersion horizonMinutes createdAt predictedSpeed migrationIssue',
   node_observations: 'agentId nodeId observedSpeed bucketStart validUntil',
   fl_servers:
     'schemaVersion name grpcAddr accessPolicy updatedAt apiKeyHash training_enabled admissionMode configVersion appliedConfigVersion lastHeartbeat currentRoundStatus currentRoundId currentModelVersion validClientsCount min_clients max_clients round_timeout_sec schedule_cron schedule_timezone mu learning_rate local_epochs batch_size quality_mode max_loss_abs max_loss_ratio',
@@ -41,7 +41,7 @@ const bigintFields = new Set(
   ),
 );
 const utcFields = new Set(
-  'trainingTimestamp passwordResetExpiresAt passwordResetRetryAt expiresAt monitoringSince controlPlaneConnectedAt lastSeenAt timestamp rawTimestamp generatedAt createdAt updatedAt paidAt bucketStart validUntil lastHeartbeat'.split(
+  'trainingTimestamp passwordResetExpiresAt passwordResetRetryAt expiresAt monitoringSince controlPlaneConnectedAt lastSeenAt timestamp rawTimestamp generatedAt originAt createdAt updatedAt paidAt bucketStart validUntil lastHeartbeat'.split(
     ' ',
   ),
 );

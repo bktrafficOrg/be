@@ -35,29 +35,36 @@ describe.runIf(Boolean(url))('Redis rate limiting', () => {
 });
 
 describe.runIf(Boolean(url))('Redis Agent lease', () => {
-  it('grants a single owner between servers and permits takeover on release or expiry', async () => {
-    const config = parseApplicationConfig({ REDIS_URL: url, AGENT_LEASE_TTL_SECONDS: '1' });
+  it('rotates atomically across servers, recovers with prev, and expires', async () => {
+    const config = parseApplicationConfig({ REDIS_URL: url, AGENT_LEASE_TTL_SECONDS: '2' });
     const first = new AgentLeaseService(config);
     const second = new AgentLeaseService(config);
     const agentId = randomUUID();
     try {
       await Promise.all([first.onModuleInit(), second.onModuleInit()]);
-      const results = await Promise.all([
-        first.acquireOrRenew(agentId, 'first'),
-        second.acquireOrRenew(agentId, 'second'),
+      const [one, two] = await Promise.all([
+        first.acquireOrRotate(agentId, '', 'first'),
+        second.acquireOrRotate(agentId, '', 'second'),
       ]);
-      expect(results.filter(Boolean)).toHaveLength(1);
-      const [owner, other] = results[0] ? ['first', 'second'] : ['second', 'first'];
-      await expect(second.acquireOrRenew(agentId, owner)).resolves.toBe(true);
-      await expect(first.release(agentId, other)).resolves.toBe(false);
-      await expect(first.verifyOwner(agentId, owner)).resolves.toBe(true);
-      await expect(first.release(agentId, owner)).resolves.toBe(true);
-      await expect(second.acquireOrRenew(agentId, other)).resolves.toBe(true);
-      await vi.waitFor(async () => {
-        await expect(first.acquireOrRenew(agentId, owner)).resolves.toBe(true);
-      }, { timeout: 2000 });
-      await second.forceRelease(agentId);
+      expect(Number(one.granted) + Number(two.granted)).toBe(1);
+      const owner = one.granted ? one.token : two.granted ? two.token : '';
+      const conflict = one.granted ? two : one;
+      expect(conflict).toMatchObject({ granted: false, remainingTtl: expect.any(Number) });
+      await expect(first.acquireOrRotate(agentId, owner, 'rotated')).resolves.toEqual({ granted: true, token: 'rotated' });
+      await expect(second.verifyOwner(agentId, owner)).resolves.toBe(true);
+      await expect(second.verifyOwner(agentId, 'rotated')).resolves.toBe(true);
+      await expect(second.verifyOwner(agentId, '')).resolves.toBe(false);
+      await expect(second.acquireOrRotate(agentId, owner, 'recovered')).resolves.toEqual({ granted: true, token: 'recovered' });
       await expect(first.verifyOwner(agentId, owner)).resolves.toBe(false);
+      await expect(first.verifyOwner(agentId, 'rotated')).resolves.toBe(false);
+      await expect(first.release(agentId, 'rotated')).resolves.toBe(false);
+      await expect(first.acquireOrRotate(agentId, 'recovered', 'latest')).resolves.toMatchObject({ granted: true });
+      await expect(second.release(agentId, 'recovered')).resolves.toBe(true);
+      await expect(first.acquireOrRotate(agentId, '', 'after-release')).resolves.toMatchObject({ granted: true });
+      await vi.waitFor(async () => {
+        await expect(second.verifyOwner(agentId, 'after-release')).resolves.toBe(false);
+      }, { timeout: 3000 });
+      await expect(second.acquireOrRotate(agentId, '', 'after-expiry')).resolves.toMatchObject({ granted: true });
     } finally {
       await first.forceRelease(agentId);
       first.onModuleDestroy();

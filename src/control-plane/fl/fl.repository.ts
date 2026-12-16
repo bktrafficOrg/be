@@ -1,3 +1,4 @@
+import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { Injectable, type OnModuleInit } from '@nestjs/common';
 import { InjectConnection, InjectModel } from '@nestjs/mongoose';
 import {
@@ -86,7 +87,7 @@ export class FlRepository implements OnModuleInit {
       .exec();
   }
 
-  eligibleServers(agentId: string) {
+  eligibleServers(agentId: string, schemaVersion: string) {
     return this.servers
       .find({
         grpcAddr: /\S/,
@@ -99,10 +100,12 @@ export class FlRepository implements OnModuleInit {
           },
         ],
       })
-      .select('_id name grpcAddr accessPolicy whitelistedAgentIds updatedAt')
+      .select('_id name grpcAddr accessPolicy whitelistedAgentIds updatedAt schemaVersion')
       .sort({ _id: 1 })
       .lean()
-      .exec();
+      .exec()
+      .then((servers) => servers.filter((server) =>
+        (server.schemaVersion ?? DEFAULT_SCHEMA_VERSION) === schemaVersion));
   }
 
   updateConnection(

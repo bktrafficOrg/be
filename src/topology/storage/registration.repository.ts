@@ -83,6 +83,19 @@ export class RegistrationRepository implements OnModuleInit {
       .exec();
   }
 
+  async findActiveAgentForRegistration(
+    agentId: string,
+    session: ClientSession,
+    apiKeyHash?: string,
+  ) {
+    await postgresFor(this.connection).query(
+      'SELECT id FROM agents WHERE id = $1 FOR UPDATE',
+      [agentId],
+      session,
+    );
+    return this.findActiveAgent(agentId, session, apiKeyHash);
+  }
+
   findActiveAgent(
     agentId: string,
     session?: ClientSession,
@@ -227,6 +240,7 @@ export class RegistrationRepository implements OnModuleInit {
           ...agent.localTraining,
         },
         schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
+        ...(agent.modelId && { modelId: agent.modelId }),
         managedNodes,
         nodes: agent.managedNodes,
         topology: buildAgentTopology(
@@ -257,6 +271,7 @@ export class RegistrationRepository implements OnModuleInit {
       .select({
         ownerId: 1,
         managedNodes: 1,
+        modelId: 1,
         status: 1,
         flMode: 1,
         shareNodeData: 1,

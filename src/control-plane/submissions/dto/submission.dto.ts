@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lstmModelId } from '../../../common/traffic-model.js';
 import { uuid } from '../../../common/uuid.schema.js';
 
 export const nodeParamsSchema = z.strictObject({ nodeId: uuid });
@@ -23,6 +24,8 @@ export const submissionSchema = z.strictObject({
         z.strictObject({
           ...submissionFields,
           speedRatio: z.number().min(0).max(1.5),
+          modelId: z.literal(lstmModelId).optional(),
+          originAt: utcDate.optional(),
         }),
         z.strictObject({
           ...submissionFields,

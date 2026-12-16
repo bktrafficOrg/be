@@ -99,6 +99,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   let config: ReturnType<typeof parseApplicationConfig>;
   const instanceId = randomUUID();
   const leases = new Map<string, string>();
+  const previousTokens = new Map<string, string>();
+  const rotatingAgents = new Set<string>();
   const http = () => request.agent(app.getHttpServer()).set('x-instance-id', instanceId);
   const metadata = (apiKey: string) =>
     http().get('/api/agents/me/metadata').set('x-api-key', apiKey);
@@ -114,7 +116,9 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .expect(200);
   }
 
-  async function provision(as = collaborator, paths?: number[][][]) {
+  async function provision(
+    as = collaborator, paths?: number[][][], modelId?: 'lstm-v1' | 'gcn-lstm-v2',
+  ) {
     const latitude = 11 + 0.01 * provisionedCount++;
     const route = paths ?? [
       [
@@ -125,7 +129,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const response = await http()
       .post('/agents')
       .auth(as, { type: 'bearer' })
-      .send({ paths: route })
+      .send({ paths: route, ...(modelId && { modelId }) })
       .expect(201);
     const entry = response.body as Provisioned;
     leases.set(entry.agentId, instanceId);
@@ -151,6 +155,8 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
 
   beforeEach(async () => {
     leases.clear();
+    previousTokens.clear();
+    rotatingAgents.clear();
     provisionedCount = 0;
     sendMail.mockReset();
     sendMail.mockResolvedValue(undefined);
@@ -175,15 +181,30 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .overrideProvider(AgentLeaseService)
       .useValue({
         ttlSeconds: 90,
-        acquireOrRenew: async (id: string, instance: string) => {
+        acquireOrRotate: async (id: string, incoming: string, next: string) => {
           const owner = leases.get(id);
-          if (owner && owner !== instance) return false;
-          leases.set(id, instance);
-          return true;
+          const previous = previousTokens.get(id);
+          if (owner && (!incoming || (owner !== incoming && previous !== incoming))) {
+            return { granted: false, remainingTtl: 90 };
+          }
+          // Most cases use a fixed synthetic lease. The rotation case exercises both slots.
+          const token = rotatingAgents.has(id) ? next : instanceId;
+          leases.set(id, token);
+          if (owner && owner === incoming) previousTokens.set(id, owner);
+          else previousTokens.delete(id);
+          return { granted: true, token };
         },
-        verifyOwner: async (id: string, instance: string) => leases.get(id) === instance,
-        release: async (id: string, instance: string) => leases.get(id) === instance && leases.delete(id),
-        forceRelease: async (id: string) => leases.delete(id),
+        verifyOwner: async (id: string, token: string) =>
+          Boolean(token) && (leases.get(id) === token || previousTokens.get(id) === token),
+        release: async (id: string, token: string) => {
+          if (leases.get(id) !== token && previousTokens.get(id) !== token) return false;
+          previousTokens.delete(id);
+          return leases.delete(id);
+        },
+        forceRelease: async (id: string) => {
+          previousTokens.delete(id);
+          leases.delete(id);
+        },
       })
       .overrideProvider(RedisCoverageCache)
       .useValue({ get: async () => undefined, set: async () => undefined })
@@ -605,7 +626,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       'OFFLINE',
     );
 
-    const agent = await provision();
+    const agent = await provision(collaborator, undefined, 'lstm-v1');
     const verify = (key = apiKey) =>
       http().post(`${internal}/agents/verify`).auth(key, { type: 'bearer' });
     const access = (token: string) =>
@@ -623,6 +644,11 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .set('If-Match', `"fl-${serverId}-v1"`)
       .send({ training_enabled: true })
       .expect(200);
+    await verify().send({ apiKey: agent.apiKey }).expect(403, {
+      code: 'FL_MODEL_MISMATCH',
+      message: 'The FL server does not support this traffic model.',
+    });
+    await beat().send({ ...heartbeat, schemaVersion: 'lstm-v1' }).expect(204);
     await verify()
       .send({ apiKey: agent.apiKey })
       .expect(200, { agentId: agent.agentId, status: 'VALID' });
@@ -696,7 +722,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await verifyAgent().expect(200);
     const report = {
       roundId: 2,
-      schemaVersion: 'v1',
+      schemaVersion: 'lstm-v1-speed-zscore',
       timestamp: '2026-01-01T00:01:00.000Z',
       trainLoss: 0.04,
       baselineLoss: 0.06,
@@ -790,7 +816,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   });
 
   it('refreshes and expires the signal for a private agent polling its topology', async () => {
-    const { agentId, apiKey } = (
+    const { agentId, apiKey, managedNodes } = (
       await http()
         .post('/agents')
         .auth(collaborator, { type: 'bearer' })
@@ -830,11 +856,15 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       health: { lastSubmissionAt: null },
     });
     const stale = new Date(
-      Date.now() - config.agentTimeoutMinutes * 60_000 - 1000,
+      Date.now() - Math.max(config.agentTimeoutMinutes * 60_000, config.nodeSubmissionTimeoutMs) - 1000,
     );
     await agents.updateOne(
       { _id: agentId },
-      { $set: { lastSeenAt: stale, monitoringSince: stale } },
+      { $set: {
+        lastSeenAt: stale,
+        monitoringSince: stale,
+        [`nodeMonitoringSince.${managedNodes[0]}`]: stale,
+      } },
     );
     await http()
       .get(endpoint + '/nodes')
@@ -858,7 +888,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         signalStatus: 'CONNECTED',
         schemaVersion: 'v2',
         lastSeenAt: expect.any(String),
-        health: { status: 'DISCONNECTED', lastSubmissionAt: null },
+        health: { status: 'NOT_SHARED', lastSubmissionAt: null },
       }),
     );
   });
@@ -1728,6 +1758,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           WAITING: 0,
           INACTIVE: 1,
           UNCONFIGURED: 0,
+          NOT_SHARED: 0,
         },
       });
     await http().post('/admin/stats/topology').auth(admin, bearer).expect(404);
@@ -1763,6 +1794,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       WAITING: 1,
       INACTIVE: 0,
       UNCONFIGURED: 0,
+      NOT_SHARED: 0,
     });
     await http().get('/agents/health').auth(admin, bearer).expect(403);
   });
@@ -1964,6 +1996,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           status: 'ONLINE',
           nodeCount: 1,
           schemaVersion: 'v1',
+          flSchemaVersion: 'v1',
           setupCompleted: false,
           controlPlaneConnectedAt: null,
           signalStatus: 'WAITING',
@@ -3125,22 +3158,67 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     });
   });
 
-  it('admits one instance, returns 409 for another, and releases only for the owner', async () => {
+  it('rotates a lease, permits the previous token once for recovery, and returns Retry-After on conflict', async () => {
     const agent = await provision();
     leases.delete(agent.agentId);
-    const second = randomUUID();
-    const pollAs = (id: string) => request(app.getHttpServer()).get('/api/agents/me/metadata')
-      .set('x-api-key', agent.apiKey).set('x-instance-id', id);
-    const releaseAs = (id: string) => request(app.getHttpServer()).post('/api/agents/me/release')
-      .set('x-api-key', agent.apiKey).set('x-instance-id', id);
-    await request(app.getHttpServer()).get('/api/agents/me/metadata').set('x-api-key', agent.apiKey).expect(400);
-    await pollAs(instanceId).expect(200).expect('X-Agent-Lease-Ttl-Seconds', '90');
-    await pollAs(instanceId).expect(200);
-    expect((await pollAs(second).expect(409)).body.code).toBe('AGENT_LEASE_CONFLICT');
-    await releaseAs(second).expect(204);
-    await pollAs(second).expect(409);
-    await releaseAs(instanceId).expect(204);
-    await pollAs(second).expect(200);
+    rotatingAgents.add(agent.agentId);
+    const pollAs = (token: string) => request(app.getHttpServer()).get('/api/agents/me/metadata')
+      .set('x-api-key', agent.apiKey).set('x-instance-id', token);
+    const topologyAs = (token: string) => request(app.getHttpServer()).get('/api/agents/me/topology')
+      .set('x-api-key', agent.apiKey).set('x-instance-id', token);
+    const releaseAs = (token: string) => request(app.getHttpServer()).post('/api/agents/me/release')
+      .set('x-api-key', agent.apiKey).set('x-instance-id', token);
+    const first = await pollAs('').expect(200).expect('X-Agent-Lease-Ttl-Seconds', '90');
+    const original = first.headers['x-lease-token'];
+    expect(original).toMatch(/^[0-9a-f]{48}$/);
+    const current = (await pollAs(original).expect(200)).headers['x-lease-token'];
+    expect(current).not.toBe(original);
+    await topologyAs(original).expect(200);
+    await topologyAs(current).expect(200);
+    const recovered = (await pollAs(original).expect(200)).headers['x-lease-token'];
+    expect(recovered).not.toBe(current);
+    await topologyAs(original).expect(409);
+    await topologyAs(current).expect(409);
+    expect((await pollAs(current).expect(409).expect('Retry-After', '90')).body.code)
+      .toBe('AGENT_LEASE_CONFLICT');
+    await releaseAs(current).expect(204);
+    await pollAs('').expect(409).expect('Retry-After', '90');
+    await releaseAs(recovered).expect(204);
+    await pollAs('').expect(200);
+  });
+
+  it('allows 12 distinct nodes and rejects additional routes without persisting changes', async () => {
+    const paths = Array.from({ length: 13 }, (_, index) => {
+      const lat = 10.7 + index * 0.002;
+      return [[lat, 106.6], [lat + 0.0001, 106.6001]];
+    });
+    const agent = await provision(collaborator, [paths[0]]);
+    const twelve = paths.slice(0, 12);
+    const { body } = await register(agent, [...twelve, paths[1]]).expect(200);
+    expect(body.managedNodes).toHaveLength(12);
+    await register(agent, twelve).expect(200, body);
+    const count = await nodes.countDocuments();
+    const rejected = await register(agent, [paths[12]]).expect(403);
+    expect(rejected.body).toMatchObject({
+      code: 'NODE_QUOTA_EXCEEDED', nodeQuota: 12, managedNodeCount: 12, requestedNodeCount: 13,
+    });
+    expect(await agents.findById(agent.agentId).lean()).toMatchObject({ managedNodes: body.managedNodes });
+    expect(await nodes.countDocuments()).toBe(count);
+  });
+
+  it('serializes competing requests for the last node slot', async () => {
+    const paths = Array.from({ length: 13 }, (_, index) => {
+      const lat = 10.7 + index * 0.002;
+      return [[lat, 106.6], [lat + 0.0001, 106.6001]];
+    });
+    const agent = await provision(collaborator, [paths[0]]);
+    await register(agent, paths.slice(0, 11)).expect(200);
+    const responses = await Promise.all([register(agent, [paths[11]]), register(agent, [paths[12]])]);
+    expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual([200, 403]);
+    expect(responses.find(({ status }) => status === 403)?.body.code).toBe('NODE_QUOTA_EXCEEDED');
+    const stored = await agents.findById(agent.agentId).orFail().lean();
+    expect(stored.managedNodes).toHaveLength(12);
+    expect(await nodes.countDocuments()).toBe(12);
   });
 
   it('serializes competing registrations and rolls back on node-insert failure', async () => {
@@ -3219,9 +3297,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       register(first, [machineExtension]),
       register(other, [machineExtension]),
     ]);
-    expect(responses.map(({ status }) => status).sort((a, b) => a - b)).toEqual(
-      [200, 409],
-    );
+    expect(responses.map(({ status }) => status)).toEqual([200, 200]);
     const extended = await readNode();
     expect(await nodes.countDocuments()).toBe(1);
     expect(extended.h3Cells.slice(0, before.length)).toEqual(before);
@@ -3327,7 +3403,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       `/nodes/${firstNode}/submissions`,
     ).expect(201);
     await submit(agent.apiKey, [prediction(firstNode)]).expect(201);
-    await register(agent).expect('X-RateLimit-Limit', '120').expect(409);
+    await register(agent).expect('X-RateLimit-Limit', '120').expect(200);
   });
 
   it('upgrades an existing Argon2 agent key on successful authentication and rejects it after revocation', async () => {

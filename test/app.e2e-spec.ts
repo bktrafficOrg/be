@@ -109,7 +109,7 @@ describe('Topology HTTP API', () => {
       .overrideProvider(RegistrationRepository)
       .useValue({
         mutateGraph: async (operation: () => Promise<unknown>) => operation(),
-        findActiveAgent: async (agentId: string) => {
+        findActiveAgentForRegistration: async (agentId: string) => {
           const managedNodes = agents.get(agentId);
           return managedNodes && { managedNodes };
         },
@@ -700,7 +700,7 @@ describe('Topology HTTP API', () => {
       managedNodes: string[];
     };
     expect(agentId).toBe(firstAgentId);
-    await http.post('/topology/register').send({ path }).expect(409);
+    await http.post('/topology/register').send({ path }).expect(200);
 
     const second = await http
       .post('/topology/register')

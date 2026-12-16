@@ -8,6 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
+import { enforceModelNodeLimit, modelCheckpointSchema } from '../../common/traffic-model.js';
 import { DEFAULT_SCHEMA_VERSION } from '../../common/schema-version.js';
 import { applicationConfig } from '../../config/application.config.js';
 import type {
@@ -99,7 +100,9 @@ export class AgentService {
       ...(agent.description && { description: agent.description }),
       status: agent.status ?? AgentStatus.REVOKED,
       nodeCount: agent.managedNodes.length,
+      ...(agent.modelId && { modelId: agent.modelId }),
       schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,
+      flSchemaVersion: modelCheckpointSchema(agent.modelId),
       flMode: agent.flMode ?? 'PUBLIC',
       shareNodeData: agent.shareNodeData ?? agent.flMode !== 'PRIVATE',
       localTrainingEpochs:
@@ -172,6 +175,7 @@ export class AgentService {
       WAITING: 0,
       INACTIVE: 0,
       UNCONFIGURED: 0,
+      NOT_SHARED: 0,
     };
     const now = Date.now();
     const agents = this.agents.healthRecords(ownerId, session);
@@ -247,7 +251,7 @@ export class AgentService {
     const servers =
       graph.flMode === 'PRIVATE'
         ? []
-        : await this.flServers.eligibleServers(agentId);
+        : await this.flServers.eligibleServers(agentId, modelCheckpointSchema(graph.modelId));
     const metadata = new Map(graph.nodes.map((node) => [node.nodeId, node]));
     const nodes = Object.fromEntries(
       Object.entries(graph.topology.nodes).map(([index, node]) => {
@@ -267,6 +271,7 @@ export class AgentService {
       topology: {
         agentId,
         schemaVersion: DEFAULT_SCHEMA_VERSION,
+        ...(graph.modelId && { modelId: graph.modelId }),
         flMode: graph.flMode,
         shareNodeData: graph.shareNodeData,
         localTrainingEpochs: graph.localTrainingEpochs,
@@ -316,6 +321,7 @@ export class AgentService {
       autoLocalTrainEnabled: topology.autoLocalTrainEnabled ?? true,
       localTraining: topology.localTraining,
       schemaVersion: topology.schemaVersion,
+      modelId: topology.modelId,
       nodes: topology.nodes.map(
         ({
           _id: nodeId,
@@ -509,6 +515,7 @@ export class AgentService {
       const agent = await this.requireDraft(agentId, actor, session);
       const plan = await this.planner.match(payload, coverage, session, true);
       const nodeId = plan.pathNodeIds[0];
+      enforceModelNodeLimit(agent.modelId, new Set([...agent.managedNodes, nodeId]).size);
       if (agent.managedNodes.includes(nodeId))
         throw new ConflictException(
           'This node is already assigned to the draft.',
@@ -640,6 +647,7 @@ export class AgentService {
         throw new ConflictException(
           'Add at least one node before activating the agent.',
         );
+      enforceModelNodeLimit(agent.modelId, agent.managedNodes.length);
       const apiKey = generateApiKey(agentId);
       await this.graph.applyDraftCoverage(agent.draftCoverage, session);
       for (const [nodeId, freeFlowSpeed] of Object.entries(
@@ -787,6 +795,7 @@ export class AgentService {
       await this.requireAgentQuota(actor.userId, session, actor.authVersion);
       const plan = await this.planner.match(payload, cells, session);
       const { nodeIds, pathNodeIds, newNodes, extendedNodes } = plan;
+      enforceModelNodeLimit(payload.modelId, nodeIds.length);
       const nodeAliases = payload.aliases.map((alias, index) => ({
         ...alias,
         nodeId: pathNodeIds[index],
@@ -810,6 +819,7 @@ export class AgentService {
           name: payload.name,
           description: payload.description,
           flMode: payload.flMode,
+          modelId: payload.modelId,
           shareNodeData: payload.shareNodeData ?? payload.flMode !== 'PRIVATE',
           localTrainingEpochs: payload.localTrainingEpochs,
           ...(connections.size && { connections: [...connections.values()] }),
@@ -862,6 +872,7 @@ export class AgentService {
         );
       }
       const plan = await this.planner.match(payload, cells, session);
+      enforceModelNodeLimit(agent.modelId, new Set([...agent.managedNodes, ...plan.nodeIds]).size);
       const newNodes = new Map(plan.newNodes.map((node) => [node._id, node]));
       const aliases = agent.nodeAliases ?? [];
       let namesChanged = false;

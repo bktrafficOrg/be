@@ -135,7 +135,7 @@ export const defaultFlConfig: FlConfig = {
   quality_gate: {
     mode: QualityGateMode.BOTH,
     max_abs_loss: 50,
-    max_loss_ratio_vs_baseline: 2.5,
+    max_loss_ratio_vs_baseline: 1,
   },
 };
 

@@ -235,7 +235,7 @@ The public map and the topology builder share `GET /map/search?q=<place>`. This 
 
 1. A user calls `POST /agents` with a bearer token and at least one road path, for example `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The server writes topology and agent credentials in one transaction. After commit, the `201` response contains `agentId`, `managedNodes` and the one-time `apiKey`. Save the key when this response arrives. An invalid registration or one that adds no coverage consumes no quota. PostgreSQL stores a SHA-256 digest of the server-generated 256-bit random key. Existing Argon2 agent hashes upgrade on the next successful authentication. User passwords still use Argon2.
 2. Configure the provisioned key on the device at runtime. If your edge agent reads the `API_KEY` environment variable, export it and pass it to your existing image with `docker run --env API_KEY <edge-agent-image>`.
-3. To add routes, an owner calls `POST /agents/:agentId/routes` with a bearer token. An agent with a valid key can also add routes through `POST /topology/register`. The body uses the same route format, like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400`, requests beyond the H3 traversal budget return `422`, and requests that create no nodes and add no H3 cells return `409`.
+3. To add routes, an owner calls `POST /agents/:agentId/routes` with a bearer token. An agent with a valid key can also add routes through `POST /topology/register`. The body uses the same route format, like `{"paths":[[[10.771,106.657],[10.7711,106.6571]]]}`. The route also accepts a single `path` and points with `lat` and `lng` properties. It returns the same `agentId` and all of its `managedNodes`. Invalid input returns `400` and requests beyond the H3 traversal budget return `422`. On `POST /topology/register`, submitting routes already assigned to the same Agent is idempotent. A request that only matches coverage assigned elsewhere still returns `409`. The machine registration endpoint rejects requests that would exceed `AGENT_MAX_MANAGED_NODES` distinct nodes for the Agent with `403 NODE_QUOTA_EXCEEDED`. The default is 12.
 4. The agent reads its assigned nodes with `GET /agents/:agentId/nodes` and `x-api-key`. Each node includes `freeFlowSpeed` in km/h and `freeFlowVersion`. Read these on startup and periodically. This route shares the machine rate limit.
 5. The agent sends predictions to `POST /nodes/submissions` with `x-api-key` and `Content-Type: application/json`.
 
@@ -289,7 +289,7 @@ The PostgreSQL cleanup task uses `FORECAST_RETENTION_SECONDS` from the API confi
 
 ### Managing an existing agent
 
-Machine requests use `x-api-key` plus a per-process `x-instance-id`. Start by fetching `GET /api/agents/me/metadata` to acquire the Redis lease. The same endpoint renews it. `AGENT_LEASE_TTL_SECONDS` defaults to 90 seconds. The owning instance can call `POST /api/agents/me/release` to transfer access without waiting for expiry. Redis is required for machine authentication with leases. Upgrade BKTraffic Service, Edge Agent and FL Server together so FL verification can forward the instance ID.
+To acquire a lease, call `GET /api/agents/me/metadata` with `x-api-key` and an empty or omitted `x-instance-id`. Use the returned `x-lease-token` as `x-instance-id` for subsequent HTTP and gRPC requests. Each successful metadata poll rotates the token and renews `AGENT_LEASE_TTL_SECONDS` (default 90). Redis stores the current and previous tokens in a hash under `agent:lease:<agentId>`. Using the previous token to rotate clears the recovery slot. A conflicting metadata request returns `409 AGENT_LEASE_CONFLICT` with `Retry-After`. The owning instance can call `POST /api/agents/me/release` to release access before expiry. Deploy the Control Plane and Edge Agent changes together. Existing Redis string leases expire on their existing TTL before the new lease format is issued.
 
 All routes below use the human bearer token. Agent machines continue to use `x-api-key` for topology registration and submissions.
 
@@ -370,3 +370,9 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 
 The app writes logs through NestJS. Welcome emails report delivery failures in the application logs. PostgreSQL holds transaction-backed mutation audit records. For optional production telemetry, follow the [NestJS Observe SDK setup](https://docs.nestjs.com/observability/sdk).
 
+
+### Traffic model selection
+
+Use `modelId: "lstm-v1"` in `POST /agents` for a single-node agent with five-minute observations and forecasts. The default agent model is `gcn-lstm-v2`, which uses 15-minute observations. V1 forecasts include `modelId` and `originAt`. The `timestamp` is the end of the predicted five-minute interval.
+
+Use `modelId=lstm-v1` on `GET /map/forecast` or `GET /map/now` to read V1 data. To run V1 in Public mode, register a dedicated FL Server and deploy the FL Server image tagged `v1`. Its heartbeat advertises the V1 checkpoint schema.

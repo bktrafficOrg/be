@@ -1,3 +1,4 @@
+import { trafficModelSchema, type TrafficModelId } from '../../../common/traffic-model.js';
 import { Prop, raw, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type HydratedDocument } from 'mongoose';
 import { UserEntity } from '../../identity/entities/user.entity.js';
@@ -92,6 +93,9 @@ export class AgentEntity {
 
   @Prop({ type: Boolean })
   shareNodeData?: boolean;
+
+  @Prop({ type: String, enum: trafficModelSchema.options })
+  modelId?: TrafficModelId;
 
   @Prop({
     type: Number,

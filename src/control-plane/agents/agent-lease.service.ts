@@ -12,23 +12,32 @@ import type { ConfigType } from '@nestjs/config';
 import { Redis } from 'ioredis';
 import { applicationConfig } from '../../config/application.config.js';
 
-const ACQUIRE_OR_RENEW = `
-local owner = redis.call('GET', KEYS[1])
-if not owner or owner == ARGV[1] then
-  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-  return 1
+const ACQUIRE_OR_ROTATE = `
+local kind = redis.call('TYPE', KEYS[1]).ok
+local function rotate(previous)
+  redis.call('HSET', KEYS[1], 'curr', ARGV[2], 'prev', previous)
+  redis.call('EXPIRE', KEYS[1], ARGV[3])
+  return {1, ARGV[2], 0}
 end
-return 0
+if kind == 'none' then return rotate('') end
+if kind == 'hash' and ARGV[1] ~= '' then
+  local tokens = redis.call('HMGET', KEYS[1], 'curr', 'prev')
+  if ARGV[1] == tokens[1] then return rotate(tokens[1]) end
+  if ARGV[1] == tokens[2] then return rotate('') end
+end
+return {0, '', redis.call('TTL', KEYS[1])}
 `;
 
-const RELEASE = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  return redis.call('DEL', KEYS[1])
-end
-return 0
+const CHECK_TOKEN = `
+if ARGV[1] == '' or redis.call('TYPE', KEYS[1]).ok ~= 'hash' then return 0 end
+local tokens = redis.call('HMGET', KEYS[1], 'curr', 'prev')
+if ARGV[1] ~= tokens[1] and ARGV[1] ~= tokens[2] then return 0 end
 `;
+const VERIFY = CHECK_TOKEN + 'return 1';
+const RELEASE = CHECK_TOKEN + "return redis.call('DEL', KEYS[1])";
 
-export function parseInstanceId(value: unknown): string {
+export function parseInstanceId(value: unknown, allowEmpty = false): string {
+  if (allowEmpty && (value === undefined || value === '')) return '';
   if (typeof value !== 'string' || !value.trim() || value.length > 128) {
     throw new BadRequestException('x-instance-id must contain one non-empty value of at most 128 characters.');
   }
@@ -73,10 +82,15 @@ export class AgentLeaseService implements OnModuleInit, OnModuleDestroy {
     return this.config.agentLeaseTtlSeconds;
   }
 
-  acquireOrRenew(agentId: string, instanceId: string) {
-    return this.redisOperation(async () => (await this.redis.eval(
-      ACQUIRE_OR_RENEW, 1, `agent:lease:${agentId}`, instanceId, this.config.agentLeaseTtlSeconds,
-    )) === 1);
+  acquireOrRotate(agentId: string, incomingToken: string, newToken: string) {
+    return this.redisOperation(async () => {
+      const [granted, token, remainingTtl] = await this.redis.eval(
+        ACQUIRE_OR_ROTATE, 1, `agent:lease:${agentId}`, incomingToken, newToken, this.ttlSeconds,
+      ) as [number, string, number];
+      return granted === 1
+        ? { granted: true as const, token }
+        : { granted: false as const, remainingTtl: remainingTtl < 0 ? this.ttlSeconds : remainingTtl };
+    });
   }
 
   release(agentId: string, instanceId: string) {
@@ -86,7 +100,9 @@ export class AgentLeaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   verifyOwner(agentId: string, instanceId: string) {
-    return this.redisOperation(async () => (await this.redis.get(`agent:lease:${agentId}`)) === instanceId);
+    return this.redisOperation(async () => (await this.redis.eval(
+      VERIFY, 1, `agent:lease:${agentId}`, instanceId,
+    )) === 1);
   }
 
   async forceRelease(agentId: string) {

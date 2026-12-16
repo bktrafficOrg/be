@@ -379,6 +379,7 @@ export class AgentTopologyPullController {
   @Header('Cache-Control', 'no-store')
   metadata(@Req() request: MachineRequest, @Res({ passthrough: true }) response: Response) {
     response.set('X-Agent-Lease-Ttl-Seconds', String(this.leases.ttlSeconds));
+    if (request.leaseToken) response.set('X-Lease-Token', request.leaseToken);
     return this.agents.pullMetadata(request.agentId, request.apiKeyHash);
   }
 

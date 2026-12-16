@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { trafficModelSchema } from '../../common/traffic-model.js';
 import { flModes } from '../../control-plane/agents/entities/agent.entity.js';
 
 export const flModeSchema = z.enum(flModes);
@@ -55,6 +56,7 @@ export const registerAgentRoutesSchema = z
 export type RegisterAgentRoutesDto = z.output<typeof registerAgentRoutesSchema>;
 
 const agentFields = {
+  modelId: trafficModelSchema.optional(),
   flMode: flModeSchema.optional(),
   shareNodeData: z.boolean().optional(),
   localTrainingEpochs: localTrainingEpochsSchema.optional(),
@@ -83,6 +85,7 @@ const namedNode = z.strictObject({
 export const draftAgentSchema = z.strictObject({
   name: z.string().trim().min(1).max(100),
   description: agentFields.description,
+  modelId: agentFields.modelId,
   flMode: agentFields.flMode,
   shareNodeData: agentFields.shareNodeData,
   localTrainingEpochs: agentFields.localTrainingEpochs,
@@ -104,6 +107,7 @@ export const provisionAgentSchema = z
       name,
       description,
       connections,
+      modelId,
       flMode,
       shareNodeData,
       localTrainingEpochs,
@@ -125,6 +129,7 @@ export const provisionAgentSchema = z
         connections,
         paths,
         aliases,
+        ...(modelId !== undefined && { modelId }),
         flMode,
         shareNodeData,
         ...(localTrainingEpochs !== undefined && { localTrainingEpochs }),

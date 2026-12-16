@@ -1,3 +1,4 @@
+import { graphModelId, type TrafficModelId } from '../common/traffic-model.js';
 import { Injectable } from '@nestjs/common';
 import { InjectConnection } from '@nestjs/mongoose';
 import type { Connection } from 'mongoose';
@@ -32,6 +33,8 @@ export class RoadTrafficRepository {
     timestamp: Date,
     nodeIds: string[] | undefined,
     previousBucket?: Date,
+    modelId: TrafficModelId = graphModelId,
+    bucketMs = 900_000,
   ) {
     type StoredVote = Omit<Vote, 'generatedAt'> & { generatedAt: string };
     type StoredObservation = { bucketStart: string; observedSpeed: number };
@@ -67,6 +70,7 @@ export class RoadTrafficRepository {
           FROM node_submissions s
           WHERE $4::timestamptz IS NULL AND s."nodeId" = n.id
             AND s."timestamp" = $1::timestamptz AND s."speedRatio" >= 0
+            AND COALESCE(s."modelId", 'gcn-lstm-v2') = $5
           ORDER BY s."agentId", s."generatedAt" DESC NULLS LAST, s.id DESC
         ) latest
         WHERE latest."freeFlowVersion" = COALESCE(n."freeFlowVersion", 1)
@@ -77,10 +81,11 @@ export class RoadTrafficRepository {
         FROM node_observations o
         WHERE $4::timestamptz IS NOT NULL AND o."nodeId" = n.id
           AND o."bucketStart" IN ($1::timestamptz, $4::timestamptz)
+          AND o."validUntil" - o."bucketStart" = $6::integer * interval '1 millisecond'
       ) measurements ON TRUE
       WHERE $2::uuid[] IS NULL OR n.id = ANY($2)
       `,
-      [timestamp, nodeIds ?? null, [...activeAgentStatuses, AgentStatus.PAUSED], previousBucket ?? null],
+      [timestamp, nodeIds ?? null, [...activeAgentStatuses, AgentStatus.PAUSED], previousBucket ?? null, modelId, bucketMs],
     );
     return rows.map(({ _id, coordinates, freeFlowSpeed, name, votes, observations }): RoadForecast => ({
       _id, coordinates: coordinates ?? undefined, freeFlowSpeed: freeFlowSpeed ?? undefined,

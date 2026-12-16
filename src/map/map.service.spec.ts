@@ -26,8 +26,20 @@ describe('MapService', () => {
         speedKmh: null,
       },
     ]);
-    expect(list).toHaveBeenCalledWith(new Date(300_000), ['road'], undefined);
+    expect(list).toHaveBeenCalledWith(new Date(300_000), ['road'], undefined, 'gcn-lstm-v2', 900_000);
   });
+  it('selects the five-minute grid for V1 independently of the default grid', async () => {
+    const config = parseApplicationConfig({ FORECAST_TIME_BUCKET_MS: '900000' });
+    const list = vi.fn().mockResolvedValue([]);
+    const service = new MapService(
+      new ForecastService(config),
+      { list } as unknown as RoadTrafficRepository,
+      config,
+    );
+    await service.getTrafficForecast(300_000, ['road'], 'lstm-v1');
+    expect(list).toHaveBeenCalledWith(new Date(300_000), ['road'], undefined, 'lstm-v1', 300_000);
+  });
+
   it('uses only real observations from the current or immediately preceding bucket', async () => {
     const config = parseApplicationConfig({});
     const current = new Date('2026-12-10T03:15:00Z');
@@ -71,6 +83,22 @@ describe('MapService', () => {
       { speedKmh: 0, stale: true, bucketStart: previous, validUntil: current },
       { speedKmh: null, stale: false, bucketStart: null },
     ]);
-    expect(list).toHaveBeenCalledWith(current, undefined, previous);
+    expect(list).toHaveBeenCalledWith(current, undefined, previous, 'gcn-lstm-v2', 900_000);
   });
+  it('reads the most recent closed five-minute observation for V1', async () => {
+    const config = parseApplicationConfig({});
+    const list = vi.fn().mockResolvedValue([]);
+    const service = new MapService(
+      new ForecastService(config),
+      { list } as unknown as RoadTrafficRepository,
+      config,
+    );
+    const now = Date.parse('2026-12-10T03:17:00Z');
+    await service.getTrafficNow(undefined, now, 'lstm-v1');
+    expect(list).toHaveBeenCalledWith(
+      new Date('2026-12-10T03:10:00Z'), undefined,
+      new Date('2026-12-10T03:05:00Z'), 'lstm-v1', 300_000,
+    );
+  });
+
 });

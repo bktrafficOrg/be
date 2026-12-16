@@ -1,3 +1,4 @@
+import { lstmBucketMs, lstmModelId } from '../../common/traffic-model.js';
 import {
   BadRequestException,
   ForbiddenException,
@@ -32,6 +33,12 @@ export class ObservationService {
         'Observation buckets must not start in the future.',
       );
     }
+    const hasFiveMinuteBuckets = observations.some(({ bucketStart, validUntil }) =>
+      validUntil.getTime() - bucketStart.getTime() === lstmBucketMs);
+    if (hasFiveMinuteBuckets && observations.some(({ bucketStart, validUntil }) =>
+      validUntil.getTime() - bucketStart.getTime() !== lstmBucketMs || validUntil > receivedAt)) {
+      throw new BadRequestException('LSTM observations must be closed five-minute buckets.');
+    }
     const nodeIds = [...new Set(observations.map(({ nodeId }) => nodeId))];
     await this.graph.transact(async (session) => {
       if (
@@ -42,6 +49,7 @@ export class ObservationService {
           apiKeyHash,
           receivedAt,
           'observation',
+          ...(hasFiveMinuteBuckets ? [lstmModelId] as const : []),
         ))
       ) {
         throw new ForbiddenException(
@@ -51,7 +59,7 @@ export class ObservationService {
       await this.observations.bulkWrite(
         observations.map(({ nodeId, bucketStart, ...fields }) => ({
           updateOne: {
-            filter: { agentId, nodeId, bucketStart },
+            filter: { agentId, nodeId, bucketStart, validUntil: fields.validUntil },
             update: { $set: fields },
             upsert: true,
           },

@@ -1,3 +1,4 @@
+import { lstmModelId } from '../../common/traffic-model.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -46,6 +47,10 @@ export class AgentRepository {
         managedNodes: 1,
         monitoringSince: 1,
         nodeMonitoringSince: 1,
+        modelId: 1,
+        flMode: 1,
+        shareNodeData: 1,
+        lastSeenAt: 1,
         lastSubmissions: 1,
         createdAt: 1,
       })
@@ -64,6 +69,7 @@ export class AgentRepository {
         name: 1,
         description: 1,
         flMode: 1,
+        modelId: 1,
         shareNodeData: 1,
         localTrainingEpochs: 1,
         localTrainingCron: 1,
@@ -100,6 +106,7 @@ export class AgentRepository {
           description: 1,
           status: 1,
           flMode: 1,
+          modelId: 1,
           shareNodeData: 1,
           localTrainingEpochs: 1,
           localTrainingCron: 1,
@@ -159,6 +166,7 @@ export class AgentRepository {
         managedNodes: 1,
         flTrainingAllowed: 1,
         flMode: 1,
+        modelId: 1,
       })
       .lean()
       .exec();
@@ -186,7 +194,7 @@ export class AgentRepository {
       { _id: agentId, apiKeyHash, status: { $in: activeAgentStatuses } },
       { $max: { lastSeenAt: new Date() } },
       { session, timestamps: false },
-    ).select('flMode').lean().exec();
+    ).select('flMode modelId').lean().exec();
   }
 
   lockFlAccess(agentIds: string[], session: ClientSession) {
@@ -314,6 +322,7 @@ export class AgentRepository {
         | 'nodeAliases'
         | 'flMode'
         | 'shareNodeData'
+        | 'modelId'
         | 'localTrainingEpochs'
         | 'localTrainingCron'
       >,
@@ -374,6 +383,7 @@ export class AgentRepository {
       | 'description'
       | 'flMode'
       | 'shareNodeData'
+      | 'modelId'
       | 'localTrainingEpochs'
       | 'localTrainingCron'
     >,
@@ -497,6 +507,7 @@ export class AgentRepository {
     apiKeyHash?: string,
     receivedAt = new Date(),
     kind: 'prediction' | 'observation' = 'prediction',
+    modelId?: AgentEntity['modelId'],
   ) {
     // Write the same agent document as suspension and deletion to serialize access changes.
     const result = await this.agents.updateOne(
@@ -504,6 +515,7 @@ export class AgentRepository {
         _id: agentId,
         status: { $in: activeAgentStatuses },
         managedNodes: { $all: nodeIds },
+        modelId: modelId ?? { $ne: lstmModelId },
         $or: [
           { shareNodeData: true },
           { shareNodeData: { $exists: false }, flMode: { $ne: 'PRIVATE' } },

@@ -22,7 +22,7 @@ export const NodeObservationSchema = SchemaFactory.createForClass(
   NodeObservationEntity,
 );
 NodeObservationSchema.index(
-  { nodeId: 1, bucketStart: -1, agentId: 1 },
+  { nodeId: 1, bucketStart: -1, validUntil: 1, agentId: 1 },
   { unique: true },
 );
 NodeObservationSchema.index({ validUntil: 1 }, { expireAfterSeconds: 86_400 });

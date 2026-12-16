@@ -95,3 +95,32 @@ it('gives a newly assigned node a grace period without borrowing another node’
     'WAITING',
   ]);
 });
+
+it('uses a five-minute cadence for V1 without tying forecast freshness to the connection', () => {
+  const now = start + 450_001;
+  const result = agentHealth({
+    ...agent,
+    modelId: 'lstm-v1',
+    lastSeenAt: new Date(now),
+    lastSubmissions: { 'node-id': new Date(start) },
+  }, now, timeouts);
+  expect(result).toMatchObject({
+    signalStatus: 'CONNECTED',
+    forecastTimeoutMs: 450_000,
+    nodes: [{ status: 'NO_SIGNAL' }],
+  });
+});
+
+it('reports forecasts as unshared for both public and private agents', () => {
+  const now = start + timeouts.nodeSubmissionTimeoutMs + 1;
+  for (const flMode of ['PUBLIC', 'PRIVATE'] as const) {
+    expect(agentHealth({
+      ...agent, flMode, shareNodeData: false, lastSeenAt: new Date(now),
+    }, now, timeouts)).toMatchObject({
+      signalStatus: 'CONNECTED',
+      status: 'NOT_SHARED',
+      shareNodeData: false,
+      nodes: [{ status: 'NOT_SHARED' }],
+    });
+  }
+});

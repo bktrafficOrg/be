@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
+import { graphModelId, lstmBucketMs, lstmModelId, type TrafficModelId } from '../common/traffic-model.js';
 import { applicationConfig } from '../config/application.config.js';
 import { OBSERVATION_BUCKET_MS } from '../control-plane/submissions/dto/observation.dto.js';
 import { ForecastService } from '../forecast/forecast.service.js';
@@ -40,17 +41,18 @@ export class MapService {
     private readonly config: ConfigType<typeof applicationConfig>,
   ) {}
 
-  async getTrafficForecast(targetTimeMs: number, nodeIds?: string[]) {
-    const { targetTimestamp: resolvedTimestamp } =
-      this.forecast.resolveTimeBucket(targetTimeMs);
-    return this.getRoadTraffic(resolvedTimestamp, nodeIds, Date.now(), false);
+  async getTrafficForecast(targetTimeMs: number, nodeIds?: string[], modelId: TrafficModelId = graphModelId) {
+    const resolvedTimestamp = modelId === lstmModelId
+      ? new Date(Math.round(targetTimeMs / lstmBucketMs) * lstmBucketMs)
+      : this.forecast.resolveTimeBucket(targetTimeMs).targetTimestamp;
+    return this.getRoadTraffic(resolvedTimestamp, nodeIds, Date.now(), false, modelId);
   }
 
-  async getTrafficNow(nodeIds?: string[], now = Date.now()) {
-    const currentBucket = new Date(
-      Math.floor(now / OBSERVATION_BUCKET_MS) * OBSERVATION_BUCKET_MS,
-    );
-    return this.getRoadTraffic(currentBucket, nodeIds, now, true);
+  async getTrafficNow(nodeIds?: string[], now = Date.now(), modelId: TrafficModelId = graphModelId) {
+    const bucketMs = modelId === lstmModelId ? lstmBucketMs : OBSERVATION_BUCKET_MS;
+    const boundary = Math.floor(now / bucketMs) * bucketMs;
+    const currentBucket = new Date(modelId === lstmModelId ? boundary - bucketMs : boundary);
+    return this.getRoadTraffic(currentBucket, nodeIds, now, true, modelId);
   }
 
   private async getRoadTraffic(
@@ -58,6 +60,7 @@ export class MapService {
     nodeIds: string[] | undefined,
     now: number,
     observed: boolean,
+    modelId: TrafficModelId,
   ) {
     const {
       staleMinutes,
@@ -65,10 +68,13 @@ export class MapService {
       levels: thresholds,
     } = this.config.forecast;
 
+    const bucketMs = modelId === lstmModelId ? lstmBucketMs : OBSERVATION_BUCKET_MS;
     const roads = await this.roads.list(
       resolvedTimestamp, nodeIds, observed
-        ? new Date(resolvedTimestamp.getTime() - OBSERVATION_BUCKET_MS)
+        ? new Date(resolvedTimestamp.getTime() - bucketMs)
         : undefined,
+      modelId,
+      bucketMs,
     );
 
     const data = roads.map(
@@ -116,7 +122,7 @@ export class MapService {
             validUntil:
               bucketStart === null
                 ? null
-                : new Date(bucketStart.getTime() + OBSERVATION_BUCKET_MS),
+                : new Date(bucketStart.getTime() + bucketMs),
           };
         }
         const fresh = votes.filter(
@@ -157,6 +163,11 @@ export class MapService {
 
     return {
       resolvedTimestamp,
+      ...(!observed && modelId === lstmModelId && {
+        modelId,
+        targetStart: new Date(resolvedTimestamp.getTime() - bucketMs),
+        targetEnd: resolvedTimestamp,
+      }),
       thresholds,
       data,
       ...(observed && { type: 'real' as const }),

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lstmBucketMs } from '../../../common/traffic-model.js';
 import { uuid } from '../../../common/uuid.schema.js';
 
 export const OBSERVATION_BUCKET_MS = 900_000;
@@ -24,15 +25,15 @@ export const observationBatchSchema = z
     const keys = new Set<string>();
     observations.forEach(({ nodeId, bucketStart, validUntil }, index) => {
       const start = bucketStart.getTime();
-      const key = `${nodeId}:${start}`;
+      const duration = validUntil.getTime() - start;
+      const key = `${nodeId}:${start}:${duration}`;
       if (
-        start % OBSERVATION_BUCKET_MS !== 0 ||
-        validUntil.getTime() !== start + OBSERVATION_BUCKET_MS
+        ![lstmBucketMs, OBSERVATION_BUCKET_MS].includes(duration) || start % duration !== 0
       ) {
         context.addIssue({
           code: 'custom',
           path: ['observations', index],
-          message: 'Expected a 15-minute bucket aligned to the UTC grid.',
+          message: 'Expected a 5- or 15-minute bucket aligned to the UTC grid.',
         });
       }
       if (keys.has(key)) {

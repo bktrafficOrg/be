@@ -1,3 +1,4 @@
+import { lstmBucketMs, lstmModelId } from '../../common/traffic-model.js';
 import { randomUUID } from 'node:crypto';
 import {
   BadRequestException,
@@ -43,12 +44,24 @@ export class SubmissionService {
     const receivedAt = new Date();
     const latestAllowed =
       receivedAt.getTime() + this.config.forecast.maxClockSkewSeconds * 1000;
+    const isLstm = submissions.some((submission) => 'modelId' in submission && submission.modelId === lstmModelId);
     const firstRow = new Map<string, number>();
     const records = submissions.map(
       ({ timestamp: rawTimestamp, ...submission }, index) => {
         const row = index + 1;
-        const { targetTimestamp: timestamp } =
-          this.forecast.resolveTimeBucket(rawTimestamp);
+        const modelId = 'modelId' in submission ? submission.modelId : undefined;
+        const originAt = 'originAt' in submission ? submission.originAt : undefined;
+        if (Boolean(modelId) !== isLstm || Boolean(originAt) !== isLstm) {
+          throw new BadRequestException('V1 forecasts require modelId and originAt for every row.');
+        }
+        if (originAt) {
+          const horizon = (rawTimestamp.getTime() - originAt.getTime()) / lstmBucketMs;
+          if (originAt.getTime() % lstmBucketMs !== 0 || !Number.isInteger(horizon)
+              || horizon < 1 || horizon > 12 || submission.generatedAt < originAt) {
+            throw new BadRequestException('Invalid five-minute LSTM forecast window.');
+          }
+        }
+        const timestamp = isLstm ? rawTimestamp : this.forecast.resolveTimeBucket(rawTimestamp).targetTimestamp;
         const { nodeId, generatedAt } = submission;
         const key = submissionBucketKey({ nodeId, timestamp });
         const previous = firstRow.get(key);
@@ -67,8 +80,8 @@ export class SubmissionService {
           );
         }
         const horizonMinutes =
-          (timestamp.getTime() - generatedAt.getTime()) / 60_000;
-        if (horizonMinutes <= 0 || generatedAt > rawTimestamp) {
+          (timestamp.getTime() - (originAt ?? generatedAt).getTime()) / 60_000;
+        if (horizonMinutes <= 0 || generatedAt >= timestamp || generatedAt > rawTimestamp) {
           throw new BadRequestException(
             `Row ${row}: generatedAt must not follow the original timestamp and must precede the normalized timestamp.`,
           );
@@ -96,6 +109,8 @@ export class SubmissionService {
           session,
           apiKeyHash,
           receivedAt,
+          'prediction',
+          isLstm ? lstmModelId : undefined,
         ))
       ) {
         throw new ForbiddenException(

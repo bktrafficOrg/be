@@ -119,6 +119,7 @@ export async function migrateRelational(client: PoolClient) {
     );
     await client.query(`ALTER TABLE ${q(`v7_${name}`)} RENAME TO ${q(name)}`);
   }
+  await migrateTrafficModels(client);
   await client.query(
     'CREATE TABLE relational_v7_inventory (name text PRIMARY KEY, row_count bigint NOT NULL, field_types jsonb NOT NULL)',
   );
@@ -184,6 +185,31 @@ export async function migrateNodeDataSharing(client: PoolClient) {
   `);
 }
 
+export async function migrateTrafficModels(client: PoolClient) {
+  await client.query(`
+    ALTER TABLE agents ADD COLUMN "modelId" text CHECK ("modelId" IN ('lstm-v1', 'gcn-lstm-v2'));
+    ALTER TABLE node_submissions
+      ADD COLUMN "modelId" text CHECK ("modelId" IN ('lstm-v1', 'gcn-lstm-v2')),
+      ADD COLUMN "originAt" timestamptz;
+    DO $$
+    DECLARE old_constraint record;
+    BEGIN
+      FOR old_constraint IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'node_observations'::regclass
+          AND contype IN ('u', 'c') AND pg_get_constraintdef(oid) LIKE '%bucketStart%'
+      LOOP
+        EXECUTE format('ALTER TABLE node_observations DROP CONSTRAINT %I', old_constraint.conname);
+      END LOOP;
+    END $$;
+    ALTER TABLE node_observations
+      ADD UNIQUE ("nodeId", "bucketStart", "validUntil", "agentId"),
+      ADD CHECK ("validUntil" - "bucketStart" IN (interval '5 minutes', interval '15 minutes'));
+    CREATE INDEX submissions_by_model ON node_submissions ("nodeId", "timestamp", "modelId", "agentId");
+    INSERT INTO bktraffic_schema (version) VALUES (9);
+  `);
+}
+
 export async function rollbackRelational(client: PoolClient) {
   await client.query('SELECT pg_advisory_xact_lock(29831, 1)');
   const { rowCount } = await client.query(
@@ -244,7 +270,7 @@ export async function rollbackRelational(client: PoolClient) {
       `ALTER TABLE ${q(`legacy_v6_${name}`)} RENAME TO ${q(name)}`,
     );
   await client.query(
-    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version IN (7, 8)',
+    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version IN (7, 8, 9)',
   );
 }
 
