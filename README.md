@@ -178,7 +178,7 @@ Every new user receives one Agent slot. Public and Private agents in `DRAFT`, `O
 | `POST /billing/orders/:orderCode/cancel` | Requests cancellation of the caller's unpaid link with payOS. If payment already completed, the caller can sync the order. |
 | `POST /billing/webhook/payos` | Verifies the signed payOS callback and checks the order and amount with payOS. |
 
-Each checkout starts in `PENDING_PAYMENT` independently. A full payment verified by webhook or sync changes it to `PAID` and increments the user's quota in the same transaction. Repeated callbacks and syncs credit each order once. An unpaid order can become `CANCELLED` or `EXPIRED` without changing the user's quota.
+Each checkout starts in `PENDING_PAYMENT` independently. A full payment verified through a webhook or manual sync changes it to `PAID` and increments the user's quota in the same transaction. Background reconciliation can also settle fully paid orders with an existing payment link ID. Each order is credited once. An unpaid order can become `CANCELLED` or `EXPIRED` without changing the user's quota. When an expired order is still unresolved, background reconciliation retries after delays from one to 30 minutes. Manual sync can check it immediately.
 
 Set `AGENT_SLOT_PRICE_VND` to the price per slot (default 2,000 VND). Set all five `PAYOS_*` variables and register the backend's HTTPS `/billing/webhook/payos` URL in the payOS dashboard. Set the return and cancel URLs to the frontend origin. Checkout always sends the browser to `/console/billing` on that origin. See the [payOS API](https://payos.vn/docs/api/).
 
@@ -316,7 +316,7 @@ Only the owner can remove the final node from an owned agent through removal, re
 
 ### Submission heartbeat
 
-A successful prediction batch advances server-side timestamps for its unique `(agentId, nodeId)` pairs in the same transaction as the prediction and audit writes. The client’s prediction timestamp has no effect on heartbeat. Agent summary responses include `health.status` and `health.lastSubmissionAt`. `GET /agents/:agentId` also includes `health.nodes` with a signal status and last receipt date for each assigned node.
+A successful prediction batch advances server-side timestamps for its unique `(agentId, nodeId)` pairs in the same transaction as the prediction and audit writes. Prediction and observation ingestion lock the submitting agent before rechecking access under PostgreSQL `READ COMMITTED` isolation. The client’s prediction timestamp has no effect on heartbeat. Agent summary responses include `health.status` and `health.lastSubmissionAt`. `GET /agents/:agentId` also includes `health.nodes` with a signal status and last receipt date for each assigned node.
 
 The node submission timeout is 1.5 times `NODE_SUBMISSION_BUCKET_MINUTES`. The default bucket is 15 minutes, giving a timeout of 22 minutes and 30 seconds. Recent receipts from all nodes mean `HEALTHY`. Some recent nodes alongside stale nodes mean `DEGRADED`, and no recent receipts after the initial grace period means `DISCONNECTED`. A new or resumed agent has up to the submission timeout to send its first batch (`WAITING`). Agents with no assigned routes are `UNCONFIGURED`. Paused and revoked agents are `INACTIVE`. The console polls the visible agent view every 30 seconds. These states measure data delivery. Check API and rate-limiter responses when investigating missing signals.
 

@@ -75,6 +75,27 @@ export class RegistrationRepository implements OnModuleInit {
     return this.connection.transaction(operation);
   }
 
+  async transactIngestion<T>(
+    agentId: string,
+    operation: (session: ClientSession) => Promise<T>,
+  ) {
+    return this.transact(async (session) => {
+      const storage = postgresFor(this.connection);
+      await storage.query(
+        'SET TRANSACTION ISOLATION LEVEL READ COMMITTED',
+        [],
+        session,
+      );
+      // Acquire the agent lock before taking the snapshot used to check assignments.
+      await storage.query(
+        'SELECT id FROM agents WHERE id = $1 FOR UPDATE',
+        [agentId],
+        session,
+      );
+      return operation(session);
+    });
+  }
+
   async findCandidates(cells: string[], session: ClientSession) {
     return this.nodes
       .find({ h3Cells: { $in: cells } }, { _id: 1, h3Cells: 1 })

@@ -174,6 +174,7 @@ export async function migrateRelational(client: PoolClient) {
   await client.query(sql('007-relational-constraints.sql'));
   await client.query('INSERT INTO bktraffic_schema (version) VALUES (7)');
   await migrateNodeDataSharing(client);
+  await migrateBillingReconciliation(client);
 }
 
 export async function migrateNodeDataSharing(client: PoolClient) {
@@ -207,6 +208,18 @@ export async function migrateTrafficModels(client: PoolClient) {
       ADD CHECK ("validUntil" - "bucketStart" IN (interval '5 minutes', interval '15 minutes'));
     CREATE INDEX submissions_by_model ON node_submissions ("nodeId", "timestamp", "modelId", "agentId");
     INSERT INTO bktraffic_schema (version) VALUES (9);
+  `);
+}
+
+export async function migrateBillingReconciliation(client: PoolClient) {
+  await client.query(`
+    ALTER TABLE quota_orders
+      ADD COLUMN "nextReconcileAt" timestamptz,
+      ADD COLUMN "reconcileAttempts" integer NOT NULL DEFAULT 0;
+    CREATE INDEX quota_orders_reconcile_due ON quota_orders
+      ((COALESCE("nextReconcileAt", "expiresAt")), "orderCode")
+      WHERE status = 'PENDING_PAYMENT';
+    INSERT INTO bktraffic_schema (version) VALUES (10);
   `);
 }
 
@@ -270,7 +283,7 @@ export async function rollbackRelational(client: PoolClient) {
       `ALTER TABLE ${q(`legacy_v6_${name}`)} RENAME TO ${q(name)}`,
     );
   await client.query(
-    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version IN (7, 8, 9)',
+    'DROP TABLE relational_v7_inventory; DELETE FROM bktraffic_schema WHERE version IN (7, 8, 9, 10)',
   );
 }
 

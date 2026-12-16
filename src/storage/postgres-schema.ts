@@ -1,6 +1,11 @@
 import { escapeIdentifier } from 'pg';
 import type { PoolClient } from 'pg';
-import { migrateNodeDataSharing, migrateRelational, migrateTrafficModels } from './relational-migration.js';
+import {
+  migrateBillingReconciliation,
+  migrateNodeDataSharing,
+  migrateRelational,
+  migrateTrafficModels,
+} from './relational-migration.js';
 
 const collections = [
   'users',
@@ -45,6 +50,8 @@ export async function createSchema(client: PoolClient, relational = true) {
       await migrateNodeDataSharing(client);
     if (!rows.some(({ version }) => version === 9))
       await migrateTrafficModels(client);
+    if (!rows.some(({ version }) => version === 10))
+      await migrateBillingReconciliation(client);
     return;
   }
   if (!rows.some(({ version }) => version === 1))

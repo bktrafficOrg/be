@@ -40,7 +40,7 @@ export class ObservationService {
       throw new BadRequestException('LSTM observations must be closed five-minute buckets.');
     }
     const nodeIds = [...new Set(observations.map(({ nodeId }) => nodeId))];
-    await this.graph.transact(async (session) => {
+    await this.graph.transactIngestion(agentId, async (session) => {
       if (
         !(await this.agents.lockSubmissionAccess(
           agentId,

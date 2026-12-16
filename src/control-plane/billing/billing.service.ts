@@ -3,6 +3,7 @@ import {
   BadGatewayException,
   BadRequestException,
   ConflictException,
+  HttpException,
   Inject,
   Injectable,
   Logger,
@@ -61,7 +62,6 @@ function orderResponse(order: QuotaOrderEntity) {
 @Injectable()
 export class BillingService {
   private readonly logger = new Logger(BillingService.name);
-  private expiryCursor = 0;
 
   constructor(
     @InjectModel(QuotaOrderEntity.name)
@@ -287,22 +287,44 @@ export class BillingService {
 
   async expireOrders() {
     if (!this.payos.enabled) return;
+    // Advancing the retry time claims the order across workers without holding a
+    // database lock while calling payOS. A crashed worker leaves it retryable.
+    const claimed = await postgresFor(this.orders.db).query<{ id: string }>(`
+      WITH due AS (
+        SELECT id FROM quota_orders
+        WHERE status = 'PENDING_PAYMENT'
+          AND "expiresAt" <= now()
+          AND COALESCE("nextReconcileAt", "expiresAt") <= now()
+        ORDER BY COALESCE("nextReconcileAt", "expiresAt"), "orderCode"
+        LIMIT 10 FOR UPDATE SKIP LOCKED
+      )
+      UPDATE quota_orders AS orders
+      SET "nextReconcileAt" = now() + LEAST(
+          interval '30 minutes',
+          interval '1 minute' * power(2, orders."reconcileAttempts")
+        ),
+        "reconcileAttempts" = LEAST(orders."reconcileAttempts" + 1, 5)
+      FROM due WHERE orders.id = due.id
+      RETURNING orders.id
+    `);
+    if (!claimed.length) return;
     const orders = await this.orders
       .find({
+        _id: { $in: claimed.map(({ id }) => id) },
         status: PENDING_PAYMENT,
-        expiresAt: { $lte: new Date() },
-        orderCode: { $gt: this.expiryCursor },
       })
-      .sort({ orderCode: 1 })
-      .limit(10)
       .lean()
       .exec();
-    this.expiryCursor = orders.length === 10 ? orders[9].orderCode : 0;
     await Promise.all(
       orders.map((order) =>
-        this.reconcile(order, 'expire').catch(() => {
+        this.reconcile(order, 'expire').catch((error: unknown) => {
+          const reason = error instanceof HttpException
+            ? error.message
+            : error instanceof Error
+              ? error.name
+              : 'Unknown error';
           this.logger.warn(
-            `Could not reconcile expired quota order ${order.orderCode}.`,
+            `Could not reconcile expired quota order ${order.orderCode}. ${reason}`,
           );
         }),
       ),
@@ -333,8 +355,8 @@ export class BillingService {
     paymentLinkId = order.paymentLinkId,
   ) {
     const link =
-      (await this.payos.getLink(order.orderCode)) ??
-      (paymentLinkId ? await this.payos.getLink(paymentLinkId) : null);
+      (paymentLinkId ? await this.payos.getLink(paymentLinkId) : null) ??
+      (await this.payos.getLink(order.orderCode));
     if (link) this.validateLink(order, link);
     return link;
   }
@@ -394,7 +416,10 @@ export class BillingService {
         throw new ConflictException(
           'Payment already completed. Sync the order to update your quota.',
         );
-      return intent === 'sync' ? this.confirmPayment(order, link) : order;
+      // For older reservations without a stored link, leave settlement to
+      // the webhook or a manual sync as before.
+      if (intent === 'expire' && !order.paymentLinkId) return order;
+      return this.confirmPayment(order, link);
     }
     if (link.amountPaid === 0) {
       if (link.status === 'EXPIRED' || (expired && link.status === 'FAILED'))

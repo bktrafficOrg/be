@@ -35,6 +35,8 @@ import { FlModule } from '../src/control-plane/fl/fl.module.js';
 import { FlRepository } from '../src/control-plane/fl/fl.repository.js';
 import { RefreshSessionEntity } from '../src/control-plane/identity/entities/refresh-session.entity.js';
 import { QuotaOrderEntity } from '../src/control-plane/billing/quota-order.entity.js';
+import { BillingService } from '../src/control-plane/billing/billing.service.js';
+import { PayosClient } from '../src/control-plane/billing/payos.client.js';
 import { NodeSubmissionEntity } from '../src/control-plane/submissions/entities/node-submission.entity.js';
 import {
   UserEntity,
@@ -1189,6 +1191,47 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     }
   });
 
+  it('accepts concurrent forecasts from agents sharing a node and deduplicates retries', async () => {
+    const writers = [await provision(admin, [firstPath])];
+    for (let index = 1; index < 8; index++) {
+      const latitude = 11 + index * 0.01;
+      writers.push(await provision(admin, [
+        firstPath,
+        [[latitude, 106.65], [latitude + 0.0001, 106.6501]],
+      ]));
+    }
+    const [nodeId] = writers[0].managedNodes;
+    const submissions = Array.from({ length: 20 }, (_, index) => ({
+      ...prediction(nodeId),
+      timestamp: new Date(
+        Date.parse(timestamp) + index * config.forecastTimeBucketMs,
+      ).toISOString(),
+    }));
+    const send = ({ apiKey }: Provisioned) =>
+      http()
+        .post('/nodes/submissions')
+        .set('x-api-key', apiKey)
+        .send({ submissions })
+        .expect(201);
+    const responses = await Promise.all([
+      ...writers.map(send),
+      send(writers[0]),
+    ]);
+    expect(responses.slice(1, -1).map(({ body }) => body.duplicates)).toEqual(
+      Array(7).fill(0),
+    );
+    const first = responses[0].body;
+    const retry = responses.at(-1)!.body;
+    expect(first.submissionIds).toEqual(retry.submissionIds);
+    expect([first.duplicates, retry.duplicates].sort((a, b) => a - b)).toEqual([0, 20]);
+    const stored = app.get<Model<NodeSubmissionEntity>>(
+      getModelToken(NodeSubmissionEntity.name),
+    );
+    expect(await stored.countDocuments()).toBe(
+      writers.length * submissions.length,
+    );
+  });
+
   it('uses recency weights, rejects obsolete free-flow versions, and resolves ties consistently', async () => {
     const first = await provision(collaborator, [firstPath]);
     const second = await provision(collaborator, [firstPath, secondPath]);
@@ -2309,6 +2352,88 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     await requestCode();
     expect(sendMail).toHaveBeenCalledTimes(2);
     await submitCode(code!).expect(401);
+  });
+
+  it('claims expired orders across workers and backs off failures while settling verified payments', async () => {
+    const orders = app.get<Model<QuotaOrderEntity>>(
+      getModelToken(QuotaOrderEntity.name),
+    );
+    const billing = app.get(BillingService);
+    const payos = app.get(PayosClient);
+    vi.spyOn(payos, 'enabled', 'get').mockReturnValue(true);
+    const failingCode = 140737488355328;
+    const paidCode = failingCode + 1;
+    const missingCode = paidCode + 1;
+    const unlinkedCode = missingCode + 1;
+    const paymentLinkId = randomBytes(16).toString('hex');
+    const initialQuota = (await users.findById(ownerId).lean().orFail())
+      .agentQuota;
+    await orders.create(
+      [failingCode, paidCode, missingCode, unlinkedCode].map((orderCode) => ({
+        _id: randomUUID(),
+        orderCode,
+        userId: ownerId,
+        quantity: 2,
+        unitPrice: 2000,
+        totalAmount: 4000,
+        status: 'PENDING_PAYMENT',
+        expiresAt: new Date(0),
+        ...(orderCode === paidCode && { paymentLinkId }),
+      })),
+    );
+    const lookup = vi.spyOn(payos, 'getLink').mockImplementation(async (code) => {
+      if (code === failingCode) throw new Error('test provider outage');
+      if (code === missingCode) return null;
+      return {
+        id: code === paymentLinkId ? paymentLinkId : 'e'.repeat(32),
+        orderCode: code === paymentLinkId ? paidCode : Number(code),
+        status: 'PAID',
+        amount: 4000,
+        amountPaid: 4000,
+        amountRemaining: 0,
+      };
+    });
+
+    await Promise.all([billing.expireOrders(), billing.expireOrders()]);
+    await billing.expireOrders();
+    expect(lookup).toHaveBeenCalledTimes(4);
+    expect(lookup.mock.calls).toEqual(
+      expect.arrayContaining([
+        [failingCode],
+        [paymentLinkId],
+        [missingCode],
+        [unlinkedCode],
+      ]),
+    );
+    expect(
+      await orders.find({ orderCode: { $in: [failingCode, unlinkedCode] } }).lean(),
+    ).toMatchObject([
+      { status: 'PENDING_PAYMENT' },
+      { status: 'PENDING_PAYMENT' },
+    ]);
+    expect(await orders.findOne({ orderCode: paidCode }).lean()).toMatchObject({
+      status: 'PAID',
+      paymentLinkId,
+    });
+    expect(await orders.findOne({ orderCode: missingCode }).lean()).toMatchObject({
+      status: 'EXPIRED',
+    });
+    expect((await users.findById(ownerId).lean().orFail()).agentQuota).toBe(
+      initialQuota + 2,
+    );
+
+    await storage.query(
+      'UPDATE quota_orders SET "nextReconcileAt" = now() WHERE "orderCode" = $1',
+      [failingCode],
+    );
+    await billing.expireOrders();
+    const [retry] = await storage.query<{ delaySeconds: number }>(
+      `SELECT EXTRACT(EPOCH FROM ("nextReconcileAt" - now()))::float AS "delaySeconds"
+       FROM quota_orders WHERE "orderCode" = $1`,
+      [failingCode],
+    );
+    expect(retry.delaySeconds).toBeGreaterThan(110);
+    expect(lookup.mock.calls.filter(([code]) => code === failingCode)).toHaveLength(2);
   });
 
   it('creates a payOS top-up, checks ownership and credits a new user from one slot to four exactly once', async () => {

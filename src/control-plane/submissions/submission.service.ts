@@ -101,7 +101,7 @@ export class SubmissionService {
     const usesLegacySpeed = records.some(
       (record) => 'predictedSpeed' in record,
     );
-    const result = await this.graph.transact(async (session) => {
+    const result = await this.graph.transactIngestion(agentId, async (session) => {
       if (
         !(await this.agents.lockSubmissionAccess(
           agentId,

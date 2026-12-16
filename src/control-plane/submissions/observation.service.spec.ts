@@ -21,7 +21,7 @@ function fixtures() {
   const bulkWrite = vi.fn();
   const service = new ObservationService(
     {
-      transact: (operation: (session: ClientSession) => unknown) =>
+      transactIngestion: (_agentId: string, operation: (session: ClientSession) => unknown) =>
         operation(session),
     } as RegistrationRepository,
     { lockSubmissionAccess: lock } as unknown as AgentRepository,
