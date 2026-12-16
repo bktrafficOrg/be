@@ -202,6 +202,7 @@ export function parseApplicationConfig(env: NodeJS.ProcessEnv) {
   return {
     agentMaxManagedNodes: readInteger('AGENT_MAX_MANAGED_NODES', '12'),
     agentLeaseTtlSeconds: readInteger('AGENT_LEASE_TTL_SECONDS', '90'),
+    agentRateLimitPerMinute: readInteger('AGENT_RATE_LIMIT_PER_MINUTE', '25'),
     welcomeDashboardUrl,
     auth: {
       jwtSecret: read(

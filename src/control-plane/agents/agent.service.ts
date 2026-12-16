@@ -28,7 +28,7 @@ import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
   DEFAULT_LOCAL_TRAINING_CRON,
-  DEFAULT_LOCAL_TRAINING_BUCKETS,
+  defaultLocalTrainingBuckets,
   type AgentEntity,
   type AgentNodeAlias,
   AgentStatus,
@@ -109,7 +109,7 @@ export class AgentService {
         agent.localTrainingEpochs ?? DEFAULT_LOCAL_TRAINING_EPOCHS,
       localTrainingCron: agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
       autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
-      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS, ...agent.localTraining },
+      localTraining: { ...defaultLocalTrainingBuckets(agent.modelId), ...agent.localTraining },
       setupCompleted: Boolean(
         agent.controlPlaneConnectedAt || lastSubmissionAt,
       ),
@@ -452,6 +452,7 @@ export class AgentService {
       const shareNodeData =
         requestedSharing ?? agent.shareNodeData ?? (agent.flMode !== 'PRIVATE');
       await this.agents.updateConfig(agentId, { ...settings, shareNodeData }, session);
+      const trainingDefaults = defaultLocalTrainingBuckets(agent.modelId);
       return {
         agentId,
         flMode: patch.flMode ?? agent.flMode ?? 'PUBLIC',
@@ -466,11 +467,11 @@ export class AgentService {
           enforceMinBuckets:
             patch.localTraining?.enforceMinBuckets ??
             agent.localTraining?.enforceMinBuckets ??
-            DEFAULT_LOCAL_TRAINING_BUCKETS.enforceMinBuckets,
+            trainingDefaults.enforceMinBuckets,
           minTrainingBuckets:
             patch.localTraining?.minTrainingBuckets ??
             agent.localTraining?.minTrainingBuckets ??
-            DEFAULT_LOCAL_TRAINING_BUCKETS.minTrainingBuckets,
+            trainingDefaults.minTrainingBuckets,
         },
         localTrainingCron:
           patch.localTrainingCron ??

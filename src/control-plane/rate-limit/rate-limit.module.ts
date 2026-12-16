@@ -1,9 +1,11 @@
 import {
+  Global,
   Inject,
   Injectable,
   Logger,
   Module,
   ServiceUnavailableException,
+  type ExecutionContext,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
@@ -14,6 +16,7 @@ import {
   ThrottlerModule,
   type ThrottlerStorage,
 } from '@nestjs/throttler';
+import type { Request } from 'express';
 import { Redis } from 'ioredis';
 import { applicationConfig } from '../../config/application.config.js';
 import { MACHINE_API } from './rate-limit.metadata.js';
@@ -85,21 +88,59 @@ export class RedisRateLimitStorage
 })
 class RedisRateLimitModule {}
 
+type RateLimitedRequest = Request & { agentId?: string };
+
+function isMachineRequest(context: ExecutionContext, request: Request) {
+  const mode: unknown = Reflect.getMetadata(MACHINE_API, context.getHandler());
+  return mode === true ||
+    (mode === 'optional' && request.headers['x-api-key'] !== undefined);
+}
+
+@Injectable()
+export class ApiRateLimitGuard extends ThrottlerGuard {
+  override canActivate(context: ExecutionContext) {
+    const request = context.switchToHttp().getRequest<Request>();
+    // ApiKeyGuard runs the machine limiter after resolving the agent identity.
+    return isMachineRequest(context, request)
+      ? Promise.resolve(true)
+      : super.canActivate(context);
+  }
+
+  checkMachine(context: ExecutionContext) {
+    return super.canActivate(context);
+  }
+}
+
+@Global()
 @Module({
-  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+  providers: [ApiRateLimitGuard, { provide: APP_GUARD, useExisting: ApiRateLimitGuard }],
+  exports: [ApiRateLimitGuard],
   imports: [
     ThrottlerModule.forRootAsync({
       imports: [RedisRateLimitModule],
-      inject: [RedisRateLimitStorage],
-      useFactory: (storage: RedisRateLimitStorage) => ({
+      inject: [RedisRateLimitStorage, applicationConfig.KEY],
+      useFactory: (
+        storage: RedisRateLimitStorage,
+        config: ConfigType<typeof applicationConfig>,
+      ) => ({
         storage,
-        throttlers: [{ ttl: 60_000, limit: 120 }],
+        throttlers: [{
+          ttl: 60_000,
+          limit: (context: ExecutionContext) => {
+            const request = context.switchToHttp().getRequest<RateLimitedRequest>();
+            return request.agentId !== undefined && isMachineRequest(context, request)
+              ? config.agentRateLimitPerMinute
+              : 120;
+          },
+        }],
         generateKey: (context, ip) => {
-          const group =
-            Reflect.getMetadata(MACHINE_API, context.getHandler()) === true
-              ? 'machines'
-              : `${context.getClass().name}:${context.getHandler().name}`;
-          return `${group}:${ip}`;
+          const request = context.switchToHttp().getRequest<RateLimitedRequest>();
+          if (isMachineRequest(context, request)) {
+            return request.agentId === undefined
+              ? `machines:ip:${ip}`
+              : `machines:agent:${request.agentId}`;
+          }
+          return `${context.getClass().name}:${context.getHandler().name}:${ip}`;
         },
       }),
     }),

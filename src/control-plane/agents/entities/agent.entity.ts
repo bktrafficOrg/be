@@ -1,4 +1,4 @@
-import { trafficModelSchema, type TrafficModelId } from '../../../common/traffic-model.js';
+import { lstmBucketMs, lstmModelId, trafficModelSchema, type TrafficModelId } from '../../../common/traffic-model.js';
 import { Prop, raw, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Schema as MongooseSchema, type HydratedDocument } from 'mongoose';
 import { UserEntity } from '../../identity/entities/user.entity.js';
@@ -12,10 +12,13 @@ import { DEFAULT_SCHEMA_VERSION } from '../../../common/schema-version.js';
 export const DEFAULT_LOCAL_TRAINING_EPOCHS = 5;
 export const DEFAULT_LOCAL_TRAINING_CRON = '0 3 * * *';
 
-export const DEFAULT_LOCAL_TRAINING_BUCKETS = {
-  enforceMinBuckets: true,
-  minTrainingBuckets: 96,
-};
+export function defaultLocalTrainingBuckets(modelId?: TrafficModelId) {
+  const bucketMs = modelId === lstmModelId ? lstmBucketMs : 15 * 60_000;
+  return {
+    enforceMinBuckets: true,
+    minTrainingBuckets: (20 * 60 * 60_000) / bucketMs,
+  };
+}
 
 export const flModes = ['PUBLIC', 'PRIVATE'] as const;
 export type FlMode = (typeof flModes)[number];
@@ -114,10 +117,10 @@ export class AgentEntity {
   @Prop(raw({
     enforceMinBuckets: { type: Boolean, default: true },
     minTrainingBuckets: {
-      type: Number, default: 96, min: 1, max: 10000, validate: Number.isInteger,
+      type: Number, min: 1, max: 10000, validate: Number.isInteger,
     },
   }))
-  localTraining?: Partial<typeof DEFAULT_LOCAL_TRAINING_BUCKETS>;
+  localTraining?: Partial<ReturnType<typeof defaultLocalTrainingBuckets>>;
 
   @Prop({
     type: String,

@@ -319,7 +319,7 @@ export class AgentNodesController {
 
   @Get(':agentId/nodes')
   @UseGuards(AgentNodesGuard)
-  @SetMetadata(MACHINE_API, true)
+  @SetMetadata(MACHINE_API, 'optional')
   @Header('Cache-Control', 'no-store')
   getNodes(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,

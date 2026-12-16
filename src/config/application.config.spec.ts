@@ -1,6 +1,14 @@
 import { parseApplicationConfig } from './application.config.js';
 
 describe('application configuration', () => {
+  it('defaults the per-agent rate limit to 25 and accepts a positive override', () => {
+    expect(parseApplicationConfig({}).agentRateLimitPerMinute).toBe(25);
+    expect(
+      parseApplicationConfig({ AGENT_RATE_LIMIT_PER_MINUTE: '40' })
+        .agentRateLimitPerMinute,
+    ).toBe(40);
+  });
+
   it('derives the node submission timeout from the configured bucket', () => {
     const config = parseApplicationConfig({
       NODE_SUBMISSION_BUCKET_MINUTES: '10',
@@ -138,6 +146,8 @@ describe('application configuration', () => {
     ['FORECAST_TIME_BUCKET_MS', '0'],
     ['FORECAST_TIME_BUCKET_MS', '300000ms'],
     ['NODE_SUBMISSION_BUCKET_MINUTES', '0'],
+    ['AGENT_RATE_LIMIT_PER_MINUTE', '0'],
+    ['AGENT_RATE_LIMIT_PER_MINUTE', '2.5'],
   ])('rejects invalid %s=%s', (key, value) => {
     expect(() => parseApplicationConfig({ [key]: value })).toThrow(key);
   });

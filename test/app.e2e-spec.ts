@@ -1,6 +1,8 @@
 import { Test } from '@nestjs/testing';
 import type { ExecutionContext, INestApplication } from '@nestjs/common';
+import { UnauthorizedException } from '@nestjs/common';
 import { getConnectionToken, getModelToken } from '@nestjs/mongoose';
+import type { NextFunction, Request, Response } from 'express';
 import { RedisRateLimitStorage } from '../src/control-plane/rate-limit/rate-limit.module.js';
 import { ThrottlerStorageService } from '@nestjs/throttler';
 import { Mongoose } from 'mongoose';
@@ -19,16 +21,13 @@ import {
   defaultFlConfig,
 } from '../src/control-plane/fl/fl-config.js';
 import { AgentCommandRepository } from '../src/control-plane/agents/agent-command.repository.js';
-import { DEFAULT_LOCAL_TRAINING_BUCKETS } from '../src/control-plane/agents/entities/agent.entity.js';
+import { AgentAuthService } from '../src/control-plane/agents/agent-auth.service.js';
+import { defaultLocalTrainingBuckets } from '../src/control-plane/agents/entities/agent.entity.js';
 import { AgentCommand, CommandResult } from '../src/control-plane/agents/agent-command.dto.js';
 import { AgentService } from '../src/control-plane/agents/agent.service.js';
 import { AgentLeaseService } from '../src/control-plane/agents/agent-lease.service.js';
 import { AgentRepository } from '../src/control-plane/agents/agent.repository.js';
 import { AuditService } from '../src/control-plane/audit/audit.service.js';
-import {
-  ApiKeyGuard,
-  type MachineRequest,
-} from '../src/control-plane/agents/guards/api-key.guard.js';
 import {
   HumanAuthGuard,
   type HumanRequest,
@@ -62,6 +61,7 @@ describe('Topology HTTP API', () => {
   let app: INestApplication<App>;
   const firstAgentId = randomUUID();
   const secondAgentId = randomUUID();
+  const rotatedKey = randomUUID();
   const path = [
     { lat: 10.771, lng: 106.657 },
     { lat: 10.7711, lng: 106.6571 },
@@ -85,15 +85,23 @@ describe('Topology HTTP API', () => {
       .overrideProvider(RedisRateLimitStorage)
       .useValue(new ThrottlerStorageService())
       .overrideProvider(AgentLeaseService)
-      .useValue({ ttlSeconds: 90, forceRelease: vi.fn() })
-      .overrideGuard(ApiKeyGuard)
       .useValue({
-        canActivate: (context: ExecutionContext) => {
-          const req = context.switchToHttp().getRequest<MachineRequest>();
-          req.agentId = String(req.headers['x-api-key'] ?? firstAgentId);
-          req.apiKeyHash = 'test-key-hash';
-          return true;
+        ttlSeconds: 90,
+        forceRelease: vi.fn(),
+        verifyOwner: vi.fn().mockResolvedValue(true),
+        acquireOrRotate: vi.fn().mockResolvedValue({ granted: true, token: 'test-lease' }),
+      })
+      .overrideProvider(AgentAuthService)
+      .useValue({
+        authenticate: async (key: unknown) => {
+          const agentId = key === undefined || key === rotatedKey ? firstAgentId : key;
+          if (agentId !== firstAgentId && agentId !== secondAgentId) {
+            throw new UnauthorizedException('Invalid API key.');
+          }
+          return { agentId, apiKeyHash: 'test-key-hash', managedNodeIds: [] };
         },
+        requireCurrentKey: vi.fn(),
+        reportSchemaVersion: vi.fn(),
       })
       .overrideGuard(HumanAuthGuard)
       .useValue({
@@ -166,6 +174,10 @@ describe('Topology HTTP API', () => {
 
     const fixture = await builder.compile();
     app = fixture.createNestApplication();
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      req.headers['x-instance-id'] ??= 'test-lease';
+      next();
+    });
     await app.init();
   });
 
@@ -219,6 +231,47 @@ describe('Topology HTTP API', () => {
     });
   });
 
+  it('shares a machine quota across routes and keys for each authenticated agent', async () => {
+    const limit = Number(process.env.AGENT_RATE_LIMIT_PER_MINUTE ?? 25);
+    const http = request(app.getHttpServer());
+    const refresh = (key: string) =>
+      http.get('/api/agents/me/metadata').set('x-api-key', key);
+    const rotate = vi.spyOn(app.get(AgentLeaseService), 'acquireOrRotate');
+    vi.spyOn(app.get(RegistrationRepository), 'findAgent')
+      .mockImplementation(async (agentId) => ({
+        agentId,
+        flMode: 'PRIVATE',
+        shareNodeData: false,
+        localTrainingEpochs: 5,
+        localTrainingCron: '0 3 * * *',
+        autoLocalTrainEnabled: true,
+        localTraining: defaultLocalTrainingBuckets(),
+        schemaVersion: 'v1',
+        managedNodes: [],
+        nodes: [],
+        topology: { nodes: {}, edge_index: [[], []] },
+      }));
+
+    await refresh('invalid-key').expect('X-RateLimit-Remaining', '119').expect(401);
+    await http.post('/topology/register')
+      .set('x-api-key', firstAgentId)
+      .send({ path })
+      .expect('X-RateLimit-Limit', String(limit))
+      .expect('X-RateLimit-Remaining', String(limit - 1))
+      .expect(200);
+    await http.get(`/agents/${firstAgentId}/nodes`)
+      .set('x-api-key', firstAgentId)
+      .expect('X-RateLimit-Remaining', String(limit - 2))
+      .expect(200);
+    for (let count = 0; count < limit - 3; count++) {
+      await refresh(firstAgentId).expect(200);
+    }
+    await refresh(rotatedKey).expect('X-RateLimit-Remaining', '0').expect(200);
+    await refresh(rotatedKey).expect('Retry-After', /^\d+$/).expect(429);
+    expect(rotate).toHaveBeenCalledTimes(limit - 2);
+    await refresh(secondAgentId).expect('X-RateLimit-Remaining', String(limit - 1)).expect(200);
+  });
+
   it('returns the authenticated topology and revalidates its ETag', async () => {
     const topology: Awaited<
       ReturnType<AgentService['pullTopology']>
@@ -230,7 +283,7 @@ describe('Topology HTTP API', () => {
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
-      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS },
+      localTraining: { ...defaultLocalTrainingBuckets() },
       nodes: {
         0: {
           id: secondAgentId,
@@ -289,7 +342,7 @@ describe('Topology HTTP API', () => {
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
-      localTraining: { ...DEFAULT_LOCAL_TRAINING_BUCKETS },
+      localTraining: { ...defaultLocalTrainingBuckets() },
       schemaVersion: 'v1',
       nodes: [details],
       connections: [],
@@ -304,7 +357,7 @@ describe('Topology HTTP API', () => {
     const get = () =>
       request(app.getHttpServer()).get('/api/agents/me/topology');
     const initial = await get()
-      .expect('X-RateLimit-Limit', '120')
+      .expect('X-RateLimit-Limit', '25')
       .expect(200, topology);
     expect(getTopology).toHaveBeenCalledWith(firstAgentId, {
       apiKeyHash: 'test-key-hash',
@@ -364,7 +417,7 @@ describe('Topology HTTP API', () => {
         localTrainingCron:
           agentId === firstAgentId ? '0 3 * * *' : '15 4 * * *',
         autoLocalTrainEnabled: agentId === firstAgentId,
-        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
+        localTraining: defaultLocalTrainingBuckets(),
         schemaVersion: 'v1',
         managedNodes: [],
         nodes: [],
@@ -421,7 +474,7 @@ describe('Topology HTTP API', () => {
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
         autoLocalTrainEnabled: false,
-        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
+        localTraining: defaultLocalTrainingBuckets(),
       });
     const patch = () =>
       request(app.getHttpServer()).patch(`/agents/${firstAgentId}/config`);
@@ -434,7 +487,7 @@ describe('Topology HTTP API', () => {
         localTrainingEpochs: 7,
         localTrainingCron: '15 4 * * *',
         autoLocalTrainEnabled: false,
-        localTraining: DEFAULT_LOCAL_TRAINING_BUCKETS,
+        localTraining: defaultLocalTrainingBuckets(),
       });
     for (const value of [0, -1, 1.5, '7', null]) {
       await patch().send({ localTrainingEpochs: value }).expect(400);

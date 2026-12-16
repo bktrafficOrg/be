@@ -30,7 +30,9 @@ it('permits an empty token only on metadata and returns the remaining TTL on con
   const rotate = vi.fn().mockResolvedValueOnce({ granted: true, token: 'issued' })
     .mockResolvedValueOnce({ granted: false, remainingTtl: 47 });
   const leases = { acquireOrRotate: rotate, verifyOwner: vi.fn().mockResolvedValue(false) };
-  const guard = new ApiKeyGuard(auth as unknown as AgentAuthService, leases as unknown as AgentLeaseService);
+  const guard = new ApiKeyGuard(auth as unknown as AgentAuthService, leases as unknown as AgentLeaseService, {
+    checkMachine: vi.fn().mockResolvedValue(true),
+  });
   const metadata = () => undefined;
   AgentLeaseMode('renew')(metadata);
   const response = { set: vi.fn() };

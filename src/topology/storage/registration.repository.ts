@@ -13,7 +13,7 @@ import {
   activeAgentStatuses,
   DEFAULT_LOCAL_TRAINING_EPOCHS,
   DEFAULT_LOCAL_TRAINING_CRON,
-  DEFAULT_LOCAL_TRAINING_BUCKETS,
+  defaultLocalTrainingBuckets,
 } from '../../control-plane/agents/entities/agent.entity.js';
 import { NodeEntity } from '../entities/node.entity.js';
 import { buildAgentTopology } from '../../control-plane/agents/agent-topology.js';
@@ -257,7 +257,7 @@ export class RegistrationRepository implements OnModuleInit {
           agent.localTrainingCron ?? DEFAULT_LOCAL_TRAINING_CRON,
         autoLocalTrainEnabled: agent.autoLocalTrainEnabled ?? true,
         localTraining: {
-          ...DEFAULT_LOCAL_TRAINING_BUCKETS,
+          ...defaultLocalTrainingBuckets(agent.modelId),
           ...agent.localTraining,
         },
         schemaVersion: agent.schemaVersion ?? DEFAULT_SCHEMA_VERSION,

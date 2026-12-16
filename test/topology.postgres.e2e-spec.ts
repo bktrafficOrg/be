@@ -257,7 +257,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
   });
 
   it('syncs bucket settings and delivers commands only to the addressed agent', async () => {
-    const first = await provision();
+    const first = await provision(collaborator, undefined, 'lstm-v1');
     const second = await provision();
     const path = `/agents/${first.agentId}`;
     const poll = () => http().get('/api/agents/me/topology').set('x-api-key', first.apiKey);
@@ -267,7 +267,11 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const payload = { command: 'FORCE_TRAIN' };
     await enqueue().send(payload).expect(409);
     const initial = await poll().expect(200);
-    expect(initial.body.localTraining).toEqual({ enforceMinBuckets: true, minTrainingBuckets: 96 });
+    expect(initial.body.localTraining).toEqual({ enforceMinBuckets: true, minTrainingBuckets: 240 });
+    expect((await metadata(second).expect(200)).body.localTraining).toEqual({
+      enforceMinBuckets: true,
+      minTrainingBuckets: 80,
+    });
 
     const localTraining = { enforceMinBuckets: false, minTrainingBuckets: 16 };
     const patch = () => http().patch(`${path}/config`).auth(collaborator, { type: 'bearer' });
@@ -1416,7 +1420,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       localTrainingEpochs: 5,
       localTrainingCron: '0 3 * * *',
       autoLocalTrainEnabled: true,
-      localTraining: { enforceMinBuckets: true, minTrainingBuckets: 96 },
+      localTraining: { enforceMinBuckets: true, minTrainingBuckets: 80 },
       schemaVersion: 'v1',
       nodes: [
         {
@@ -2033,7 +2037,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           flMode: 'PUBLIC',
           shareNodeData: true,
           autoLocalTrainEnabled: true,
-          localTraining: { enforceMinBuckets: true, minTrainingBuckets: 96 },
+          localTraining: { enforceMinBuckets: true, minTrainingBuckets: 80 },
           localTrainingCron: '0 3 * * *',
           localTrainingEpochs: 5,
           status: 'ONLINE',
@@ -3615,7 +3619,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       `/nodes/${firstNode}/submissions`,
     ).expect(201);
     await submit(agent.apiKey, [prediction(firstNode)]).expect(201);
-    await register(agent).expect('X-RateLimit-Limit', '120').expect(200);
+    await register(agent).expect('X-RateLimit-Limit', String(config.agentRateLimitPerMinute)).expect(200);
   });
 
   it('upgrades an existing Argon2 agent key on successful authentication and rejects it after revocation', async () => {

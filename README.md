@@ -43,7 +43,7 @@ These findings are based on the current source and describe behavior to account 
 | --- | --- | --- |
 | High | Revocation leaves road nodes in the graph. If every path from a replacement agent is fully covered by a matching node, registration returns `409` and leaves the replacement without those assignments. [Revocation](src/control-plane/agents/agent.repository.ts) · [Overlap logic](src/topology/topology-planner.ts) | Add an explicit admin-controlled coverage handoff for a revoked agent. |
 | High | A provisioning request can commit before the response reaches the client. Retrying can spend another quota slot, and the original key is available only in the lost response. [Provisioning](src/control-plane/agents/agent.service.ts) | Add idempotency to provisioning and an authenticated key-rotation flow for recovery. |
-| Medium | Rate limiting uses Express's request IP, and the bootstrap has no trusted-proxy configuration. Behind a reverse proxy, many clients can share its quota. [Bootstrap](src/main.ts) · [Rate limiter](src/control-plane/rate-limit/rate-limit.module.ts) · [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) | Set trust for known proxy addresses before enforcing per-client budgets behind an ingress. |
+| Medium | IP-based limits use Express's request IP, and the bootstrap has no trusted-proxy configuration. Behind a reverse proxy, human requests and failed machine authentication attempts can share a quota with others behind the same proxy. [Bootstrap](src/main.ts) · [Rate limiter](src/control-plane/rate-limit/rate-limit.module.ts) · [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) | Set trust for known proxy addresses before enforcing per-client IP budgets behind an ingress. |
 | Medium | The HTTP process has no dedicated readiness endpoint. Listening on the port alone does not verify the dependencies needed by machine APIs. [Bootstrap](src/main.ts) | Add a readiness endpoint that checks PostgreSQL and Redis before using orchestrated rollouts. |
 
 ## Run locally
@@ -263,7 +263,7 @@ The authorization guards use one indexed PostgreSQL lookup for the key digest, a
 
 The control plane records predictions for downstream consumption. The old Base64 submission format has been retired. The importer preserves existing binary records. Agents generate predictions, and training and aggregation run outside this service.
 
-The machine routes share a limit of 10 requests per minute per source IP across server instances. Authentication routes have a separate limit of 10 requests per minute per IP. Both use Redis and return `503` if the rate limiter is unavailable.
+Each authenticated Edge Agent has a budget of 25 requests per minute by default, shared across machine routes and backend instances. Set `AGENT_RATE_LIMIT_PER_MINUTE` to change it. The server counts requests by the authenticated `agentId`, so each agent behind the same NAT has its own budget. Failed machine authentication uses a separate per-IP budget. Human authentication routes use a limit of 10 requests per minute per IP. The limits use Redis and return `503` if the rate limiter is unavailable.
 
 When a path meets the overlap threshold, the server keeps the matching node ID and appends that path’s missing H3 cells once. All agents that share that node see the expanded coverage. A path below the threshold creates a node with its full coverage. Updates to coverage and agent assignments commit together.
 
@@ -356,6 +356,7 @@ Set these in the project-root `.env` or in the runtime environment. Missing valu
 | `FORECAST_DEFAULT_FREE_FLOW_SPEED` | Migration default, 40 km/h. |
 | `FORECAST_FREE_FLOW_RATIO`, `FORECAST_SLOW_RATIO`, `FORECAST_CONGESTED_RATIO` | Lower thresholds, 0.75, 0.5 and 0.3. |
 | `AGENT_TIMEOUT_MINUTES` | Maximum age of the Agent's Control Plane signal. Defaults to 5 minutes. |
+| `AGENT_RATE_LIMIT_PER_MINUTE` | HTTP requests per authenticated Edge Agent in a 60-second window. Defaults to 25. |
 | `NODE_SUBMISSION_BUCKET_MINUTES` | Bucket duration used to calculate the node submission timeout. Defaults to 15 minutes. |
 | `FL_HEARTBEAT_TIMEOUT_SECONDS` | Maximum age of an FL server heartbeat for online status. Defaults to 120 seconds. |
 | `H3RESOLUTION` | H3 resolution from 0 to 15 |
