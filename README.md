@@ -301,14 +301,18 @@ All routes below use the human bearer token. Agent machines continue to use `x-a
 | `GET /admin/stats/topology` | Admin | Returns system-wide total agents, enabled agents with routes, node documents and agent counts by heartbeat health. |
 | `GET /agents/health` | User | Counts owned agents by heartbeat status for the dashboard. |
 | `GET /agents/:agentId` | Owner or admin | Returns status, owner ID and node count for one agent. |
-| `PUT /agents/:agentId/status` | Owner or admin | Send `{"enabled":false}` to pause or `{"enabled":true}` to resume a paused agent. |
-| `POST /agents/:agentId/rotate-key` | Owner or admin | Returns `{agentId, apiKey}` once. The previous key stops working after commit. Set the new runtime `API_KEY` on the device. |
+| `POST /agents` | User or admin | Creates an agent owned by the caller. The Agent quota applies to users. |
+| `PUT /agents/:agentId/status` | Owner to pause or activate a draft. Owner or admin to resume. | Send `{"enabled":false}` to pause or `{"enabled":true}` to resume a paused agent. |
+| `DELETE /agents/:agentId`, `DELETE /topology/agents/:agentId` | Owner | Cancels a draft or deletes an agent, respectively. |
+| `POST /agents/:agentId/rotate-key` | Owner | Returns `{agentId, apiKey}` once. The previous key stops working after commit. Set the new runtime `API_KEY` on the device. |
 | `PUT /topology/agents/:agentId/nodes/:nodeId` | Admin | Assigns an existing node to the agent. Repeating the assignment is safe. |
 | `DELETE /topology/agents/:agentId/nodes/:nodeId` | Owner or admin | Removes the node from the agent. PostgreSQL deletes the node if it has no remaining references. |
 | `PUT /topology/agents/:agentId/nodes` | Owner or admin | Replaces the set of node IDs with `{"nodeIds":[...]}` (up to 1,000 IDs). Owners can keep or remove existing assignments. Admins can also add existing nodes. |
 | `POST /topology/agents/:agentId/nodes/:nodeId/transfer` | Admin | Moves an assignment to another active agent in one transaction. Send `{"toAgentId":"<uuid>"}`. |
 
 A paused agent keeps its key, assigned nodes and quota slot. A revoked agent cannot be resumed. Operational health is reported separately from the lifecycle status.
+
+Only the owner can remove the final node from an owned agent through removal, replacement, or transfer.
 
 ### Submission heartbeat
 

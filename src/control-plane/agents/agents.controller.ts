@@ -153,7 +153,6 @@ export class AgentsController {
 
   @Delete(':agentId')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  @Roles(UserRole.USER)
   @HttpCode(HttpStatus.NO_CONTENT)
   cancelDraft(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
@@ -205,7 +204,6 @@ export class AgentsController {
   }
 
   @Post(':agentId/nodes')
-  @Roles(UserRole.USER)
   @UsePipes(StandardSchemaValidationPipe)
   addNode(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
@@ -216,7 +214,6 @@ export class AgentsController {
   }
 
   @Delete(':agentId/nodes/:nodeId')
-  @Roles(UserRole.USER)
   @HttpCode(HttpStatus.NO_CONTENT)
   removeNode(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
@@ -227,7 +224,6 @@ export class AgentsController {
   }
 
   @Post(':agentId/connections')
-  @Roles(UserRole.USER)
   @UsePipes(StandardSchemaValidationPipe)
   addConnection(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
@@ -238,7 +234,6 @@ export class AgentsController {
   }
 
   @Delete(':agentId/connections')
-  @Roles(UserRole.USER)
   @UsePipes(StandardSchemaValidationPipe)
   removeConnection(
     @Param('agentId', new ParseUUIDPipe({ version: '4' })) agentId: string,
@@ -261,7 +256,6 @@ export class AgentsController {
 
   @Post(':agentId/routes')
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
-  @Roles(UserRole.USER)
   @UsePipes(StandardSchemaValidationPipe)
   @HttpCode(HttpStatus.OK)
   @Header('Cache-Control', 'no-store')
@@ -277,7 +271,6 @@ export class AgentsController {
   @Post()
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @UsePipes(StandardSchemaValidationPipe)
-  @Roles(UserRole.USER)
   @Header('Cache-Control', 'no-store')
   provision(
     @Body({ schema: z.union([draftAgentSchema, provisionAgentSchema]) })

@@ -246,6 +246,16 @@ export class UsersService {
     session: ClientSession,
     authVersion?: number,
   ) {
+    const user = await this.requireActiveUser(userId, session, authVersion);
+    if (user.role !== role) throw new ForbiddenException();
+    return user;
+  }
+
+  async requireActiveUser(
+    userId: string,
+    session: ClientSession,
+    authVersion?: number,
+  ) {
     const user = await this.identities.findActiveUser(userId, session);
     if (
       !user ||
@@ -253,7 +263,6 @@ export class UsersService {
     ) {
       throw new UnauthorizedException();
     }
-    if (user.role !== role) throw new ForbiddenException();
     return user;
   }
 }

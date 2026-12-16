@@ -440,11 +440,11 @@ export class RegistrationRepository implements OnModuleInit {
 
   async unregister(
     agentId: string,
-    ownerId: string | undefined,
+    ownerId: string,
     session: ClientSession,
   ) {
     const agent = await this.agents
-      .findOneAndDelete({ _id: agentId, ...(ownerId && { ownerId }) })
+      .findOneAndDelete({ _id: agentId, ownerId })
       .session(session)
       .lean()
       .exec();

@@ -165,6 +165,16 @@ export class TopologyService {
         next = [...new Set(change.replace)];
       }
 
+      if (
+        current.size &&
+        !next.length &&
+        agent.ownerId &&
+        agent.ownerId !== user._id
+      ) {
+        throw new ForbiddenException(
+          'Only the owner can remove the final node from this agent.',
+        );
+      }
       enforceModelNodeLimit(agent.modelId, next.length);
       const added = next.filter((id) => !current.has(id));
       if (added.length > 0) {
@@ -219,8 +229,7 @@ export class TopologyService {
       const user = await this.identities.findActiveUser(actor.userId, session);
       if (!user || user.authVersion !== actor.authVersion)
         throw new UnauthorizedException();
-      const ownerId = user.role === UserRole.ADMIN ? undefined : actor.userId;
-      if (!(await this.registrations.unregister(agentId, ownerId, session))) {
+      if (!(await this.registrations.unregister(agentId, user._id, session))) {
         throw new NotFoundException('Agent not found.');
       }
       await this.audit.append(

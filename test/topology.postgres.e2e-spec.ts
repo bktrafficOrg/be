@@ -1519,7 +1519,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
           expect.objectContaining({ coordinates: extension, nodeId: shared }),
         ]),
       );
-    await http().delete(endpoint).auth(admin, bearer).expect(403);
+    await http().delete(endpoint).auth(admin, bearer).expect(404);
     const { body: created } = await http()
       .post(endpoint + '/nodes')
       .auth(collaborator, bearer)
@@ -2057,7 +2057,14 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       .put(detail + '/status')
       .auth(admin, bearer)
       .send({ enabled: false })
-      .expect(200);
+      .expect(404);
+    await http().delete('/topology' + detail).auth(admin, bearer).expect(404);
+    await http().post(detail + '/rotate-key').auth(admin, bearer).expect(404);
+    await http()
+      .delete(`/topology${detail}/nodes/${nodeId}`)
+      .auth(admin, bearer)
+      .expect(403);
+    await submit().expect(201);
     await http()
       .put(`/users/${ownerId}/status`)
       .auth(admin, bearer)
@@ -2340,6 +2347,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     let invalidLookupSignature = false;
     let failedCreationCode: number | undefined;
     let failCreation = false;
+    let duplicateCode: number | undefined;
     const fetchPayos = vi.fn(async (url: string, init?: RequestInit) => {
       const { pathname } = new URL(url);
       if (pathname === '/v2/payment-requests' && init?.method === 'POST') {
@@ -2360,6 +2368,13 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
         expect(body.returnUrl).toBe('https://example.com/console/billing');
         expect(body.cancelUrl).toBe('https://example.com/console/billing');
         expect(body.signature).toMatch(/^[a-f0-9]{64}$/);
+        expect(Number.isSafeInteger(body.orderCode)).toBe(true);
+        expect(body.orderCode).toBeGreaterThan(140737488355328);
+        if (body.amount === 6000 && duplicateCode === undefined) {
+          duplicateCode = body.orderCode;
+          return Response.json({ code: '231', desc: 'Đơn hàng đã tồn tại' });
+        }
+        expect(links.has(body.orderCode)).toBe(false);
         const id = randomBytes(16).toString('hex');
         links.set(body.orderCode, {
           id,
@@ -2442,6 +2457,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     expect(second.body.status).toBe('PENDING_PAYMENT');
     expect(links.get(cancelled)?.status).toBe('PENDING');
     const orderCode = body.orderCode as number;
+    expect(orderCode).not.toBe(duplicateCode);
     const link = links.get(orderCode)!;
     expect(body).toMatchObject({
       orderId: expect.any(String),
@@ -2547,6 +2563,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     const orders = app.get<Model<QuotaOrderEntity>>(
       getModelToken(QuotaOrderEntity.name),
     );
+    expect(await orders.findOne({ orderCode: duplicateCode }).lean()).toBeNull();
     expect(await orders.findOne({ orderCode }).lean()).toMatchObject({
       status: 'PENDING_PAYMENT',
     });
@@ -2592,6 +2609,7 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
       );
     expect(links.get(cancelled)?.status).toBe('CANCELLED');
     const expired = (await create(1).expect(201)).body.orderCode as number;
+    expect(expired).not.toBe(failedCode);
     await orders.updateOne(
       { orderCode: expired },
       { $set: { expiresAt: new Date(0) } },
@@ -2796,12 +2814,49 @@ describe.runIf(Boolean(uri))('Control plane with PostgreSQL transactions', () =>
     expect(stored.apiKeyHash).toBe(
       'sha256:' + createHash('sha256').update(apiKey).digest('hex'),
     );
-    await http()
-      .post('/agents')
-      .auth(admin, { type: 'bearer' })
-      .send({ paths: [firstPath] })
-      .expect(403);
     await http().post('/agents').expect(401);
+  });
+
+  it('lets admins provision and manage their own agents', async () => {
+    const bearer = { type: 'bearer' } as const;
+    const { body: profile } = await http()
+      .get('/users/me')
+      .auth(admin, bearer)
+      .expect(200);
+    const direct = await provision(admin, [firstPath]);
+    await http()
+      .get(`/agents/${direct.agentId}`)
+      .auth(admin, bearer)
+      .expect(200)
+      .expect(({ body }) => expect(body.ownerId).toBe(profile.userId));
+
+    const { body: draft } = await http()
+      .post('/agents')
+      .auth(admin, bearer)
+      .send({ name: 'Admin draft', flMode: 'PRIVATE', modelId: 'lstm-v1' })
+      .expect(201);
+    const detail = `/agents/${draft.agentId as string}`;
+    await http()
+      .patch(detail + '/config')
+      .auth(admin, bearer)
+      .send({ flMode: 'PUBLIC' })
+      .expect(200);
+    await http()
+      .post(detail + '/nodes')
+      .auth(admin, bearer)
+      .send({ name: 'Road', path: secondPath, freeFlowSpeed: 50 })
+      .expect(201);
+    await http()
+      .put(detail + '/status')
+      .auth(admin, bearer)
+      .send({ status: 'WAITING_FOR_DATA' })
+      .expect(200);
+    await http()
+      .put(detail + '/status')
+      .auth(admin, bearer)
+      .send({ enabled: false })
+      .expect(200);
+    await http().delete('/topology' + detail).auth(admin, bearer).expect(204);
   });
 
   it('rotates refresh tokens once and invalidates tokens and agents when a user is suspended', async () => {

@@ -258,14 +258,14 @@ export class AgentRepository {
 
   async replaceKey(
     agentId: string,
-    ownerId: string | undefined,
+    ownerId: string,
     apiKeyHash: string,
     session: ClientSession,
   ) {
     const result = await this.agents.updateOne(
       {
         _id: agentId,
-        ...(ownerId && { ownerId }),
+        ownerId,
         status: { $in: quotaAgentStatuses },
         'managedNodes.0': { $exists: true },
       },

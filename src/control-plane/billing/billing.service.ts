@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import {
   BadGatewayException,
   BadRequestException,
@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
-import type { Model } from 'mongoose';
+import type { ClientSession, Model } from 'mongoose';
 import { applicationConfig } from '../../config/application.config.js';
 import { postgresFor } from '../../storage/postgres-storage.js';
 import { AgentRepository } from '../agents/agent.repository.js';
@@ -21,7 +21,7 @@ import { UserRole } from '../identity/entities/user.entity.js';
 import type { HumanPrincipal } from '../identity/guards/human-auth.guard.js';
 import { IdentityRepository } from '../identity/identity.repository.js';
 import { UsersService } from '../identity/users.service.js';
-import { PayosClient } from './payos.client.js';
+import { PayosClient, PayosDuplicateOrderError } from './payos.client.js';
 import {
   MAX_ORDER_QUANTITY,
   QuotaOrderEntity,
@@ -30,6 +30,8 @@ import {
 
 const PAGE_SIZE = 50;
 const CHECKOUT_LIFETIME_MS = 15 * 60_000;
+const MAX_CHECKOUT_ATTEMPTS = 3;
+const ORDER_CODES_PER_MILLISECOND = 1_000;
 const { PENDING_PAYMENT, PAID, CANCELLED, EXPIRED } = QuotaOrderStatus;
 
 type PaymentLink = NonNullable<Awaited<ReturnType<PayosClient['getLink']>>>;
@@ -117,38 +119,77 @@ export class BillingService {
       throw new ServiceUnavailableException('payOS is not configured.');
     const unitPrice = this.config.agentSlotPriceVnd;
     const totalAmount = unitPrice * quantity;
-    const order = await this.identities.transact(async (session) => {
-      await this.users.requireCurrentRole(
-        actor.userId,
-        UserRole.USER,
-        session,
-        actor.authVersion,
-      );
-      const [{ code }] = await postgresFor(this.orders.db).query<{
-        code: string;
-      }>("SELECT nextval('quota_payment_order_code') AS code", [], session);
-      return new this.orders({
-        _id: randomUUID(),
-        userId: actor.userId,
-        orderCode: Number(code),
-        status: PENDING_PAYMENT,
-        quantity,
-        unitPrice,
-        totalAmount,
-        expiresAt: new Date(Date.now() + CHECKOUT_LIFETIME_MS),
-      }).save({ session });
-    });
+    let order: QuotaOrderEntity = await this.identities.transact(
+      async (session) => {
+        await this.users.requireCurrentRole(
+          actor.userId,
+          UserRole.USER,
+          session,
+          actor.authVersion,
+        );
+        return new this.orders({
+          _id: randomUUID(),
+          userId: actor.userId,
+          orderCode: await this.allocateOrderCode(session),
+          status: PENDING_PAYMENT,
+          quantity,
+          unitPrice,
+          totalAmount,
+          expiresAt: new Date(Date.now() + CHECKOUT_LIFETIME_MS),
+        }).save({ session });
+      },
+    );
 
     // If payOS accepted the request before a timeout, the reserved code lets
     // a later webhook or sync reconcile the order.
-    const created = await this.payos
-      .createLink(order.orderCode, totalAmount, order.expiresAt)
-      .catch((error: unknown) => {
-        if (!(error instanceof BadGatewayException)) throw error;
-        throw new ServiceUnavailableException(
-          'Could not create a payOS payment link.',
+    let created: Awaited<ReturnType<PayosClient['createLink']>>;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        created = await this.payos.createLink(
+          order.orderCode,
+          totalAmount,
+          order.expiresAt,
         );
-      });
+        break;
+      } catch (error) {
+        if (!(error instanceof BadGatewayException)) throw error;
+        if (!(error instanceof PayosDuplicateOrderError)) {
+          throw new ServiceUnavailableException(
+            'Could not create a payOS payment link.',
+          );
+        }
+
+        // A confirmed collision belongs to another payment. Never adopt its link.
+        const unlinkedOrder = {
+          _id: order._id,
+          orderCode: order.orderCode,
+          status: PENDING_PAYMENT,
+          paymentLinkId: { $exists: false },
+        };
+        if (attempt === MAX_CHECKOUT_ATTEMPTS) {
+          await this.orders.deleteOne(unlinkedOrder).exec();
+          throw new ServiceUnavailableException(
+            'Could not allocate a payOS order code.',
+          );
+        }
+        const replacement = await this.identities.transact(async (session) =>
+          this.orders
+            .findOneAndUpdate(
+              unlinkedOrder,
+              { $set: { orderCode: await this.allocateOrderCode(session) } },
+              { session, returnDocument: 'after' },
+            )
+            .lean()
+            .exec(),
+        );
+        if (!replacement) {
+          throw new ConflictException(
+            'Order changed while creating checkout. Refresh order history.',
+          );
+        }
+        order = replacement;
+      }
+    }
     if (
       !created ||
       created.orderCode !== order.orderCode ||
@@ -184,6 +225,30 @@ export class BillingService {
       );
     }
     return orderResponse(linked);
+  }
+
+  private async allocateOrderCode(session: ClientSession) {
+    const postgres = postgresFor(this.orders.db);
+    // Serialize sequence updates across instances and keep codes above the
+    // current time floor even when a database is rebuilt.
+    await postgres.query('SELECT pg_advisory_xact_lock(29831, 2)', [], session);
+    const timeFloor =
+      Date.now() * ORDER_CODES_PER_MILLISECOND +
+      randomInt(ORDER_CODES_PER_MILLISECOND);
+    if (!Number.isSafeInteger(timeFloor) || timeFloor <= 0) {
+      throw new ServiceUnavailableException(
+        'Could not allocate a payOS order code.',
+      );
+    }
+    const [{ code }] = await postgres.query<{ code: string }>(
+      `SELECT setval(
+         'quota_payment_order_code',
+         GREATEST(nextval('quota_payment_order_code'), $1::bigint)
+       ) AS code`,
+      [timeFloor],
+      session,
+    );
+    return Number(code);
   }
 
   async sync(actor: HumanPrincipal, orderCode: number) {

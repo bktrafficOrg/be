@@ -46,9 +46,12 @@ const createdLink = z.object({
 });
 const paymentResponse = z.object({
   code: z.string().regex(/^\d{2,6}$/),
+  desc: z.unknown().optional(),
   data: z.unknown().optional(),
   signature: z.unknown().optional(),
 });
+
+export class PayosDuplicateOrderError extends BadGatewayException {}
 
 function fieldValue(value: z.infer<ReturnType<typeof z.json>>): string {
   if (value === null || value === 'null' || value === 'undefined') return '';
@@ -125,14 +128,19 @@ export class PayosClient {
       cancelUrl: new URL('/console/billing', cancelUrl).href,
       returnUrl: new URL('/console/billing', returnUrl).href,
     };
-    return this.request('', createdLink, 'create payment link', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...fields,
-        expiredAt: Math.floor(expiresAt.getTime() / 1000),
-        signature: sign(fields, checksumKey).toString('hex'),
-      }),
-    });
+    return this.request(
+      '',
+      createdLink,
+      `create payment link for orderCode=${orderCode}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...fields,
+          expiredAt: Math.floor(expiresAt.getTime() / 1000),
+          signature: sign(fields, checksumKey).toString('hex'),
+        }),
+      },
+    );
   }
 
   getLink(order: number | string) {
@@ -186,8 +194,28 @@ export class PayosClient {
         return null;
       }
       failure = `HTTP ${response.status}, payOS code ${envelope.code}`;
-      if (!response.ok || envelope.code !== '00')
+      if (!response.ok || envelope.code !== '00') {
+        const desc = typeof envelope.desc === 'string' ? envelope.desc : '';
+        if (desc) failure += `, desc=${JSON.stringify(desc.slice(0, 300))}`;
+        const normalized = desc
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/\p{M}/gu, '')
+          .replaceAll('đ', 'd');
+        if (
+          !canBeMissing &&
+          (response.ok || response.status === 400 || response.status === 409) &&
+          envelope.code === '231' &&
+          /\b(?:da ton tai|bi trung|already exists?|already (?:been )?used|duplicate)\b/.test(
+            normalized,
+          )
+        ) {
+          throw new PayosDuplicateOrderError(
+            'payOS order code already exists.',
+          );
+        }
         throw new Error('payOS request failed.');
+      }
       failure += ', invalid response signature';
       const data = signatureFields.parse(envelope.data);
       const signature = signatureHex.parse(envelope.signature);
@@ -195,8 +223,9 @@ export class PayosClient {
         throw new Error('Invalid payOS response signature.');
       failure += ', invalid payment data';
       return schema.parse(data);
-    } catch {
+    } catch (error) {
       this.logger.warn(`Could not ${operation} with payOS (${failure}).`);
+      if (error instanceof PayosDuplicateOrderError) throw error;
       throw new BadGatewayException('Could not verify the payment with payOS.');
     }
   }

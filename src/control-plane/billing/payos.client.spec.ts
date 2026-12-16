@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { BadGatewayException, Logger } from '@nestjs/common';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseApplicationConfig } from '../../config/application.config.js';
-import { PayosClient } from './payos.client.js';
+import { PayosClient, PayosDuplicateOrderError } from './payos.client.js';
 
 const client = new PayosClient(
   parseApplicationConfig({
@@ -89,7 +89,7 @@ describe('PayosClient', () => {
     );
   });
 
-  it('logs a rejected creation without logging the provider payload', async () => {
+  it('logs the order code and provider description without logging the full payload', async () => {
     const warn = vi
       .spyOn(Logger.prototype, 'warn')
       .mockImplementation(() => {});
@@ -99,7 +99,11 @@ describe('PayosClient', () => {
         .fn()
         .mockResolvedValue(
           Response.json(
-            { code: '01', desc: 'private provider details' },
+            {
+              code: '01',
+              desc: 'Invalid request',
+              data: 'private provider details',
+            },
             { status: 401 },
           ),
         ),
@@ -109,7 +113,33 @@ describe('PayosClient', () => {
       client.createLink(123, 1000, new Date()),
     ).rejects.toBeInstanceOf(BadGatewayException);
     expect(warn).toHaveBeenCalledWith(
-      'Could not create payment link with payOS (HTTP 401, payOS code 01).',
+      'Could not create payment link for orderCode=123 with payOS (HTTP 401, payOS code 01, desc="Invalid request").',
     );
+  });
+
+  it('identifies a confirmed duplicate on create even when payOS returns HTTP 200', async () => {
+    const warn = vi
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => {});
+    const response = { code: '231', desc: 'Đơn hàng đã tồn tại' };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(response))
+        .mockResolvedValueOnce(
+          Response.json({ code: '231', desc: 'Đơn hàng không tồn tại' }),
+        ),
+    );
+
+    await expect(
+      client.createLink(123, 1000, new Date()),
+    ).rejects.toBeInstanceOf(PayosDuplicateOrderError);
+    expect(warn).toHaveBeenCalledWith(
+      'Could not create payment link for orderCode=123 with payOS (HTTP 200, payOS code 231, desc="Đơn hàng đã tồn tại").',
+    );
+    await expect(
+      client.createLink(456, 1000, new Date()),
+    ).rejects.not.toBeInstanceOf(PayosDuplicateOrderError);
   });
 });
